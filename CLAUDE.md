@@ -11,6 +11,9 @@ AI-made VST plugins for testing and fun.
 - Built plugins (`.vst3` bundles) go to `C:\gen plugins`. Each plugin's build must copy its output there
   (e.g. JUCE CMake: `COPY_PLUGIN_AFTER_BUILD TRUE` with `VST3_COPY_DIR "C:/gen plugins"`).
   The path contains a space: always quote it.
+- Only one copy of each plugin lives there, so a full build in a side worktree (a branch that is behind on other
+  plugins) overwrites them with old versions (happened: a FloorMatch worktree's build put pre-Dimension MSC back).
+  In a side worktree build only the targets that branch changes (e.g. `--target FloorMatch_VST3 FloorMatch_Tests`).
 - Never commit build output; keep `build/` directories out of git.
 
 ## Build
