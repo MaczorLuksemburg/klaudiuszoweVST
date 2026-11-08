@@ -29,7 +29,7 @@ describe() {
     case "$1" in
         DynMap)      echo "Multiband dynamics you draw: level and transient curves on up to 12 bands, saturation, clipper and true-peak limiter." ;;
         FloorMatch)  echo "Brings the background noise of dialogue takes to one level and colour, leaving the dialogue untouched." ;;
-        MSC)         echo "Multistage stereo control: band split, dynamic pan, Haas, Juno-style chorus, mid/side image." ;;
+        MSC)         echo "Multistage stereo control: band split, dynamic pan, Haas, Juno-style chorus, dimension, mid/side image." ;;
         StereoScale) echo "Left / right / mid / side gain, 0-200 %." ;;
         WaveRef)     echo "Reference A/B: loaded tracks, loudness match, mid/side spectrum, host sync with time-stretch." ;;
         LavAlign)    echo "Standalone app (in Applications): phase-aligns lavalier mics to the boom in recorder files." ;;

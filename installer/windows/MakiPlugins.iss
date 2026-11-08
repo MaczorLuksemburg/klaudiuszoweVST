@@ -50,7 +50,7 @@ Name: "custom"; Description: "Choose plugins"; Flags: iscustom
 Name: "dynmap"; Description: "DynMap - multiband dynamic mapping (drawn compressor curves)"; Types: full custom
 #endif
 #if Has("MSC")
-Name: "msc"; Description: "MSC - dynamic pan, Haas, chorus and stereo image"; Types: full custom
+Name: "msc"; Description: "MSC - dynamic pan, Haas, chorus, dimension and stereo image"; Types: full custom
 #endif
 #if Has("StereoScale")
 Name: "stereoscale"; Description: "StereoScale - stereo width"; Types: full custom
