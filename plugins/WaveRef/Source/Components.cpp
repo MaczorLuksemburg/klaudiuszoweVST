@@ -2286,6 +2286,20 @@ ControlPanel::ControlPanel (WaveRefProcessor& p, UiSettings& s)
     };
     addAndMakeVisible (alignButton);
 
+    detectButton.setTooltip ("Find the delay between the DAW's mix and the reference. Needs a version of the same material loaded and the host playing it "
+                             "for a few seconds. The DAW's plugin delay compensation puts the mix behind the position the host reports, so a big project "
+                             "needs this. Host time mode sets the Offset, beats mode (equal tempo) the Nudge");
+    detectButton.onClick = [this]
+    {
+        if (processor.getDetectStatus().state == WaveRefProcessor::DetectState::idle)
+            processor.startDetect();
+        else
+            processor.cancelDetect();
+
+        timerCallback();
+    };
+    addAndMakeVisible (detectButton);
+
     for (auto* k : { &trimKnob, &freqKnob, &widthKnob, &offsetKnob, &beatKnob, &nudgeKnob })
         addAndMakeVisible (k);
 
@@ -2402,6 +2416,21 @@ void ControlPanel::timerCallback()
     else
         syncText = "Following the host";
 
+    using DetectState = WaveRefProcessor::DetectState;
+    const auto detect = processor.getDetectStatus();
+    detectButton.setButtonText (detect.state == DetectState::idle ? "DETECT" : "CANCEL");
+    detectButton.setEnabled (detect.state != DetectState::analysing);
+
+    if (detect.state == DetectState::armed)
+        syncText = "Press play on the host";
+    else if (detect.state == DetectState::capturing)
+        syncText = "Listening  " + juce::String (detect.progress * (float) WaveRefProcessor::detectSeconds, 1) + " / "
+                   + juce::String (WaveRefProcessor::detectSeconds, 0) + " s";
+    else if (detect.state == DetectState::analysing)
+        syncText = "Comparing...";
+    else if (processor.getDetectMessage().isNotEmpty())
+        syncText = processor.getDetectMessage();
+
     repaint();
 }
 
@@ -2429,7 +2458,8 @@ void ControlPanel::resized()
     // Sync: x 714 .. 1060
     syncMode.setBounds (724, top, 112, 24);
     keyLockButton.setBounds (840, top, 74, 24);
-    alignButton.setBounds (724, top + 30, 100, 24);
+    alignButton.setBounds (724, top + 30, 88, 24);
+    detectButton.setBounds (818, top + 30, 88, 24);
     offsetKnob.setBounds (950, top - 4, 76, 74);
     beatKnob.setBounds (916, top - 4, 72, 74);
     nudgeKnob.setBounds (988, top - 4, 72, 74);
@@ -2466,7 +2496,7 @@ void ControlPanel::paint (juce::Graphics& g)
 
     g.setColour (pal.textDim);
     g.setFont (klaud::font (11.5f));
-    g.drawFittedText (syncText, juce::Rectangle<int> (724, 78, 190, 16), juce::Justification::centredLeft, 1);
+    g.drawFittedText (syncText, juce::Rectangle<int> (724, 78, 190, 20), juce::Justification::centredLeft, 2);
 
     if (getParameter (apvts, ids::blind) > 0.5f)
     {

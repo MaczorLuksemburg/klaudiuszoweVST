@@ -371,7 +371,7 @@ namespace waveref::ui
         juce::ToggleButton matchButton { "MATCH" }, monoButton { "MONO" }, sideButton { "SIDE" }, deltaButton { "DELTA" },
                            bandButton { "BAND" }, blindButton { "BLIND" }, keyLockButton { "KEY LOCK" };
         klaud::ChoiceButtons matchMode, syncMode;
-        juce::TextButton optionsButton { "..." }, guessX { "X is the ref" }, guessY { "Y is the ref" }, alignButton { "ALIGN" };
+        juce::TextButton optionsButton { "..." }, guessX { "X is the ref" }, guessY { "Y is the ref" }, alignButton { "ALIGN" }, detectButton { "DETECT" };
         Knob trimKnob, freqKnob, widthKnob, offsetKnob, beatKnob, nudgeKnob;
 
         std::unique_ptr<APVTS::ButtonAttachment> matchAttach, monoAttach, sideAttach, deltaAttach, bandAttach, blindAttach, keyLockAttach;

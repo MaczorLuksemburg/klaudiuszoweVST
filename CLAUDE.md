@@ -173,6 +173,18 @@ AI-made VST plugins for testing and fun.
   several instances don't clobber each other; loop/cue/tempo edits are debounced (AsyncUpdater + timer) and only follow the
   file they were made on. A project's saved state always replaces the remembered slots. Toggle and "forget" are in the
   options menu; paths only, the audio files are not copied. RAM: every loaded slot is decoded (about 90 MB per 4 minutes).
+- Latency detection (`LatencyDetect.h`, DETECT in the Sync panel): the host's plugin delay compensation puts the mix behind
+  the position the host reports (master bus plugins are not told the total), so a reference that follows the host runs ahead
+  of the mix in a big project. Detect records 6 s of the mono input while the reference follows the host (host time, or beats
+  at equal tempo; a host jump, an offset edit or a slot change restarts the recording), then a worker thread correlates it with
+  the reference: coarse stage with both thinned to ~3 kHz over +-60 s (+-1.5 s in beats mode), GCC-PHAT^0.8 in 30-1000 Hz; fine
+  stage at full rate a few samples either side, 40 Hz-8 kHz, parabolic peak (sub-sample). It refuses when the peak is under 20x
+  the rest of the correlation (chance level is about 8) or the second best peak is over 0.6 of the best (a loop that repeats).
+  The result moves `sync_offset` (host time) or `nudge_ms` (beats; its step is 0.001 ms so it can hold a sample-exact value) by
+  the shift. It only works when the reference is a version of the same material. On a real track it found a known shift to
+  0.1 sample in ~140 ms, also through a different "mix" (tone, level, clipping, noise); repetitive intro and breakdown sections
+  were refused as ambiguous. `WaveRef_Tests --detect <audio file>` runs it on real material. The follower also re-aims the
+  reference once an offset has been still for 3 blocks (it used to re-aim only when more than 64 samples off).
 - Reference transport (`ref_play`, `ref_mode`): Free = own transport (play/stop holds the position, 4 cue points per slot,
   double-click on the waveform plays from there, space bar, Q W E R). A seek goes through `seekRequest`; `RefPlayer` keeps the
   loop rules (before the loop it plays on into it, after it it runs to the file end and comes back; `inLoop` per voice).

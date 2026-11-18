@@ -1,5 +1,6 @@
 #pragma once
 
+#include "LatencyDetect.h"
 #include "Loudness.h"
 #include "Parameters.h"
 #include "RefPlayer.h"
@@ -99,6 +100,28 @@ public:
     void setGrid (int slot, double bpm, double downbeatSeconds);
     void detectGridAgain (int slot);
 
+    // ---- latency detection (message thread) ---------------------------------------------------------------
+    // The host's plugin delay compensation puts the mix behind the position the host reports, so a reference that
+    // follows the host runs ahead of it. Detect records a few seconds of the mix while the reference follows the host
+    // (host time or beats mode), finds where in the reference that audio really is and corrects the offset (host time)
+    // or the nudge (beats, equal tempo only). The reference has to be a version of the same material.
+    enum class DetectState { idle, armed, capturing, analysing };
+    struct DetectStatus
+    {
+        DetectState state = DetectState::idle;
+        float progress = 0.0f;   // while capturing, 0..1
+    };
+
+    void startDetect();                 // waits for the host to play; says why in getDetectMessage() when it can't start
+    void cancelDetect();
+    DetectStatus getDetectStatus() const;
+    juce::String getDetectMessage() const;   // the last result or reason, empty after a while
+    static constexpr double detectSeconds = 6.0;
+
+    // Analyses a finished recording now and applies the result (what the message thread does on its own after a
+    // capture; tests, which run no message loop, call it).
+    void finishDetectBlocking();
+
     // Free the tracks that the audio thread no longer uses. Called from the editor's timer.
     void collectGarbage();
 
@@ -192,6 +215,10 @@ private:
     void finishLoad (int slot, int generation, std::shared_ptr<waveref::TrackData> track, const juce::String& error);
     void loadAllSlots();
 
+    void startDetectAnalysis (bool blocking);
+    void applyDetectResult();
+    void setDetectMessage (const juce::String& text);
+
     void effectiveLoop (const waveref::TrackData* track, int slot, int64_t& start, int64_t& end) const;
     bool isReferenceSelected() const;
     void updateFilterCutoffs (float freq, float widthOctaves);
@@ -231,6 +258,40 @@ private:
     float lastFilterFreq = -1.0f, lastFilterWidth = -1.0f;
 
     std::array<float, maxChunk> refL {}, refR {}, mixL {}, mixR {};
+
+    // Re-aiming the reference when the offset is edited: a change is applied once it has been still for a few blocks.
+    double lastSyncKey = 0.0;
+    int syncKeyBlocks = 0;
+
+    // Latency detection. States 0 idle, 1 armed (waiting for the host to play), 2 capturing, 3 captured (waiting for
+    // the message thread), 4 analysing, 5 finished (result waiting to be applied).
+    struct DetectNotifier : juce::AsyncUpdater
+    {
+        std::function<void()> onUpdate;
+        void handleAsyncUpdate() override { if (onUpdate) onUpdate(); }
+    };
+
+    struct DetectOutcome
+    {
+        waveref::latency::Result result;
+        int mode = 0;
+        double baseValue = 0.0;   // the offset (s) or nudge (ms) the recording was made with
+        double rate = 44100.0;
+    };
+
+    std::atomic<int> detectState { 0 };
+    std::atomic<int> detectSlot { 0 };
+    std::atomic<int> detectCaptured { 0 };
+    std::vector<float> detectBuffer;                 // audio thread while capturing
+    int detectTarget = 0;
+    double detectNextExpected = 0.0, detectStartExpected = 0.0, detectStartValue = 0.0;
+    int detectStartMode = 0;
+    DetectOutcome detectOutcome;                     // guarded by detectLock
+    juce::CriticalSection detectLock;
+    juce::String detectMessage;                      // message thread
+    juce::uint32 detectMessageTime = 0;
+    DetectNotifier detectNotifier;
+    juce::ThreadPool detector { 1 };
 
     // Readouts and blind test
     std::atomic<bool> refAudible { false };

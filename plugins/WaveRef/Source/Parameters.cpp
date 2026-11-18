@@ -113,8 +113,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout()
                 floatParam (ids::syncOffset, "Sync Offset", offsetRange (60.0f), 0.0f, secondsText, secondsFromText),
                 floatParam (ids::beatOffset, "Beat Offset", offsetRange (16.0f), 0.0f, beatsText,
                             [] (const juce::String& t) { return juce::jlimit (-16.0f, 16.0f, parseNumber (t)); }),
-                floatParam (ids::nudge, "Beat Nudge", Range (-250.0f, 250.0f, 0.1f), 0.0f,
-                            [] (float v, int) { return (v > 0.0f ? "+" : "") + juce::String (v, 1) + " ms"; },
+                floatParam (ids::nudge, "Beat Nudge", Range (-250.0f, 250.0f, 0.001f), 0.0f,   // finer than a sample, so Detect can set it exactly
+                            [] (float v, int) { return (v > 0.0f ? "+" : "") + juce::String (v, 2) + " ms"; },
                             [] (const juce::String& t) { return juce::jlimit (-250.0f, 250.0f, parseNumber (t)); }),
                 boolParam (ids::keyLock, "Key Lock", true),
                 boolParam (ids::side, "Side"),

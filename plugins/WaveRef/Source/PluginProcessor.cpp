@@ -128,11 +128,23 @@ WaveRefProcessor::WaveRefProcessor()
     for (auto& s : slots)
         s.info = {};
 
+    detectNotifier.onUpdate = [this]
+    {
+        const int state = detectState.load();
+
+        if (state == 3)
+            startDetectAnalysis (false);
+        else if (state == 5)
+            applyDetectResult();
+    };
+
     restoreLibrary();
 }
 
 WaveRefProcessor::~WaveRefProcessor()
 {
+    detectNotifier.cancelPendingUpdate();
+    detector.removeAllJobs (true, 10000);
     cancelPendingUpdate();
     stopTimer();
     flushLibrary();
@@ -170,6 +182,13 @@ void WaveRefProcessor::prepareToPlay (double newSampleRate, int)
     matchGainDb = 0.0f;
     analyser.setSampleRate (newSampleRate);
     stereo.setSampleRate (newSampleRate);
+
+    detectTarget = (int) std::lround (detectSeconds * newSampleRate);
+    detectBuffer.assign ((size_t) detectTarget, 0.0f);
+    detectCaptured = 0;
+    int capturing = 2;
+    detectState.compare_exchange_strong (capturing, 1);   // a recording interrupted by a restart starts over
+    syncKeyBlocks = 0;
 
     abFade.reset (newSampleRate, abFadeSeconds);
     monoFade.reset (newSampleRate, monoFadeSeconds);
@@ -321,6 +340,26 @@ void WaveRefProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
     const int64_t seek = seekRequest.exchange (-1);
     int64_t loopStart = 0, loopEnd = 0;
 
+    // An edit of the offset is applied once it has been still for a few blocks (the follower below only re-aims
+    // when the reference is more than syncToleranceSamples off, which would leave a small correction unheard).
+    const double syncKey = beatsMode ? (double) params.nudge->load() + 1.0e6 * (double) params.beatOffset->load()
+                                     : (double) params.syncOffset->load() + 1.0e9 * (double) modeIndex;
+    const bool syncKeyChanged = syncKey != lastSyncKey;
+
+    if (syncKeyChanged)
+    {
+        lastSyncKey = syncKey;
+        syncKeyBlocks = 0;
+    }
+    else if (syncKeyBlocks < 1000)
+    {
+        ++syncKeyBlocks;
+    }
+
+    const bool reaim = syncKeyBlocks == 3;
+    double detectExpected = 0.0;
+    bool detectEligible = false;
+
     if (hasRef)
     {
         const int64_t length = track->getLength();
@@ -418,12 +457,16 @@ void WaveRefProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
                 const bool inside = position >= 0 && position < length;
                 const bool sameTempo = std::abs (ratio - 1.0) < 1.0e-4;
 
+                detectExpected = expected;
+                detectEligible = hostPlaying && sameTempo;
+
                 if (hostPlaying && inside && sameTempo)
                 {
                     if (stretch.isActive())
                         stretch.stop (restartFadeSamples);
 
-                    if (! player.isPlaying() || trackReplaced || std::abs (player.getPosition() - position) > syncToleranceSamples)
+                    if (! player.isPlaying() || trackReplaced || std::abs (player.getPosition() - position) > syncToleranceSamples
+                        || (reaim && player.getPosition() != position))
                         player.start (track, position, 0, restartFadeSamples);
                 }
                 else if (hostPlaying && inside)
@@ -467,6 +510,42 @@ void WaveRefProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
 
     playingSlot = selectedSlot;
 
+    // Latency detection: record the mix while the reference follows the host, then hand it to the message thread.
+    bool detectRecording = false;
+    const int detectNow = detectState.load();
+
+    if (detectNow == 1 || detectNow == 2)
+    {
+        const double hostValue = beatsMode ? (double) params.nudge->load() : (double) params.syncOffset->load();
+        const bool usable = hasRef && ! freeMode && detectEligible && selectedSlot == detectSlot.load();
+
+        if (! usable)
+        {
+            int capturing = 2;
+
+            if (detectState.compare_exchange_strong (capturing, 1))
+                detectCaptured = 0;
+        }
+        else
+        {
+            // One continuous stretch of playback: a jump of the host or a change of the offset starts over.
+            const bool restart = detectNow == 1 || syncKeyChanged || trackReplaced
+                                 || std::abs (detectExpected - detectNextExpected) > 0.001 * sampleRate;
+
+            if (restart)
+            {
+                detectCaptured = 0;
+                detectStartExpected = detectExpected;
+                detectStartValue = hostValue;
+                detectStartMode = modeIndex;
+                int armed = 1;
+                detectState.compare_exchange_strong (armed, 2);
+            }
+
+            detectRecording = detectState.load() == 2;
+        }
+    }
+
     const bool matchOn = isOn (params.matchOn);
     const bool longWindow = (int) std::lround (params.matchMode->load()) == matchLong;
     const float trimDb = params.trim->load();
@@ -486,6 +565,17 @@ void WaveRefProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
         const int n = juce::jmin (maxChunk, numSamples - start);
         float* l = left + start;
         float* r = right + start;
+
+        if (detectRecording)
+        {
+            const int have = detectCaptured.load();
+            const int take = juce::jmin (n, detectTarget - have);
+
+            for (int i = 0; i < take; ++i)
+                detectBuffer[(size_t) (have + i)] = 0.5f * (l[i] + r[i]);
+
+            detectCaptured.store (have + juce::jmax (0, take));
+        }
 
         // Mix loudness, and the gain that brings the reference to it.
         liveMeter.process (l, r, n);
@@ -594,6 +684,16 @@ void WaveRefProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mid
             for (auto& filter : bandFilters)
                 filter.reset();
         }
+    }
+
+    if (detectRecording)
+    {
+        detectNextExpected = detectExpected + (double) numSamples;
+
+        int capturing = 2;
+
+        if (detectCaptured.load() >= detectTarget && detectState.compare_exchange_strong (capturing, 3))
+            detectNotifier.triggerAsyncUpdate();   // once per recording
     }
 
     refAudible.store (refSelected);
@@ -917,6 +1017,183 @@ bool WaveRefProcessor::alignToHost()
         p->setValueNotifyingHost (p->convertTo0to1 ((float) modeHostTime));
 
     return true;
+}
+
+//==============================================================================
+// Latency detection
+
+void WaveRefProcessor::setDetectMessage (const juce::String& text)
+{
+    detectMessage = text;
+    detectMessageTime = juce::Time::getMillisecondCounter();
+}
+
+juce::String WaveRefProcessor::getDetectMessage() const
+{
+    return juce::Time::getMillisecondCounter() - detectMessageTime < 12000 ? detectMessage : juce::String();
+}
+
+WaveRefProcessor::DetectStatus WaveRefProcessor::getDetectStatus() const
+{
+    DetectStatus status;
+
+    switch (detectState.load())
+    {
+        case 1:  status.state = DetectState::armed; break;
+        case 2:  status.state = DetectState::capturing;
+                 status.progress = detectTarget > 0 ? (float) detectCaptured.load() / (float) detectTarget : 0.0f;
+                 break;
+        case 3:
+        case 4:
+        case 5:  status.state = DetectState::analysing; break;
+        default: break;
+    }
+
+    return status;
+}
+
+void WaveRefProcessor::startDetect()
+{
+    if (detectState.load() != 0)
+        return;
+
+    const int mode = juce::jlimit (0, 2, (int) std::lround (params.refMode->load()));
+    const int slot = juce::jlimit (0, numSlots - 1, (int) std::lround (params.slot->load()));
+    const auto track = getTrack (slot);
+
+    if (mode == modeFree)
+    {
+        setDetectMessage ("Choose Host time or Beats first");
+        return;
+    }
+
+    if (track == nullptr || track->isEmpty())
+    {
+        setDetectMessage ("Load a reference first");
+        return;
+    }
+
+    if (mode == modeBeats)
+    {
+        const double refBpm = slots[(size_t) slot].gridBpm.load(), hostBpm = hostBpmValue.load();
+
+        if (refBpm <= 1.0 || hostBpm <= 1.0 || std::abs (refBpm / hostBpm - 1.0) > 1.0e-4)
+        {
+            setDetectMessage ("Beats mode: needs equal tempo");
+            return;
+        }
+    }
+
+    setDetectMessage ({});
+    detectSlot = slot;
+    detectCaptured = 0;
+    detectState = 1;
+}
+
+void WaveRefProcessor::cancelDetect()
+{
+    // Only a recording that has not finished can be called off; an analysis in flight completes.
+    for (int expected : { 1, 2 })
+        detectState.compare_exchange_strong (expected, 0);
+}
+
+void WaveRefProcessor::startDetectAnalysis (bool blocking)
+{
+    int captured = 3;
+
+    if (! detectState.compare_exchange_strong (captured, 4))
+        return;
+
+    const auto track = getTrack (detectSlot.load());
+    const auto mix = std::make_shared<std::vector<float>> (detectBuffer.begin(), detectBuffer.begin() + detectCaptured.load());
+    const double startExpected = detectStartExpected, base = detectStartValue;
+    const int mode = detectStartMode;
+
+    auto job = [this, track, mix, startExpected, base, mode, blocking]
+    {
+        DetectOutcome outcome;
+        outcome.mode = mode;
+        outcome.baseValue = base;
+
+        if (track != nullptr)
+        {
+            outcome.rate = track->sampleRate;
+            outcome.result = latency::measureShift (mix->data(), (int) mix->size(), *track, startExpected,
+                                                    mode == modeBeats ? 1.5 : 60.0);
+        }
+        else
+        {
+            outcome.result.problem = "The reference was removed";
+        }
+
+        {
+            const juce::ScopedLock lock (detectLock);
+            detectOutcome = outcome;
+        }
+
+        detectState.store (5);
+
+        if (! blocking)
+            detectNotifier.triggerAsyncUpdate();
+    };
+
+    if (blocking)
+    {
+        job();
+        applyDetectResult();
+    }
+    else
+    {
+        detector.addJob (job);
+    }
+}
+
+void WaveRefProcessor::applyDetectResult()
+{
+    int finished = 5;
+
+    if (! detectState.compare_exchange_strong (finished, 0))
+        return;
+
+    DetectOutcome outcome;
+    {
+        const juce::ScopedLock lock (detectLock);
+        outcome = detectOutcome;
+    }
+
+    const auto& result = outcome.result;
+
+    if (! result.ok)
+    {
+        setDetectMessage (result.problem);
+        return;
+    }
+
+    const double seconds = result.shiftSamples / outcome.rate;
+    const bool beats = outcome.mode == modeBeats;
+    const double value = beats ? outcome.baseValue + seconds * 1000.0 : outcome.baseValue + seconds;
+    const double limit = beats ? 250.0 : 60.0;
+
+    if (std::abs (value) > limit)
+    {
+        setDetectMessage (beats ? "Needs " + juce::String (value, 0) + " ms: beyond Nudge, use Host time"
+                                : "Needs " + juce::String (value, 1) + " s: beyond the Offset range");
+        return;
+    }
+
+    if (auto* p = apvts.getParameter (beats ? ids::nudge : ids::syncOffset))
+        p->setValueNotifyingHost (p->convertTo0to1 ((float) value));
+
+    if (std::abs (result.shiftSamples) < 0.25)
+        setDetectMessage ("Already lined up");
+    else
+        setDetectMessage (juce::String (beats ? "Nudge " : "Offset ") + juce::String (beats ? value : value * 1000.0, 2) + " ms");
+}
+
+void WaveRefProcessor::finishDetectBlocking()
+{
+    detectNotifier.cancelPendingUpdate();
+    startDetectAnalysis (true);
 }
 
 void WaveRefProcessor::setGrid (int slot, double bpm, double downbeatSeconds)
