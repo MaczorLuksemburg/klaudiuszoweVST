@@ -1,6 +1,6 @@
 // Offline checks for WaveRef: loudness, A/B switching, reference playback and looping, level match,
 // the mid/side spectrum, blind test and state, plus an optional screenshot of the editor.
-// Usage: WaveRef_Tests [--no-gui] [--snapshot <dir>]
+// Usage: WaveRef_Tests [--no-gui] [--snapshot <dir>] [--detect <audio file>]
 #include "../Source/PluginEditor.h"
 #include "../Source/PluginProcessor.h"
 
@@ -966,6 +966,368 @@ namespace
         }
     }
 
+    //==========================================================================
+    // Latency detection
+
+    // Music-like test signal: kicks, snares, hats and pad notes at irregular times, so it never repeats itself.
+    juce::AudioBuffer<float> music (double seconds, int seed)
+    {
+        const int total = (int) (seconds * sr);
+        juce::AudioBuffer<float> out (2, total);
+        out.clear();
+        juce::Random random (seed);
+        constexpr float twoPi = juce::MathConstants<float>::twoPi;
+
+        auto place = [&] (int start, int length, float gainL, float gainR, auto&& voice)
+        {
+            for (int i = 0; i < length && start + i < total; ++i)
+            {
+                const float v = voice (i);
+                out.addSample (0, start + i, v * gainL);
+                out.addSample (1, start + i, v * gainR);
+            }
+        };
+
+        for (double t = 0.2; t < seconds - 1.0; t += 0.42 + 0.2 * random.nextFloat())   // kicks
+        {
+            float phase = 0.0f;
+            place ((int) (t * sr), 9600, 0.6f, 0.6f, [&] (int i)
+            {
+                const float s = (float) i / (float) sr;
+                phase += twoPi * (48.0f + 110.0f * std::exp (-s / 0.03f)) / (float) sr;
+                return std::sin (phase) * std::exp (-s / 0.11f);
+            });
+        }
+
+        for (double t = 0.5; t < seconds - 1.0; t += 0.9 + 0.8 * random.nextFloat())    // snares
+        {
+            place ((int) (t * sr), 9600, 0.4f, 0.45f, [&] (int i)
+            {
+                const float s = (float) i / (float) sr;
+                return ((random.nextFloat() * 2.0f - 1.0f) * 0.5f + 0.4f * std::sin (twoPi * 190.0f * s)) * std::exp (-s / 0.07f);
+            });
+        }
+
+        for (double t = 0.1; t < seconds - 1.0; t += 0.11 + 0.2 * random.nextFloat())   // hats
+        {
+            const float pan = random.nextFloat();
+            float previous = 0.0f;
+            place ((int) (t * sr), 2400, 0.15f * (1.0f - pan), 0.15f * pan, [&] (int i)
+            {
+                const float x = random.nextFloat() * 2.0f - 1.0f;
+                const float v = (x - previous) * std::exp (-(float) i / (float) sr / 0.015f);
+                previous = x;
+                return v;
+            });
+        }
+
+        for (double t = 0.0; t < seconds - 2.0; t += 0.7 + 1.3 * random.nextFloat())    // pads
+        {
+            const float f = 440.0f * std::pow (2.0f, (float) (random.nextInt (30) - 24) / 12.0f);
+            const float pan = random.nextFloat();
+            place ((int) (t * sr), (int) (1.2 * sr), 0.12f * (1.0f - pan), 0.12f * pan, [&] (int i)
+            {
+                const float s = (float) i / (float) sr;
+                const float env = std::pow (std::sin (juce::MathConstants<float>::pi * s / 1.2f), 2.0f);
+                return env * (std::sin (twoPi * f * s) + 0.5f * std::sin (twoPi * 2.0f * f * s) + 0.25f * std::sin (twoPi * 3.01f * f * s));
+            });
+        }
+
+        const float peak = out.getMagnitude (0, total);
+        out.applyGain (0.8f / std::max (peak, 1.0e-6f));
+        return out;
+    }
+
+    std::vector<float> monoOf (const juce::AudioBuffer<float>& b)
+    {
+        std::vector<float> m ((size_t) b.getNumSamples());
+        for (size_t i = 0; i < m.size(); ++i)
+            m[i] = 0.5f * (b.getSample (0, (int) i) + b.getSample (1, (int) i));
+        return m;
+    }
+
+    // `count` samples of x starting at `start` (fractions through a windowed sinc).
+    std::vector<float> segmentOf (const std::vector<float>& x, double start, int count)
+    {
+        std::vector<float> out ((size_t) count);
+        const int base = (int) std::floor (start);
+        const double fraction = start - base;
+
+        for (int i = 0; i < count; ++i)
+        {
+            const int index = base + i;
+
+            if (fraction < 1.0e-9)
+            {
+                out[(size_t) i] = index >= 0 && index < (int) x.size() ? x[(size_t) index] : 0.0f;
+                continue;
+            }
+
+            double sum = 0.0;
+
+            for (int k = -16; k <= 17; ++k)
+            {
+                const int j = index + k;
+
+                if (j < 0 || j >= (int) x.size())
+                    continue;
+
+                const double d = (double) k - fraction;
+                const double sinc = std::abs (d) < 1.0e-9 ? 1.0 : std::sin (juce::MathConstants<double>::pi * d) / (juce::MathConstants<double>::pi * d);
+                const double window = 0.5 * (1.0 + std::cos (juce::MathConstants<double>::pi * d / 17.0));
+                sum += x[(size_t) j] * sinc * window;
+            }
+
+            out[(size_t) i] = (float) sum;
+        }
+
+        return out;
+    }
+
+    // Another "mix" of the same material: zero-phase tone change, level change, soft clipping and a little noise.
+    std::vector<float> remixed (std::vector<float> x, int seed)
+    {
+        const float a = 0.35f;   // one-pole low-pass, run both ways so it adds no delay
+
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            float state = 0.0f;
+            for (size_t i = 0; i < x.size(); ++i)
+                x[i] = state += a * (x[i] - state);
+
+            std::reverse (x.begin(), x.end());
+        }
+
+        juce::Random random (seed);
+        for (auto& v : x)
+            v = std::tanh (2.5f * v) * 0.4f + 0.004f * (random.nextFloat() * 2.0f - 1.0f);
+
+        return x;
+    }
+
+    // Runs the processor for `seconds` of a host that plays `song`, delayed by `delay` samples (what plugin delay
+    // compensation does to the audio that reaches the master bus). Returns what comes out and what went in.
+    void runDelayed (WaveRefProcessor& p, TestPlayHead& host, const juce::AudioBuffer<float>& song, int delay, double seconds,
+                     juce::AudioBuffer<float>* output = nullptr, juce::AudioBuffer<float>* input = nullptr)
+    {
+        const int total = (int) (seconds * sr), block = 480;
+        juce::MidiBuffer midi;
+
+        if (output != nullptr) output->setSize (2, total);
+        if (input != nullptr)  input->setSize (2, total);
+
+        for (int start = 0; start < total; start += block)
+        {
+            const int length = std::min (block, total - start);
+            juce::AudioBuffer<float> buffer (2, length);
+            const auto hostSample = (int64_t) std::llround (host.seconds * sr);
+
+            for (int i = 0; i < length; ++i)
+            {
+                const int64_t index = hostSample + i - delay;
+                const bool inside = index >= 0 && index < (int64_t) song.getNumSamples();
+                buffer.setSample (0, i, inside ? song.getSample (0, (int) index) : 0.0f);
+                buffer.setSample (1, i, inside ? song.getSample (1, (int) index) : 0.0f);
+            }
+
+            if (input != nullptr)
+                for (int ch = 0; ch < 2; ++ch)
+                    input->copyFrom (ch, start, buffer, ch, 0, length);
+
+            p.processBlock (buffer, midi);
+
+            if (output != nullptr)
+                for (int ch = 0; ch < 2; ++ch)
+                    output->copyFrom (ch, start, buffer, ch, 0, length);
+
+            if (host.playing)
+            {
+                host.seconds += (double) length / sr;
+                host.ppq += (double) length / sr * host.bpm / 60.0;
+            }
+        }
+    }
+
+    void testLatencyDetect()
+    {
+        std::cout << "Latency detection" << std::endl;
+
+        const auto song = music (40.0, 91);
+        const auto mono = monoOf (song);
+        const auto ref = trackOf (song);
+        const int capture = (int) (6.0 * sr);
+        const double expected = 12.0 * sr;
+
+        // Known shifts: the mix is the reference `shift` samples later than where it was expected.
+        for (double shift : { 0.0, 7357.0, -65760.0, 139200.0, -300.0 })
+        {
+            const auto mix = segmentOf (mono, expected + shift, capture);
+            const auto result = latency::measureShift (mix.data(), capture, *ref, expected, 10.0);
+            expect (result.ok && std::abs (result.shiftSamples - shift) < 0.3,
+                    "finds a shift of " + juce::String (shift, 0) + " samples (got " + juce::String (result.shiftSamples, 2)
+                        + (result.ok ? juce::String (", strength ") + juce::String (result.strength, 0) : ", " + result.problem) + ")");
+        }
+
+        {
+            const double shift = 77.4;
+            const auto mix = segmentOf (mono, expected + shift, capture);
+            const auto result = latency::measureShift (mix.data(), capture, *ref, expected, 10.0);
+            expect (result.ok && std::abs (result.shiftSamples - shift) < 0.2,
+                    "and a fraction of a sample (" + juce::String (result.shiftSamples, 2) + " for 77.40)");
+        }
+
+        {
+            // The widest search the Offset allows, and how long it takes.
+            const double shift = -3.1 * sr;
+            const auto mix = segmentOf (mono, expected + shift, capture);
+            const auto begin = juce::Time::getMillisecondCounterHiRes();
+            const auto result = latency::measureShift (mix.data(), capture, *ref, expected, 60.0);
+            const auto took = juce::Time::getMillisecondCounterHiRes() - begin;
+            expect (result.ok && std::abs (result.shiftSamples - shift) < 0.3,
+                    "a 60 s search finds it too (" + juce::String (took, 0) + " ms)");
+        }
+
+        // A different mix of the same song: other tone, level and clipping.
+        {
+            const double shift = 4321.0;
+            const auto mix = remixed (segmentOf (mono, expected + shift, capture), 5);
+            const auto result = latency::measureShift (mix.data(), capture, *ref, expected, 10.0);
+            expect (result.ok && std::abs (result.shiftSamples - shift) < 1.0,
+                    "a differently mixed version still lines up (" + juce::String (result.shiftSamples, 2) + " for 4321, strength "
+                        + juce::String (result.strength, 0) + ")");
+        }
+
+        // Things that should not give an answer.
+        {
+            const auto other = monoOf (music (8.0, 92));
+            const auto unrelated = latency::measureShift (other.data(), (int) other.size() - 1000, *ref, expected, 10.0);
+            expect (! unrelated.ok, "a different song gives no match (" + unrelated.problem + ", strength " + juce::String (unrelated.strength, 1) + ")");
+
+            const std::vector<float> silence ((size_t) capture, 0.0f);
+            expect (! latency::measureShift (silence.data(), capture, *ref, expected, 10.0).ok, "a silent mix is refused");
+
+            const auto mix = segmentOf (mono, expected, capture);
+            expect (! latency::measureShift (mix.data(), capture, *ref, 100.0 * sr, 5.0).ok, "so is a place where the reference has no sound");
+
+            // The same two seconds over and over cannot say which repeat is the right one.
+            const auto loopSource = monoOf (music (2.0, 93));
+            std::vector<float> looped;
+            for (int i = 0; i < 20; ++i)
+                looped.insert (looped.end(), loopSource.begin(), loopSource.end());
+
+            juce::AudioBuffer<float> loopAudio (2, (int) looped.size());
+            for (size_t i = 0; i < looped.size(); ++i)
+                for (int ch = 0; ch < 2; ++ch)
+                    loopAudio.setSample (ch, (int) i, looped[i]);
+
+            const auto loopTrack = trackOf (loopAudio);
+            const auto loopMix = segmentOf (looped, 20000.0, capture);
+            const auto repeated = latency::measureShift (loopMix.data(), capture, *loopTrack, 20000.0, 4.0);
+            expect (! repeated.ok, "a section that repeats exactly is called ambiguous (" + repeated.problem + ", strength " + juce::String (repeated.strength, 1) + ", ambiguity " + juce::String (repeated.ambiguity, 2) + ")");
+        }
+
+        // The processor records the mix while the reference follows the host, then measures and sets the offset.
+        {
+            const int pdc = 7357;   // 153 ms of plugin delay compensation
+            WaveRefProcessor p;
+            prepare (p);
+            p.installTrack (0, trackOf (song));
+            setParam (p, ids::matchOn, 0.0f);
+            setParam (p, ids::ab, 1.0f);
+            setParam (p, ids::refMode, 1.0f);
+            TestPlayHead host;
+            p.setPlayHead (&host);
+            host.seconds = 5.0;
+
+            host.playing = false;
+            p.startDetect();
+            runDelayed (p, host, song, pdc, 1.0);
+            expect (p.getDetectStatus().state == WaveRefProcessor::DetectState::armed, "with the host stopped it waits");
+
+            host.playing = true;
+            runDelayed (p, host, song, pdc, 3.0);
+            const auto progress = p.getDetectStatus();
+            expect (progress.state == WaveRefProcessor::DetectState::capturing && std::abs (progress.progress - 0.5f) < 0.05f,
+                    "it records while the host plays (" + juce::String (progress.progress, 2) + ")");
+
+            host.seconds += 10.0;   // a jump in the middle of the recording starts it over
+            runDelayed (p, host, song, pdc, 5.0);
+            expect (p.getDetectStatus().state == WaveRefProcessor::DetectState::capturing && p.getDetectStatus().progress < 0.9f,
+                    "a jump of the host restarts the recording");
+
+            runDelayed (p, host, song, pdc, 1.5);
+            expect (p.getDetectStatus().state == WaveRefProcessor::DetectState::analysing, "and it is finished after six seconds in one piece");
+
+            p.finishDetectBlocking();
+            const float offset = p.apvts.getRawParameterValue (ids::syncOffset)->load();
+            expect (std::abs (offset + (float) pdc / (float) sr) < 1.5f / (float) sr,
+                    "the offset becomes minus the delay (" + juce::String (offset * 1000.0f, 3) + " ms for -" + juce::String (pdc * 1000.0 / sr, 3) + ")");
+            expect (p.getDetectMessage().startsWith ("Offset") && p.getDetectStatus().state == WaveRefProcessor::DetectState::idle, "and says so");
+
+            // With the offset set, the reference lines up with the mix to the sample.
+            juce::AudioBuffer<float> out, in;
+            runDelayed (p, host, song, pdc, 1.0, &out, &in);
+            float worst = 0.0f;
+            int worstAt = 0;
+            for (int i = 12000; i < out.getNumSamples(); ++i)
+                if (std::abs (out.getSample (0, i) - in.getSample (0, i)) > worst)
+                {
+                    worst = std::abs (out.getSample (0, i) - in.getSample (0, i));
+                    worstAt = i;
+                }
+            expect (worst < 1.0e-4f, "the reference and the mix are then identical sample for sample (worst " + juce::String (worst, 5) + " at " + juce::String (worstAt) + ", playhead " + juce::String (p.getPlayhead()) + ")");
+        }
+
+        // Beats mode at the same tempo adjusts the nudge instead.
+        {
+            const int pdc = 2000;
+            WaveRefProcessor p;
+            prepare (p);
+            p.installTrack (0, trackOf (song));
+            p.setGrid (0, 120.0, 0.0);
+            setParam (p, ids::matchOn, 0.0f);
+            setParam (p, ids::ab, 1.0f);
+            setParam (p, ids::refMode, 2.0f);
+            TestPlayHead host;
+            p.setPlayHead (&host);
+            host.beats = true;
+            host.bpm = 120.0;
+            host.seconds = 5.0;
+            host.ppq = 10.0;
+            runDelayed (p, host, song, pdc, 0.2);
+
+            p.startDetect();
+            runDelayed (p, host, song, pdc, 6.5);
+            p.finishDetectBlocking();
+            const float nudge = p.apvts.getRawParameterValue (ids::nudge)->load();
+            expect (std::abs (nudge + (float) pdc * 1000.0f / (float) sr) < 0.03f,
+                    "beats mode sets the nudge (" + juce::String (nudge, 3) + " ms for -41.667)");
+        }
+
+        // Where it cannot work it says why instead of waiting.
+        {
+            WaveRefProcessor p;
+            prepare (p);
+            p.installTrack (0, trackOf (song));
+            p.startDetect();
+            expect (p.getDetectStatus().state == WaveRefProcessor::DetectState::idle && p.getDetectMessage().isNotEmpty(),
+                    "in free mode it asks for host time or beats (\"" + p.getDetectMessage() + "\")");
+
+            setParam (p, ids::refMode, 1.0f);
+            p.startDetect();
+            expect (p.getDetectStatus().state == WaveRefProcessor::DetectState::armed, "host time mode starts waiting");
+            p.cancelDetect();
+            expect (p.getDetectStatus().state == WaveRefProcessor::DetectState::idle, "and it can be cancelled");
+
+            WaveRefProcessor empty;
+            prepare (empty);
+            setParam (empty, ids::refMode, 1.0f);
+            empty.startDetect();
+            expect (empty.getDetectStatus().state == WaveRefProcessor::DetectState::idle && empty.getDetectMessage().isNotEmpty(),
+                    "an empty slot has nothing to detect against");
+        }
+    }
+
     void testBlind()
     {
         std::cout << "Blind test" << std::endl;
@@ -1229,6 +1591,7 @@ namespace
         testBeatSync();
         testSixteenSlots();
         testRememberedReferences();
+        testLatencyDetect();
         testBlind();
         testFilesAndState();
     }
@@ -1336,6 +1699,52 @@ namespace
     }
 }
 
+// `--detect <audio file>`: how latency detection does on real material. The file is the reference; the "mix" is a
+// section of it moved by a known amount, once as it is and once remixed (tone, level, clipping, noise).
+void detectOnFile (const juce::File& file)
+{
+    juce::AudioFormatManager formats;
+    formats.registerBasicFormats();
+    juce::String error;
+    const auto track = decodeTrack (formats, file, sr, error);
+
+    if (track == nullptr)
+    {
+        std::cout << "Could not read " << file.getFullPathName() << ": " << error << std::endl;
+        return;
+    }
+
+    const auto mono = monoOf (track->audio);
+    const int capture = (int) (6.0 * sr);
+    std::cout << file.getFileName() << ", " << juce::String (track->getSeconds(), 1) << " s" << std::endl;
+    std::cout << "  section  version    truth    found   strength  ambiguity  ms" << std::endl;
+
+    for (double start : { 10.0, 30.0, 60.0, 100.0, 150.0, 200.0 })
+    {
+        if ((start + 8.0) * sr > (double) mono.size())
+            break;
+
+        for (int remix = 0; remix < 2; ++remix)
+        {
+            const double truth = 7357.4;
+            const double expected = start * sr;
+            auto mix = segmentOf (mono, expected + truth, capture);
+
+            if (remix)
+                mix = remixed (mix, 3);
+
+            const auto begin = juce::Time::getMillisecondCounterHiRes();
+            const auto result = latency::measureShift (mix.data(), capture, *track, expected, 60.0);
+            const auto took = juce::Time::getMillisecondCounterHiRes() - begin;
+
+            std::cout << "  " << juce::String (start, 0).paddedLeft (' ', 5) << " s  " << (remix ? "remixed " : "as is   ")
+                      << juce::String (truth, 1).paddedLeft (' ', 9) << juce::String (result.ok ? juce::String (result.shiftSamples, 1) : "-").paddedLeft (' ', 9)
+                      << juce::String (result.strength, 1).paddedLeft (' ', 10) << juce::String (result.ambiguity, 2).paddedLeft (' ', 11)
+                      << juce::String (juce::roundToInt (took)).paddedLeft (' ', 6) << (result.ok ? "" : "   " + result.problem) << std::endl;
+        }
+    }
+}
+
 int main (int argc, char* argv[])
 {
     juce::StringArray args;
@@ -1343,6 +1752,14 @@ int main (int argc, char* argv[])
         args.add (argv[i]);
 
     juce::ScopedJuceInitialiser_GUI juceInitialiser;
+
+    const int detectIndex = args.indexOf ("--detect");
+
+    if (detectIndex >= 0 && detectIndex + 1 < args.size())
+    {
+        detectOnFile (juce::File (args[detectIndex + 1]));
+        return 0;
+    }
 
     // The editor keeps its settings in the user's application data: use a scratch folder for the whole run.
     const auto scratch = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("WaveRefTestsStorage");
