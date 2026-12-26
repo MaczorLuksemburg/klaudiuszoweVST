@@ -1,0 +1,187 @@
+#pragma once
+
+#include <juce_audio_formats/juce_audio_formats.h>
+#include <juce_data_structures/juce_data_structures.h>
+
+#include <algorithm>
+#include <array>
+#include <functional>
+#include <memory>
+#include <vector>
+
+// Exact comparisons are meant here: "untouched" values take exact paths, and edits are compared bit for bit.
+#if defined (__GNUC__) || defined (__clang__)
+ #pragma GCC diagnostic ignored "-Wfloat-equal"
+#endif
+
+// The sound itself, as plain values: layers, their effect blocks, envelopes and modulation.
+// A patch is never changed once it is shared: every edit makes a copy, so undo is a list of
+// pointers and the render threads can keep reading an old one safely.
+namespace hs
+{
+    constexpr int maxLayers  = 8;
+    constexpr int maxModules = 16;   // effects per layer
+    constexpr int maxParams  = 8;
+    constexpr int numMacros  = 8;
+
+    // Modulation sources, read once per hit. Macros and velocity run 0..1, key -1..1 (two octaves around the root).
+    enum Source { sourceMacro1 = 0, sourceVelocity = numMacros, sourceKey, numSources };
+    juce::String sourceName (int source);
+    using SourceValues = std::array<float, numSources>;
+
+    enum class Scale { linear, log, cubic };
+    enum class Unit { plain, semitones, dB, percent, ms, seconds, hz, ratio, pan };
+
+    struct ParamDef
+    {
+        const char* id;       // saved in projects: never rename
+        const char* name;
+        float min, max, def;
+        Scale scale;
+        Unit unit;
+        bool envelope;        // can be drawn over time (the others are fixed for the whole hit)
+        const char* tip;
+
+        float toNorm (float value) const;
+        float fromNorm (float norm) const;
+        juce::String text (float value) const;
+        float parse (const juce::String&) const;
+    };
+
+    struct ChoiceDef
+    {
+        const char* id;
+        const char* name;
+        juce::StringArray options;
+        int def;
+    };
+
+    enum class ModuleType { sample, output, distortion, compressor, filter, eq, transient, reverb, numTypes };
+
+    struct ModuleDef
+    {
+        const char* id;
+        const char* name;
+        const char* tip;
+        std::vector<ParamDef> params;
+        std::vector<ChoiceDef> choices;
+        int columns;          // knob columns in the block
+    };
+
+    const ModuleDef& defOf (ModuleType);
+
+    // Parameter and choice positions inside each module.
+    namespace sampleP { enum { pitch, gain, delay, start, end, fadeIn, fadeOut };  enum { reverse, keytrack, sync }; }
+    namespace outP    { enum { volume, pan, width };                              enum { polarity }; }
+    namespace distP   { enum { drive, bias, lowKeep, tone, out, mix };            enum { mode }; }
+    namespace compP   { enum { threshold, ratio, attack, release, makeup, mix };  enum { lookahead }; }
+    namespace filtP   { enum { cutoff, resonance, spread, mix };                  enum { type, slope }; }
+    namespace eqP     { enum { lowFreq, lowGain, midFreq, midGain, midQ, highFreq, highGain }; }
+    namespace transP  { enum { attack, sustain, speed, mix }; }
+    namespace revP    { enum { size, decay, preDelay, damp, lowCut, width, mix }; }
+
+    // An envelope is an offset from the knob, in the knob's own travel (so semitones, dB or octaves): turning the
+    // knob never touches these points. Offsets that leave the range are only clamped when they are played.
+    struct EnvPoint
+    {
+        float ms = 0.0f, offset = 0.0f;
+        float curve = 0.0f;   // bend of the segment that starts here, -1..1
+        bool operator== (const EnvPoint&) const = default;
+    };
+
+    struct Envelope
+    {
+        std::vector<EnvPoint> points;
+        float depth = 1.0f;   // -1..1
+        bool on = true;
+        bool active() const { return on && ! points.empty() && depth != 0.0f; }
+        float offsetAt (float ms) const;   // before depth
+        bool operator== (const Envelope&) const = default;
+    };
+
+    struct Param
+    {
+        float value = 0.0f;   // in the parameter's own unit
+        Envelope env;
+        std::array<float, numSources> mod {};   // amount per source, in knob travel (-1..1)
+        bool operator== (const Param&) const = default;
+    };
+
+    // The knob's position (0..1, not clamped) with the hit's modulation, before the envelope.
+    float modulatedNorm (const ParamDef&, const Param&, const SourceValues&);
+
+    struct ShapePoint
+    {
+        float x = 0.0f, y = 0.0f;
+        bool operator== (const ShapePoint&) const = default;
+    };
+
+    struct Module
+    {
+        ModuleType type = ModuleType::sample;
+        juce::uint32 id = 0;      // unique in a patch, so the editor can follow a block when it moves
+        bool on = true;
+        std::array<Param, maxParams> params;
+        std::array<int, 3> choices {};
+        std::vector<ShapePoint> shape;   // distortion "Draw" curve, 0..1 both ways, mirrored for negative input
+
+        static Module create (ModuleType, juce::uint32 id);
+        const ModuleDef& def() const { return defOf (type); }
+        bool operator== (const Module&) const = default;
+    };
+
+    // A decoded file, shared between patches.
+    struct SampleData
+    {
+        juce::AudioBuffer<float> audio;       // always two channels
+        double sampleRate = 44100.0;
+        juce::String name, path;
+        juce::MemoryBlock fileBytes;          // the original file, saved inside the project when it is small enough
+        int length() const { return audio.getNumSamples(); }
+
+        static constexpr double maxSeconds = 60.0;
+        static constexpr size_t maxEmbeddedBytes = 12 * 1024 * 1024;
+
+        static std::shared_ptr<const SampleData> fromFile (const juce::File&, juce::String& error);
+        static std::shared_ptr<const SampleData> fromMemory (const juce::MemoryBlock&, const juce::String& name,
+                                                             const juce::String& path);
+    };
+
+    using SamplePtr = std::shared_ptr<const SampleData>;
+
+    struct Layer
+    {
+        SamplePtr sample;
+        juce::String missingFile;   // set when a project's file could not be found
+        bool mute = false, solo = false;
+        Module source, output;
+        std::vector<Module> effects;
+    };
+
+    struct Patch
+    {
+        std::vector<Layer> layers;
+        std::vector<Module> sumEffects;
+        Module sumOutput;
+        int rootNote = 60;
+        std::array<juce::String, numMacros> macroNames;
+        juce::uint32 nextId = 1;
+
+        Patch();
+        Layer& addLayer (SamplePtr);
+        Module& addEffect (int layer, int position, ModuleType);   // layer -1 = the sum
+        std::vector<Module>& effectsOf (int layer);
+        const std::vector<Module>& effectsOf (int layer) const;
+        Module* find (juce::uint32 moduleId);
+        const Module* find (juce::uint32 moduleId) const;
+        bool audible (int layer) const;
+
+        juce::ValueTree toTree() const;
+        static Patch fromTree (const juce::ValueTree&);
+    };
+
+    using PatchPtr = std::shared_ptr<const Patch>;
+
+    // Start delay in ms: the knob, plus the note value when one is chosen.
+    double noteValueMs (int syncChoice, double bpm);
+}

@@ -1,0 +1,86 @@
+#pragma once
+
+#include "Engine.h"
+
+#include <juce_audio_processors/juce_audio_processors.h>
+
+// The patch (layers, blocks, envelopes) lives next to the host parameters: hosts need a fixed parameter list,
+// so automation goes through the eight macros, which can be assigned to any knob.
+class HitStackProcessor : public juce::AudioProcessor
+{
+public:
+    HitStackProcessor();
+    ~HitStackProcessor() override = default;
+
+    void prepareToPlay (double sampleRate, int samplesPerBlock) override;
+    void releaseResources() override {}
+    bool isBusesLayoutSupported (const BusesLayout&) const override;
+    using AudioProcessor::processBlock;
+    void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+
+    juce::AudioProcessorEditor* createEditor() override;
+    bool hasEditor() const override { return true; }
+
+    const juce::String getName() const override { return JucePlugin_Name; }
+    bool acceptsMidi() const override { return true; }
+    bool producesMidi() const override { return false; }
+    bool isMidiEffect() const override { return false; }
+    double getTailLengthSeconds() const override { return 4.0; }
+
+    int getNumPrograms() override { return 1; }
+    int getCurrentProgram() override { return 0; }
+    void setCurrentProgram (int) override {}
+    const juce::String getProgramName (int) override { return "Default"; }
+    void changeProgramName (int, const juce::String&) override {}
+
+    void getStateInformation (juce::MemoryBlock&) override;
+    void setStateInformation (const void*, int) override;
+
+    // ---- the patch (message thread) ----------------------------------------------------------
+    hs::PatchPtr getPatch() const;
+    int patchSerial() const { return serial.load(); }
+
+    // Edits with the same non-empty gesture name in a row are one undo step (a knob drag, a moved point).
+    void edit (const std::function<void (hs::Patch&)>&, const juce::String& gesture = {});
+    void endGesture() { currentGesture.clear(); }
+    bool canUndo() const { return historyIndex > 0; }
+    bool canRedo() const { return historyIndex + 1 < (int) history.size(); }
+    void undo();
+    void redo();
+
+    // Loads a file into a layer, or into a new one when `layer` is -1. Returns the layer, or -1 with an error.
+    int loadSample (const juce::File&, int layer, juce::String& error);
+
+    // The hit the editor shows and the Play button plays: root note, velocity 100, macros where they are now.
+    hs::HitKey viewHit() const;
+    void audition() { auditionPending = true; }
+    double currentBpm() const { return bpm.load(); }
+
+    juce::AudioProcessorValueTreeState apvts;
+    hs::Engine engine;
+    std::atomic<int> uiWidth { 0 };
+
+private:
+    void setPatch (hs::PatchPtr, bool clearHistory);
+    void publish (hs::PatchPtr);
+
+    mutable std::mutex patchMutex;
+    hs::PatchPtr patch;
+    std::atomic<int> serial { 0 };
+    std::vector<hs::PatchPtr> history;
+    int historyIndex = 0;
+    juce::String currentGesture;
+
+    std::array<std::atomic<float>*, hs::numMacros> macroValues {};
+    std::atomic<float>* outValue = nullptr;
+    std::atomic<float>* velocityValue = nullptr;
+    std::atomic<float>* voicesValue = nullptr;
+    std::atomic<float>* triggerValue = nullptr;
+    std::atomic<float>* releaseValue = nullptr;
+    std::atomic<double> bpm { 120.0 };
+    std::atomic<bool> auditionPending { false };
+    std::atomic<int> rootNote { 60 };
+    juce::MidiBuffer midiWithAudition;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (HitStackProcessor)
+};

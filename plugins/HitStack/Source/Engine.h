@@ -1,0 +1,203 @@
+#pragma once
+
+#include "Renderer.h"
+
+#include <juce_audio_basics/juce_audio_basics.h>
+#include <juce_events/juce_events.h>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+
+namespace hs
+{
+    // What makes two hits sound different. Fields the patch doesn't use are set to fixed values, so for example
+    // every velocity shares one render when velocity isn't assigned to anything.
+    struct HitKey
+    {
+        juce::uint64 revision = 0;
+        std::array<juce::uint8, numMacros> macros {};   // 0..255
+        juce::uint8 note = 60, velocity = velocitySteps - 1;
+        float bpm = 120.0f;
+
+        static constexpr int velocitySteps = 32;
+        bool operator== (const HitKey&) const = default;
+        HitInput input (int rootNote) const;
+    };
+
+    // Which hit properties a patch listens to.
+    struct PatchUsage
+    {
+        bool note = false, velocity = false, tempo = false;
+        std::array<bool, numMacros> macros {};
+        static PatchUsage of (const Patch&);
+        HitKey reduce (HitKey key, juce::uint64 revision, int rootNote) const;
+    };
+
+    // Two low-priority threads shared by every HitStack in the process, however many are loaded.
+    class RenderPool
+    {
+    public:
+        struct Client
+        {
+            virtual ~Client() = default;
+            virtual bool renderSomething() = 0;   // does one job; false when there was nothing to do
+
+        private:
+            friend class RenderPool;
+            int busy = 0;
+            bool removed = false;
+        };
+
+        RenderPool();
+        ~RenderPool();
+        void add (Client*);
+        void remove (Client*);   // waits for a running job to finish
+        void wake();             // message thread; the audio thread's requests are picked up by polling
+
+        static constexpr int numThreads = 2;
+
+    private:
+        class Worker;
+        void work (juce::Thread&);
+
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::vector<Client*> clients;
+        size_t next = 0;
+        std::vector<std::unique_ptr<Worker>> workers;
+    };
+
+    // The rendered view of one layer (or of the sum) shown behind the envelope.
+    struct Preview
+    {
+        std::vector<float> left, right;
+        double sampleRate = 48000.0;
+        int layer = -1;
+        double renderMs = 0.0;
+    };
+
+    using PreviewPtr = std::shared_ptr<const Preview>;
+
+    // Plays hits: from the stored render when there is one, otherwise live until the render is ready.
+    class Engine : private RenderPool::Client
+    {
+    public:
+        struct Settings
+        {
+            std::array<float, numMacros> macros {};
+            float outputGain = 1.0f, velocityToLevel = 0.5f, releaseMs = 50.0f;
+            bool mono = false, gate = false;
+        };
+
+        struct Stats { int liveVoices = 0, playingVoices = 0, stored = 0; size_t bytes = 0; bool rendering = false; };
+
+        Engine();
+        ~Engine() override;
+
+        // Message thread.
+        void prepare (double sampleRate);               // audio stopped
+        void setPatch (PatchPtr);
+        void requestPreview (PatchPtr, int layer, const HitKey& hit);
+        PreviewPtr getPreview() const;
+        int previewCount() const { return previewSerial.load(); }
+        Stats stats() const;
+        void setBackgroundRendering (bool shouldRun) { backgroundOn = shouldRun; }   // tests and benchmarks
+        bool waitUntilIdle (int timeoutMs);                                          // tests
+
+        // Audio thread. `offline` renders everything to the end first, so an export never depends on timing.
+        void process (juce::AudioBuffer<float>&, const juce::MidiBuffer&, const Settings&, double bpm, bool offline);
+
+    private:
+        static constexpr int numVoices = 24, liveRenderers = 4, maxStored = 384, maxRecent = 24;
+        static constexpr size_t maxBytes = (size_t) 256 * 1024 * 1024;
+
+        struct Stored
+        {
+            HitKey key;
+            std::vector<float> left, right;
+            std::atomic<int> users { 0 };
+            std::atomic<juce::uint32> lastUse { 0 };
+            size_t bytes() const { return (left.capacity() + right.capacity()) * sizeof (float); }
+        };
+
+        // A patch made ready for the audio thread, with renderers allocated in advance.
+        struct Compiled
+        {
+            PatchPtr patch;
+            juce::uint64 revision = 0;
+            PatchUsage usage;
+            std::array<std::unique_ptr<HitRenderer>, liveRenderers> renderers;
+            std::array<bool, liveRenderers> busy {};   // audio thread only
+            std::atomic<int> users { 0 };
+        };
+
+        struct Voice
+        {
+            bool active = false, held = false;
+            int note = 0;
+            HitKey key;
+            Stored* stored = nullptr;
+            Compiled* compiled = nullptr;
+            int renderer = -1;
+            size_t position = 0;
+            float gain = 1.0f, fade = 1.0f, fadeStep = 0.0f;
+            juce::uint32 age = 0;
+        };
+
+        bool renderSomething() override;
+        std::unique_ptr<Stored> renderHit (const Patch&, const HitKey&, double sampleRate, bool abortWhenStale);
+        void store (std::unique_ptr<Stored>);
+        void collectGarbage();
+        Stored* findStored (const HitKey&);            // call with storeLock held
+
+        void handle (const juce::MidiMessage&, const Settings&, double bpm, bool offline);
+        void noteOn (int note, int velocity, const Settings&, double bpm, bool offline);
+        void renderVoices (float* left, float* right, int count);
+        void release (Voice&);
+        void fadeOut (Voice&, float ms);
+        void adoptPatch();
+
+        juce::SharedResourcePointer<RenderPool> pool;
+        std::atomic<bool> backgroundOn { true };
+        double sampleRate = 48000.0;
+
+        // Audio thread.
+        std::array<Voice, numVoices> voices;
+        Compiled* active = nullptr;
+        juce::uint32 ageCounter = 0;
+        std::array<float, 512> tempL {}, tempR {};
+        std::array<float, 64> tailL {}, tailR {};      // the last bit of a voice that had to give up its renderer
+        int tailLeft = 0;
+
+        // Shared under short spin locks; the audio thread only ever tries them.
+        juce::SpinLock patchLock;
+        Compiled* pending = nullptr;
+        juce::SpinLock storeLock;
+        std::array<Stored*, maxStored> stored {};
+        int numStored = 0;
+        std::atomic<size_t> storedBytes { 0 };
+        std::atomic<juce::uint32> useCounter { 0 };
+
+        juce::AbstractFifo requestFifo { 256 };
+        std::array<HitKey, 256> requests;
+
+        // Message and render threads.
+        mutable std::mutex jobs;
+        std::vector<std::unique_ptr<Compiled>> compiledPatches;
+        PatchPtr latest;
+        PatchUsage latestUsage;
+        std::atomic<juce::uint64> latestRevision { 0 };
+        std::deque<HitKey> wanted;                     // reduced keys
+        std::vector<HitKey> recent;                    // as played, newest first
+        std::vector<HitKey> running;
+        struct PreviewJob { PatchPtr patch; int layer; HitKey hit; };
+        std::unique_ptr<PreviewJob> previewJob;
+        bool previewRunning = false;
+        PreviewPtr preview;
+        std::atomic<int> previewSerial { 0 };
+        std::atomic<int> liveCount { 0 }, playingCount { 0 };
+    };
+}

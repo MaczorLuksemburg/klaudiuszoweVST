@@ -278,6 +278,33 @@ AI-made VST plugins for testing and fun.
 - Bash heredocs in this environment turn `\\n` / `\\x..` escapes into real characters: patch C++ with the Edit
   tool or a Python script written with Write, not inline heredocs containing backslashes.
 
+## HitStack (plugins/HitStack) - prototype, not in the pack yet
+- Layered one-shot sampler for sound design. The first time a hit is heard it is computed live; two low-priority threads
+  shared by all instances (`RenderPool`) render the same hit in the background, and from then on it only plays that
+  render. Not in README / INSTALL / the installers' lists until the user decides it joins the pack.
+- Files: `Patch.*` (the sound as plain values, saved as the state child `PATCH`), `Renderer.*` (patch -> audio for one
+  hit), `Engine.*` (voices, stored renders, threads), `Dsp.h`; UI in `Components` / `WaveEditor` / `Blocks` / `PluginEditor`.
+- Core promise: live and stored are bit-identical, so a sounding hit can switch from one to the other. Both run
+  `HitRenderer`, which always works in the same 64-sample steps from the hit's start. Never make anything depend on the
+  host's block size, on time, or on state shared between hits. `HitStack_Tests` compares them to the bit.
+- `HitKey` = what a hit depends on (note, velocity in 32 steps, macros in 256, tempo). `PatchUsage::reduce` drops what the
+  patch doesn't use, so hits share renders. Macros are read once, at the start of a hit. Velocity > Level, output, Gate
+  release and Mono are applied after the render and cost nothing.
+- Patches are immutable once shared: `HitStackProcessor::edit` copies, changes, publishes; undo is a list of pointers.
+  Edits with the same gesture name are one step (`endGesture()` closes it). After an edit the last 24 played hits are
+  rendered again first.
+- Envelopes are offsets from the knob in the knob's own travel (`ParamDef::toNorm`: semitones, dB, octaves), times depth.
+  The user's rule: turning a knob must never change or lose drawn points. Limits apply only to the value played.
+- Envelope times are in the sound you hear, from the layer's start (after its delay). They are exact to the sample behind
+  any effect: each block reports its latency, later blocks read their envelopes that much earlier, and the renderer runs
+  through the whole latency before the hit starts, so nothing is reported to the host.
+- Sample is always the first block and Output the last; anything between, in any order, the same effect any number of times.
+  Param/choice/module ids in `Patch.cpp` and parameter ids in `PluginProcessor.cpp` are saved: never rename or remove.
+- Hosts need a fixed parameter list, so automation goes through the 8 macros; velocity and key are assigned the same way.
+- Files up to 12 MB are saved inside the project; bigger ones by path only. Samples are cut at 60 s, hits at 20 s.
+- `HitStack_Tests`: `--bench` (CPU live vs stored), `--gui-only` / `--snapshot <dir>` (editor tests and PNGs). Measured on
+  a two-core cloud VM: a patch with every block takes about 5-6 % of a core live, under 0.02 % stored.
+
 ## Targets
 - Systems: Windows, macOS, Linux. DAWs: Logic Pro, Cubase, FL Studio, Ableton Live, Reaper.
 - Formats: VST3 everywhere + AU on macOS (Logic). Pass `${KLAUD_PLUGIN_FORMATS}` and `${KLAUD_PLUGIN_COPY_ARGS}`

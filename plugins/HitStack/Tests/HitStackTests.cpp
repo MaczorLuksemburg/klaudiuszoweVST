@@ -1,0 +1,809 @@
+// Offline checks for HitStack: live and stored playback, envelopes, effects, MIDI, state, plus an optional
+// screenshot of the editor.  Usage: HitStack_Tests [--no-gui] [--snapshot <dir>] [--bench]
+#include "../Source/PluginEditor.h"
+#include "../Source/PluginProcessor.h"
+
+#include <iostream>
+#include <thread>
+
+using namespace hs;
+
+namespace
+{
+    constexpr double sr = 48000.0;
+    int failures = 0;
+
+    void expect (bool condition, const juce::String& what)
+    {
+        std::cout << (condition ? "  ok    " : "  FAIL  ") << what << std::endl;
+        if (! condition)
+            ++failures;
+    }
+
+    using Buffer = juce::AudioBuffer<float>;
+
+    SamplePtr makeSample (int length, const std::function<float (int channel, int i)>& f, double rate = sr)
+    {
+        auto s = std::make_shared<SampleData>();
+        s->audio.setSize (2, length);
+        for (int ch = 0; ch < 2; ++ch)
+            for (int i = 0; i < length; ++i)
+                s->audio.setSample (ch, i, f (ch, i));
+        s->sampleRate = rate;
+        s->name = "test";
+
+        // A real WAV inside, so state tests can save and reload it.
+        juce::WavAudioFormat wav;
+        std::unique_ptr<juce::OutputStream> stream = std::make_unique<juce::MemoryOutputStream> (s->fileBytes, false);
+        if (auto writer = wav.createWriterFor (stream, juce::AudioFormatWriterOptions().withSampleRate (rate).withNumChannels (2)
+                                                           .withBitsPerSample (32)
+                                                           .withSampleFormat (juce::AudioFormatWriterOptions::SampleFormat::floatingPoint)))
+            writer->writeFromAudioSampleBuffer (s->audio, 0, length);
+        return s;
+    }
+
+    SamplePtr noise (int length = 9600)
+    {
+        auto random = std::make_shared<juce::Random> (7);
+        return makeSample (length, [random] (int, int) { return random->nextFloat() - 0.5f; });
+    }
+
+    SamplePtr sine (double hz, int length = 24000, double rate = sr, float level = 0.5f)
+    {
+        return makeSample (length, [=] (int, int i)
+                           { return level * (float) std::sin (juce::MathConstants<double>::twoPi * hz * i / rate); }, rate);
+    }
+
+    SamplePtr kick()
+    {
+        double phase = 0.0;
+        std::vector<float> v;
+        for (int i = 0; i < 19200; ++i)
+        {
+            const double t = i / sr;
+            phase += juce::MathConstants<double>::twoPi * (48.0 + 190.0 * std::exp (-t * 28.0)) / sr;
+            v.push_back ((float) (0.9 * std::sin (phase) * std::exp (-t * 9.0)));
+        }
+        return makeSample ((int) v.size(), [v] (int, int i) { return v[(size_t) i]; });
+    }
+
+    struct Note { int time, note, velocity; bool on = true; };
+
+    Buffer play (HitStackProcessor& p, int length, const std::vector<Note>& notes, int blockSize = 512)
+    {
+        Buffer out (2, length);
+        for (int start = 0; start < length; start += blockSize)
+        {
+            const int n = std::min (blockSize, length - start);
+            Buffer block (out.getArrayOfWritePointers(), 2, start, n);
+            juce::MidiBuffer midi;
+            for (auto& e : notes)
+                if (e.time >= start && e.time < start + n)
+                    midi.addEvent (e.on ? juce::MidiMessage::noteOn (1, e.note, (juce::uint8) e.velocity)
+                                        : juce::MidiMessage::noteOff (1, e.note), e.time - start);
+            p.processBlock (block, midi);
+        }
+        return out;
+    }
+
+    std::unique_ptr<HitStackProcessor> make (bool background = false)
+    {
+        auto p = std::make_unique<HitStackProcessor>();
+        p->engine.setBackgroundRendering (background);
+        p->prepareToPlay (sr, 512);
+        return p;
+    }
+
+    float difference (const Buffer& a, const Buffer& b, int from = 0)
+    {
+        float d = 0.0f;
+        for (int ch = 0; ch < 2; ++ch)
+            for (int i = from; i < std::min (a.getNumSamples(), b.getNumSamples()); ++i)
+                d = std::max (d, std::abs (a.getSample (ch, i) - b.getSample (ch, i)));
+        return d;
+    }
+
+    bool sane (const Buffer& b, float limit = 100.0f)
+    {
+        for (int ch = 0; ch < 2; ++ch)
+            for (int i = 0; i < b.getNumSamples(); ++i)
+                if (! (std::abs (b.getSample (ch, i)) < limit))
+                    return false;
+        return true;
+    }
+
+    float rmsDb (const Buffer& b, int from, int count, int ch = 0)
+    {
+        return juce::Decibels::gainToDecibels (b.getRMSLevel (ch, from, count), -200.0f);
+    }
+
+    double frequency (const Buffer& b, int from, int count)
+    {
+        double first = -1.0, last = -1.0;
+        int crossings = 0;
+        for (int i = from + 1; i < from + count; ++i)
+        {
+            const float a = b.getSample (0, i - 1), c = b.getSample (0, i);
+            if (a < 0.0f && c >= 0.0f)
+            {
+                last = i - 1 + a / (a - c);
+                if (first < 0.0) first = last; else ++crossings;
+            }
+        }
+        return crossings / (last - first) * sr;
+    }
+
+    // Every block type, envelopes, delays, macros and velocity in one patch.
+    void fillRichPatch (Patch& p)
+    {
+        auto& a = p.addLayer (kick());
+        a.source.params[sampleP::pitch].env.points = { { 0.0f, 0.3f, -0.4f }, { 40.0f, 0.0f }, { 400.0f, -0.05f } };
+        a.source.params[sampleP::pitch].mod[sourceVelocity] = 0.05f;
+        p.addEffect (0, 99, ModuleType::distortion).params[distP::drive].env.points = { { 0.0f, 0.0f }, { 100.0f, 0.4f, 0.5f }, { 300.0f, -0.2f } };
+        p.layers[0].effects[0].params[distP::lowKeep].value = 90.0f;
+        p.layers[0].effects[0].params[distP::tone].value = 9000.0f;
+        p.addEffect (0, 99, ModuleType::compressor).choices[compP::lookahead] = 2;
+        p.addEffect (0, 99, ModuleType::distortion).choices[distP::mode] = dsp::drawShape;
+
+        p.addLayer (noise());
+        p.layers[1].source.params[sampleP::delay].value = 12.5f;
+        p.layers[1].source.params[sampleP::start].mod[sourceMacro1] = 0.5f;
+        p.addEffect (1, 99, ModuleType::filter).params[filtP::cutoff].env.points = { { 0.0f, 0.3f }, { 80.0f, -0.4f, 0.3f } };
+        p.addEffect (1, 99, ModuleType::transient).params[transP::attack].value = 60.0f;
+        p.addEffect (1, 99, ModuleType::eq).params[eqP::midGain].env.points = { { 0.0f, 0.2f }, { 90.0f, -0.2f } };
+        p.addEffect (-1, 99, ModuleType::reverb).params[revP::decay].value = 0.4f;
+        p.addEffect (-1, 99, ModuleType::distortion).params[distP::mix].value = 30.0f;
+        p.sumOutput.params[outP::pan].env.points = { { 0.0f, -0.2f }, { 200.0f, 0.2f } };
+    }
+
+    //==============================================================================
+    void testPlayback()
+    {
+        std::cout << "Playback" << std::endl;
+        {
+            auto p = make();
+            const auto s = noise();
+            p->edit ([&] (Patch& patch) { patch.addLayer (s); });
+            const auto out = play (*p, 12000, { { 100, 60, 127 } });
+            float d = 0.0f;
+            for (int ch = 0; ch < 2; ++ch)
+                for (int i = 0; i < 12000; ++i)
+                    d = std::max (d, std::abs (out.getSample (ch, i)
+                                               - (i >= 100 && i - 100 < s->length() ? s->audio.getSample (ch, i - 100) : 0.0f)));
+            expect (d == 0.0f, "an untouched layer plays the file bit for bit");
+            expect (p->getLatencySamples() == 0, "no latency reported");
+        }
+
+        const std::vector<Note> notes { { 37, 60, 100 }, { 15000, 67, 40 }, { 30011, 48, 127 } };
+        Buffer live;
+        {
+            auto p = make (false);
+            p->edit (fillRichPatch);
+            live = play (*p, 96000, notes, 512);
+            expect (sane (live, 8.0f) && live.getMagnitude (0, 96000) > 0.1f, "a patch with every block plays");
+            const auto tiny = [&] { auto q = make (false); q->edit (fillRichPatch); return play (*q, 96000, notes, 61); }();
+            expect (difference (live, tiny) == 0.0f, "block size doesn't change a sample");
+        }
+        {
+            auto p = make (true);
+            p->edit (fillRichPatch);
+            play (*p, 96000, notes);
+            expect (p->engine.waitUntilIdle (20000), "background renders finish");
+            expect (p->engine.stats().stored == 3, "each different hit is stored once (" + juce::String (p->engine.stats().stored) + ")");
+            play (*p, 200000, {});
+            const auto stored = play (*p, 96000, notes);
+            expect (difference (live, stored) == 0.0f, "stored playback is identical to live, to the bit");
+
+            // Switching from live to stored in the middle of a sounding hit.
+            auto q = make (false);
+            q->edit (fillRichPatch);
+            Buffer mixed (2, 96000);
+            int liveBlocks = 0, storedBlocks = 0;
+            for (int start = 0; start < 96000; start += 480)
+            {
+                if (start == 4800)
+                {
+                    q->engine.setBackgroundRendering (true);
+                    q->engine.waitUntilIdle (20000);
+                }
+                Buffer block (mixed.getArrayOfWritePointers(), 2, start, 480);
+                juce::MidiBuffer midi;
+                for (auto& e : notes)
+                    if (e.time >= start && e.time < start + 480)
+                        midi.addEvent (juce::MidiMessage::noteOn (1, e.note, (juce::uint8) e.velocity), e.time - start);
+                q->processBlock (block, midi);
+                const auto s = q->engine.stats();
+                (start < 4800 ? liveBlocks : storedBlocks) += start < 14400 ? s.liveVoices : 0;
+            }
+            expect (difference (live, mixed) == 0.0f && liveBlocks > 0 && storedBlocks == 0,
+                    "a sounding hit moves from live to stored without a trace");
+        }
+        {
+            auto p = make (false);
+            p->edit (fillRichPatch);
+            p->setNonRealtime (true);
+            const auto exported = play (*p, 96000, notes);
+            expect (difference (live, exported) == 0.0f, "an offline export is identical too");
+
+            std::vector<Note> crowd;
+            for (int i = 0; i < 12; ++i)
+                crowd.push_back ({ i * 200, 50 + i, 100 });
+            auto a = make (false), b = make (true);
+            a->setNonRealtime (true);
+            for (auto* x : { a.get(), b.get() })
+                x->edit (fillRichPatch);
+            play (*b, 48000, crowd);
+            b->engine.waitUntilIdle (20000);
+            play (*b, 200000, {});
+            expect (difference (play (*a, 48000, crowd), play (*b, 48000, crowd)) == 0.0f, "12 overlapping new notes export completely");
+        }
+    }
+
+    void testEnvelopes()
+    {
+        std::cout << "Envelopes" << std::endl;
+        const auto dc = makeSample (24000, [] (int, int) { return 0.25f; });
+        const auto stepAt = [&] (const std::function<void (Patch&)>& extra)
+        {
+            auto p = make();
+            p->edit ([&] (Patch& patch)
+            {
+                patch.addLayer (dc);
+                patch.layers[0].output.params[outP::volume].env.points = { { 0.0f, 0.0f }, { 50.0f, 0.0f }, { 50.0f, -1.0f } };
+                extra (patch);
+            });
+            const auto out = play (*p, 12000, { { 0, 60, 127 } });
+            int at = -1;
+            for (int i = 1; i < 12000 && at < 0; ++i)
+                if (std::abs (out.getSample (0, i - 1)) > 0.05f && std::abs (out.getSample (0, i)) < 1.0e-6f)
+                    at = i;
+            return at;
+        };
+        expect (stepAt ([] (Patch&) {}) == 2400, "a volume step drawn at 50 ms lands on sample 2400");
+        const int late = stepAt ([] (Patch& p)
+        {
+            p.addEffect (0, 0, ModuleType::distortion);
+            p.addEffect (0, 1, ModuleType::compressor).choices[compP::lookahead] = 2;
+            p.addEffect (0, 2, ModuleType::distortion);
+        });
+        expect (late == 2400, "and stays there behind oversampling and lookahead (" + juce::String (late) + ")");
+
+        const auto impulse = makeSample (4800, [] (int, int i) { return i == 1000 ? 0.5f : 0.0f; });
+        auto p = make();
+        p->edit ([&] (Patch& patch)
+        {
+            patch.addLayer (impulse);
+            patch.addEffect (0, 0, ModuleType::distortion).params[distP::drive].value = 0.0f;
+            patch.addEffect (0, 1, ModuleType::compressor).choices[compP::lookahead] = 1;
+            patch.addEffect (-1, 0, ModuleType::distortion).params[distP::drive].value = 0.0f;
+        });
+        const auto out = play (*p, 6000, { { 0, 60, 127 } });
+        int peak = 0;
+        for (int i = 0; i < 6000; ++i)
+            if (std::abs (out.getSample (0, i)) > std::abs (out.getSample (0, peak)))
+                peak = i;
+        expect (peak == 1000, "effects don't move the sound (" + juce::String (peak) + ")");
+
+        // Turning the knob: the drawn points are never touched, only what is played is limited.
+        const auto& def = defOf (ModuleType::distortion).params[distP::drive];
+        Param drive;
+        drive.value = def.def;
+        drive.env.points = { { 0.0f, 0.5f, 0.3f }, { 30.0f, -0.2f }, { 90.0f, 0.1f } };
+        auto turned = drive;
+        turned.value = def.max;
+        ParamPlayer player;
+        std::array<float, 64> v {};
+        player.prepare (def, turned, sr);
+        player.start ({});
+        player.fill (v.data(), 0, 64);
+        expect (v[0] == def.max && turned.env == drive.env, "a knob at full keeps the envelope, the sound just stops at the limit");
+        turned.value = drive.value;
+        ParamPlayer a, b;
+        std::array<float, 64> va {}, vb {};
+        a.prepare (def, drive, sr);  a.start ({});  a.fill (va.data(), 900, 64);
+        b.prepare (def, turned, sr); b.start ({});  b.fill (vb.data(), 900, 64);
+        expect (va == vb, "turning it back gives the same sound again");
+
+        bool same = true;
+        a.start ({});
+        for (int i = 0; i < 6400; i += 64)
+        {
+            a.fill (va.data(), i, 64);
+            for (int k = 0; k < 64; ++k)
+            {
+                const float expected = def.fromNorm (def.toNorm (drive.value) + drive.env.offsetAt ((float) ((i + k) * 1000.0 / sr)));
+                same = same && std::abs (expected - va[(size_t) k]) < 0.01f;
+            }
+        }
+        expect (same, "the editor's curve and the played curve agree");
+    }
+
+    void testSamplePart()
+    {
+        std::cout << "Sample block" << std::endl;
+        const auto start = [] (const std::function<void (Layer&)>& set)
+        {
+            auto p = make();
+            p->edit ([&] (Patch& patch) { set (patch.addLayer (noise())); });
+            const auto out = play (*p, 24000, { { 0, 60, 127 } });
+            for (int i = 0; i < 24000; ++i)
+                if (out.getSample (0, i) != 0.0f)
+                    return i;
+            return -1;
+        };
+        expect (start ([] (Layer& l) { l.source.params[sampleP::delay].value = 10.0f; }) == 480, "a 10 ms delay is 480 samples");
+        expect (start ([] (Layer& l) { l.source.choices[sampleP::sync] = 4; }) == 6000, "+1/16 at 120 BPM is 125 ms");
+
+        const auto rendered = [] (SamplePtr s, float semitones, int note)
+        {
+            auto p = make();
+            p->edit ([&] (Patch& patch) { patch.addLayer (s).source.params[sampleP::pitch].value = semitones; });
+            return play (*p, 20000, { { 0, note, 127 } });
+        };
+        const auto up = rendered (sine (440.0), 12.0f, 60);
+        expect (std::abs (frequency (up, 1000, 9000) - 880.0) < 0.05, "+12 st doubles the frequency");
+        const auto key = rendered (sine (440.0), 0.0f, 67);
+        expect (std::abs (frequency (key, 1000, 12000) - 440.0 * std::pow (2.0, 7.0 / 12.0)) < 0.05, "notes transpose from the root");
+        const auto alias = rendered (sine (15000.0), 12.0f, 60);
+        expect (rmsDb (alias, 1000, 8000) < -70.0f, "15 kHz an octave up doesn't fold back (" + juce::String (rmsDb (alias, 1000, 8000), 1) + " dB)");
+
+        const auto converted = rendered (sine (1000.0, 22050, 44100.0), 0.0f, 60);
+        double error = 0.0;
+        for (int i = 1000; i < 15000; ++i)
+            error = std::max (error, std::abs (converted.getSample (0, i) - 0.5 * std::sin (juce::MathConstants<double>::twoPi * 1000.0 * i / sr)));
+        expect (error < 1.0e-4, "a 44.1 kHz file at 48 kHz is clean (error " + juce::String (juce::Decibels::gainToDecibels (error * 2.0, -200.0), 1) + " dB)");
+
+        auto p = make();
+        const auto s = noise();
+        p->edit ([&] (Patch& patch) { patch.addLayer (s).source.choices[sampleP::reverse] = 1; });
+        const auto back = play (*p, 9600, { { 0, 60, 127 } });
+        expect (back.getSample (0, 0) == s->audio.getSample (0, 9599) && back.getSample (1, 9599) == s->audio.getSample (1, 0), "reverse");
+    }
+
+    void testEffects()
+    {
+        std::cout << "Effects" << std::endl;
+        const auto run = [] (SamplePtr s, const std::function<void (Patch&)>& set, int length = 48000)
+        {
+            auto p = make();
+            p->edit ([&] (Patch& patch) { patch.addLayer (s); set (patch); });
+            return play (*p, length, { { 0, 60, 127 } });
+        };
+
+        const auto dry = run (sine (1000.0), [] (Patch&) {});
+        const auto filtered = run (sine (8000.0), [] (Patch& p) { p.addEffect (0, 0, ModuleType::filter).params[filtP::cutoff].value = 1000.0f; });
+        const auto curve = dsp::SvfCoefs::magnitude (dsp::SvfCoefs::lowPass, 1000.0f, dsp::filterQ (10.0f), 0.0f, (float) sr, 8000.0f)
+                         * dsp::SvfCoefs::magnitude (dsp::SvfCoefs::lowPass, 1000.0f, 0.7071f, 0.0f, (float) sr, 8000.0f);
+        const float measured = rmsDb (filtered, 6000, 12000) - rmsDb (dry, 6000, 12000);
+        expect (std::abs (measured - juce::Decibels::gainToDecibels (curve)) < 0.1f, "filter matches the drawn response (" + juce::String (measured, 1) + " dB)");
+
+        const auto boosted = run (sine (1000.0), [] (Patch& p)
+        {
+            auto& m = p.addEffect (0, 0, ModuleType::eq);
+            m.params[eqP::midFreq].value = 1000.0f;
+            m.params[eqP::midGain].value = 6.0f;
+        });
+        expect (std::abs (rmsDb (boosted, 6000, 12000) - rmsDb (dry, 6000, 12000) - 6.0f) < 0.05f, "EQ bell gives the gain on its knob");
+
+        const auto squeezed = run (sine (1000.0), [] (Patch& p)
+        {
+            auto& m = p.addEffect (0, 0, ModuleType::compressor);
+            m.params[compP::threshold].value = -26.0f;
+            m.params[compP::ratio].value = 4.0f;
+            m.params[compP::attack].value = 0.05f;
+            m.params[compP::release].value = 1000.0f;
+        });
+        const float reduction = rmsDb (squeezed, 12000, 6000) - rmsDb (dry, 12000, 6000);
+        expect (std::abs (reduction + 15.0f) < 0.6f, "20 dB over at 4:1 comes down by 15 dB (" + juce::String (reduction, 1) + ")");
+
+        const auto low = run (sine (100.0), [] (Patch& p)
+        {
+            auto& m = p.addEffect (0, 0, ModuleType::distortion);
+            m.params[distP::drive].value = 0.0f;
+            m.choices[distP::mode] = dsp::hardShape;
+        });
+        expect (difference (low, run (sine (100.0), [] (Patch&) {}), 200) < 2.0e-3f, "distortion below its limit is transparent");
+
+        const auto folded = run (sine (13000.0, 24000, sr, 0.9f), [] (Patch& p)
+        {
+            auto& m = p.addEffect (0, 0, ModuleType::distortion);
+            m.params[distP::drive].value = 12.0f;
+        });
+        // The third harmonic (39 kHz) would fold to 9 kHz without oversampling.
+        std::complex<double> sum = 0.0;
+        for (int i = 4800; i < 14400; ++i)
+            sum += (double) folded.getSample (0, i) * std::polar (1.0, -juce::MathConstants<double>::twoPi * 9000.0 * i / sr);
+        const double fold = juce::Decibels::gainToDecibels (std::abs (sum) * 2.0 / 9600.0, -200.0);
+        expect (fold < -65.0, "distortion doesn't alias (" + juce::String (fold, 1) + " dB)");
+
+        const auto click = makeSample (480, [] (int, int i) { return i < 48 ? 0.9f : 0.0f; });
+        const auto room = run (click, [] (Patch& p)
+        {
+            auto& m = p.addEffect (-1, 0, ModuleType::reverb);
+            m.params[revP::mix].value = 100.0f;
+            m.params[revP::decay].value = 1.0f;
+            m.params[revP::damp].value = 20000.0f;
+            m.params[revP::lowCut].value = 20.0f;
+        }, 72000);
+        const float fall = rmsDb (room, 12000, 4800) - rmsDb (room, 12000 + 24000, 4800);
+        expect (std::abs (fall - 30.0f) < 5.0f, "a 1 s reverb falls 30 dB in half a second (" + juce::String (fall, 1) + ")");
+
+        const auto shaped = [&] (float attack, float sustain)
+        {
+            return run (kick(), [=] (Patch& p)
+            {
+                auto& m = p.addEffect (0, 0, ModuleType::transient);
+                m.params[transP::attack].value = attack;
+                m.params[transP::sustain].value = sustain;
+            });
+        };
+        const auto flat = shaped (0.0f, 0.0f), punch = shaped (100.0f, 0.0f), tight = shaped (0.0f, -100.0f);
+        expect (difference (flat, run (kick(), [] (Patch&) {})) < 1.0e-6f, "transient shaper at zero changes nothing");
+        expect (punch.getMagnitude (0, 480) > 1.8f * flat.getMagnitude (0, 480) && rmsDb (tight, 9600, 4800) < rmsDb (flat, 9600, 4800) - 3.0f,
+                "attack gets louder, sustain gets shorter");
+
+        const auto order = [&] (bool swap)
+        {
+            return run (noise(), [=] (Patch& p)
+            {
+                p.addEffect (0, 0, ModuleType::filter);
+                p.addEffect (0, swap ? 0 : 1, ModuleType::distortion).params[distP::drive].value = 30.0f;
+            });
+        };
+        expect (difference (order (false), order (true)) > 0.05f, "the order of blocks matters");
+        const auto twice = run (sine (100.0), [] (Patch& p)
+        {
+            p.addEffect (0, 0, ModuleType::distortion);
+            p.addEffect (0, 1, ModuleType::distortion);
+        });
+        const auto once = run (sine (100.0), [] (Patch& p) { p.addEffect (0, 0, ModuleType::distortion); });
+        expect (difference (once, twice) > 0.05f, "the same effect can be used twice");
+
+        const auto still = run (kick(), [] (Patch& p) { p.addEffect (0, 0, ModuleType::distortion).params[distP::bias].value = 80.0f; }, 60000);
+        expect (std::abs (still.getSample (0, 40000)) < 1.0e-5f, "bias leaves no offset behind");
+    }
+
+    void testMidi()
+    {
+        std::cout << "MIDI" << std::endl;
+        {
+            auto p = make (true);
+            p->edit ([] (Patch& patch) { patch.addLayer (kick()).source.choices[sampleP::keytrack] = 0; });
+            play (*p, 24000, { { 0, 60, 30 }, { 1000, 64, 90 }, { 2000, 50, 127 } });
+            p->engine.waitUntilIdle (10000);
+            expect (p->engine.stats().stored == 1, "notes and velocities share one render when nothing depends on them");
+
+            p->edit ([] (Patch& patch) { patch.layers[0].source.params[sampleP::gain].mod[sourceVelocity] = 0.3f; });
+            p->engine.waitUntilIdle (10000);
+            expect (p->engine.stats().stored == 3, "with velocity assigned, the last played hits are rendered again on their own ("
+                                                     + juce::String (p->engine.stats().stored) + ")");
+        }
+        {
+            auto p = make();
+            p->apvts.getParameter ("vel_level")->setValueNotifyingHost (0.0f);
+            p->edit ([] (Patch& patch)
+            {
+                auto& l = patch.addLayer (sine (500.0));
+                l.output.params[outP::volume].value = -24.0f;
+                l.output.params[outP::volume].mod[sourceVelocity] = 24.0f / 72.0f;
+                l.output.params[outP::volume].mod[sourceMacro1 + 2] = -12.0f / 72.0f;
+            });
+            const float loud = rmsDb (play (*p, 30000, { { 0, 60, 127 } }), 2000, 9600);
+            const float quiet = rmsDb (play (*p, 30000, { { 0, 60, 1 } }), 2000, 9600);
+            p->apvts.getParameter ("macro3")->setValueNotifyingHost (1.0f);
+            const float macro = rmsDb (play (*p, 30000, { { 0, 60, 127 } }), 2000, 9600);
+            expect (std::abs (loud - quiet - 24.0f) < 0.01f, "velocity moves a knob like a macro");
+            expect (std::abs (loud - macro - 12.0f) < 0.01f, "macros reach the sound");
+        }
+        {
+            auto p = make();
+            p->apvts.getParameter ("trigger")->setValueNotifyingHost (1.0f);
+            p->edit ([] (Patch& patch) { patch.addLayer (sine (500.0)); });
+            const auto out = play (*p, 24000, { { 0, 60, 127 }, { 4800, 60, 0, false } });
+            expect (rmsDb (out, 1000, 3000) > -10.0f && out.getMagnitude (7300, 10000) == 0.0f, "Gate stops the sound on note-off");
+            p->apvts.getParameter ("trigger")->setValueNotifyingHost (0.0f);
+            p->apvts.getParameter ("voices")->setValueNotifyingHost (1.0f);
+            play (*p, 30000, {});
+            const auto mono = play (*p, 24000, { { 0, 60, 127 }, { 4800, 72, 127 } });
+            expect (std::abs (frequency (mono, 6000, 4000) - 1000.0) < 0.1, "Mono cuts the previous hit");
+        }
+        {
+            auto p = make();
+            p->edit (fillRichPatch);
+            std::vector<Note> many;
+            for (int i = 0; i < 60; ++i)
+                many.push_back ({ i * 700, 30 + i, 1 + i * 2 });
+            expect (sane (play (*p, 96000, many), 30.0f), "60 different hits live, without the background");
+        }
+    }
+
+    void testState()
+    {
+        std::cout << "State and undo" << std::endl;
+        auto p = make();
+        p->edit (fillRichPatch);
+        p->edit ([] (Patch& patch) { patch.macroNames[2] = "Punch"; patch.rootNote = 55; patch.layers[1].solo = true; });
+        p->apvts.getParameter ("macro1")->setValueNotifyingHost (0.4f);
+        juce::MemoryBlock state;
+        p->getStateInformation (state);
+
+        auto q = make();
+        q->setStateInformation (state.getData(), (int) state.getSize());
+        const auto a = p->getPatch(), b = q->getPatch();
+        bool same = b->layers.size() == a->layers.size() && b->sumEffects == a->sumEffects && b->sumOutput == a->sumOutput
+                 && b->rootNote == 55 && b->macroNames[2] == "Punch" && b->layers[1].solo;
+        for (size_t i = 0; same && i < a->layers.size(); ++i)
+            same = a->layers[i].source == b->layers[i].source && a->layers[i].output == b->layers[i].output && a->layers[i].effects == b->layers[i].effects;
+        expect (same, "a project brings back every block, envelope and assignment");
+        expect (difference (play (*p, 48000, { { 0, 62, 90 } }), play (*q, 48000, { { 0, 62, 90 } })) == 0.0f,
+                "and the same sound, with the samples saved inside (" + juce::String (state.getSize() / 1024) + " KB)");
+        q->setStateInformation ("garbage", 7);
+        expect (q->getPatch()->layers.size() == 2, "broken state is ignored");
+
+        const int steps = 5;
+        const auto before = p->getPatch();
+        for (int i = 0; i < steps; ++i)
+            p->edit ([i] (Patch& patch) { patch.layers[0].source.params[0].value = (float) i; }, "drag");
+        p->endGesture();
+        p->undo();
+        expect (p->getPatch() == before && p->canRedo(), "a whole drag is one undo step");
+        p->redo();
+        expect (p->getPatch()->layers[0].source.params[0].value == 4.0f, "redo");
+    }
+
+    void testStress()
+    {
+        std::cout << "Stress" << std::endl;
+        auto p = make (true);
+        p->edit (fillRichPatch);
+        std::atomic<bool> stop { false }, ok { true };
+        std::thread audio ([&]
+        {
+            juce::Random r (3);
+            Buffer block (2, 256);
+            while (! stop)
+            {
+                juce::MidiBuffer midi;
+                if (r.nextInt (6) == 0)
+                    midi.addEvent (juce::MidiMessage::noteOn (1, 40 + r.nextInt (40), (juce::uint8) (1 + r.nextInt (127))), r.nextInt (256));
+                p->processBlock (block, midi);
+                if (! sane (block, 200.0f))
+                    ok = false;
+                juce::Thread::sleep (1);
+            }
+        });
+
+        juce::Random r (5);
+        const auto end = juce::Time::getMillisecondCounter() + 6000;
+        while (juce::Time::getMillisecondCounter() < end)
+        {
+            p->edit ([&] (Patch& patch)
+            {
+                const int layer = r.nextInt (3) - 1;
+                auto& list = patch.effectsOf (layer);
+                const int action = r.nextInt (6);
+                if (action == 0 && list.size() < 4)
+                    patch.addEffect (layer, r.nextInt (4), (ModuleType) (2 + r.nextInt (6)));
+                else if (action == 1 && ! list.empty())
+                    list.erase (list.begin() + r.nextInt ((int) list.size()));
+                else
+                {
+                    auto& m = ! list.empty() ? list[(size_t) r.nextInt ((int) list.size())] : patch.sumOutput;
+                    const auto n = (int) m.def().params.size();
+                    const auto k = (size_t) r.nextInt (n);
+                    auto& param = m.params[k];
+                    param.value = m.def().params[k].fromNorm (r.nextFloat());
+                    if (action == 2)
+                        param.env.points = { { 0.0f, r.nextFloat() * 2 - 1, r.nextFloat() * 2 - 1 }, { r.nextFloat() * 200.0f, r.nextFloat() * 2 - 1 } };
+                    if (action == 3)
+                        param.mod[(size_t) r.nextInt (numSources)] = r.nextFloat() * 2 - 1;
+                }
+            });
+            if (r.nextInt (4) == 0)
+                p->engine.requestPreview (p->getPatch(), r.nextInt (3) - 1, p->viewHit());
+            juce::Thread::sleep (r.nextInt (12));
+        }
+        stop = true;
+        audio.join();
+        expect (ok, "random edits while playing: always finite");
+        expect (p->engine.waitUntilIdle (30000), "and the render threads catch up");
+    }
+
+    //==============================================================================
+    void saveSnapshot (juce::Component& component, const juce::File& file, float scale = 1.0f)
+    {
+        const auto image = component.createComponentSnapshot (component.getLocalBounds(), true, scale);
+        file.deleteFile();
+        juce::FileOutputStream stream (file);
+        juce::PNGImageFormat png;
+        expect (stream.openedOk() && png.writeImageToStream (image, stream), "wrote " + file.getFullPathName());
+    }
+
+    juce::MouseEvent mouse (juce::Component& c, juce::Point<float> at, juce::Point<float> down, int modifiers = juce::ModifierKeys::leftButtonModifier)
+    {
+        const auto now = juce::Time::getCurrentTime();
+        return { juce::Desktop::getInstance().getMainMouseSource(), at, juce::ModifierKeys (modifiers), 1.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                 &c, &c, now, down, now, 1, at != down };
+    }
+
+    void testGui (const juce::File& folder)
+    {
+        std::cout << "GUI" << std::endl;
+        folder.createDirectory();
+        auto p = make (true);
+        std::unique_ptr<juce::AudioProcessorEditor> editor (p->createEditor());
+        auto& view = static_cast<HitStackEditor*> (editor.get())->mainView();
+        const auto settle = [&]
+        {
+            view.update();
+            p->engine.waitUntilIdle (20000);
+            view.update();
+        };
+        settle();
+        saveSnapshot (*editor, folder.getChildFile ("hitstack-empty.png"));
+
+        p->edit (fillRichPatch);
+        settle();
+        expect (view.state().layer == 0, "the first layer opens by itself");
+
+        // Click the drive knob's envelope into shape, then turn the knob: the points must not move.
+        const auto layer = [&] { return p->getPatch()->layers[0]; };
+        const auto drive = [&] { return layer().effects[0].params[distP::drive]; };
+        p->edit ([] (Patch& patch) { patch.layers[0].effects[0].params[distP::drive].env = {}; });
+        view.state().select ({ layer().effects[0].id, distP::drive });
+        settle();
+        auto& wave = view.waveEditor();
+        const auto at = wave.pointPosition (100.0, 0.75f);
+        wave.mouseDown (mouse (wave, at, at));
+        const auto to = wave.pointPosition (120.0, 0.6f);
+        wave.mouseDrag (mouse (wave, to, at));
+        wave.mouseUp (mouse (wave, to, at));
+        const auto& def = defOf (ModuleType::distortion).params[distP::drive];
+        const auto drawn = drive().env;
+        expect (drawn.points.size() == 3 && std::abs (drawn.points[1].ms - 120.0f) < 0.6f
+                    && std::abs (def.toNorm (drive().value) + drawn.points[1].offset - 0.6f) < 0.01f,
+                "clicking the waveform draws a point where the mouse is (" + juce::String (drawn.points[1].ms, 2) + " ms)");
+        view.state().change ({ layer().effects[0].id, distP::drive }, [] (Param& q) { q.value = 48.0f; });
+        settle();
+        expect (drive().env == drawn, "turning the knob to full leaves the drawing alone");
+        saveSnapshot (*editor, folder.getChildFile ("hitstack-limit.png"));
+        p->undo();
+        expect (drive().env == drawn && drive().value == def.def, "undo takes back the knob only");
+        settle();
+        const auto point = wave.pointPosition (drawn.points[1].ms, def.toNorm (drive().value) + drawn.points[1].offset);
+        wave.mouseDown (mouse (wave, point, point, juce::ModifierKeys::rightButtonModifier));
+        expect (drive().env.points.size() == 2, "right-click removes a point");
+        p->undo();
+
+        p->edit ([] (Patch& patch)
+        {
+            auto& q = patch.layers[0].effects[0].params[distP::drive];
+            q.env.points = { { 0.0f, 0.05f, -0.5f }, { 45.0f, 0.45f, 0.4f }, { 140.0f, 0.15f }, { 260.0f, -0.2f } };
+            q.mod[sourceVelocity] = 0.2f;
+            q.mod[0] = -0.1f;
+            patch.macroNames[0] = "Punch";
+            patch.layers[0].effects[0].params[distP::mix].mod[0] = 0.3f;
+        });
+        settle();
+        saveSnapshot (*editor, folder.getChildFile ("hitstack-layer1.png"));
+        view.state().selectLayer (1);
+        settle();
+        saveSnapshot (*editor, folder.getChildFile ("hitstack-layer2.png"));
+        view.state().selectLayer (-1);
+        settle();
+        saveSnapshot (*editor, folder.getChildFile ("hitstack-sum.png"));
+
+        // Blocks: move the first effect behind the second, remove, undo.
+        view.state().selectLayer (0);
+        settle();
+        const auto first = layer().effects[0].id, second = layer().effects[1].id;
+        auto* block = view.chainView().block (first);
+        auto* other = view.chainView().block (second);
+        const auto grab = juce::Point<float> (80.0f, 10.0f);
+        const auto target = block->getLocalPoint (other, juce::Point<float> ((float) other->getWidth() - 10.0f, 10.0f));
+        block->mouseDown (mouse (*block, grab, grab));
+        block->mouseDrag (mouse (*block, target, grab));
+        block->mouseUp (mouse (*block, target, grab));
+        settle();
+        expect (layer().effects[0].id == second && layer().effects[1].id == first, "dragging a block's header changes the order");
+        p->edit ([] (Patch& patch) { patch.layers.clear(); });
+        settle();
+        expect (view.state().layer == -1, "removing every layer leaves the editor usable");
+        p->undo();
+        settle();
+        editor->setSize (HitStackMainView::baseWidth * 6 / 10, HitStackMainView::baseHeight * 6 / 10);
+        settle();
+        saveSnapshot (*editor, folder.getChildFile ("hitstack-small.png"));
+    }
+
+    void benchmark()
+    {
+        std::cout << "CPU (one core, 48 kHz, 256-sample blocks)" << std::endl;
+        const auto measure = [] (HitStackProcessor& p, const char* what, int notes)
+        {
+            constexpr int blocks = 1500;
+            Buffer block (2, 256);
+            double worst = 0.0;
+            const auto t0 = juce::Time::getHighResolutionTicks();
+            for (int b = 0; b < blocks; ++b)
+            {
+                juce::MidiBuffer midi;
+                if (b % 94 == 0)
+                    for (int n = 0; n < notes; ++n)
+                        midi.addEvent (juce::MidiMessage::noteOn (1, 60 + n, (juce::uint8) 100), 0);
+                const auto t = juce::Time::getHighResolutionTicks();
+                p.processBlock (block, midi);
+                worst = std::max (worst, juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - t));
+            }
+            const double spent = juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - t0);
+            std::cout << "  " << what << ": " << juce::String (100.0 * spent / (blocks * 256 / sr), 3) << " %, worst block "
+                      << juce::String (100.0 * worst / (256 / sr), 1) << " %" << std::endl;
+        };
+        {
+            auto p = make (false);
+            p->edit (fillRichPatch);
+            measure (*p, "rich patch, always live   ", 1);
+        }
+        {
+            auto p = make (true);
+            p->edit (fillRichPatch);
+            Buffer block (2, 256);
+            juce::MidiBuffer midi;
+            midi.addEvent (juce::MidiMessage::noteOn (1, 60, (juce::uint8) 100), 0);
+            p->processBlock (block, midi);
+            const auto t0 = juce::Time::getMillisecondCounterHiRes();
+            p->engine.waitUntilIdle (10000);
+            std::cout << "  one background render took about " << juce::String (juce::Time::getMillisecondCounterHiRes() - t0, 1) << " ms" << std::endl;
+            measure (*p, "rich patch, stored        ", 1);
+        }
+        {
+            auto p = make (true);
+            p->edit ([] (Patch& patch) { patch.addLayer (kick()); });
+            measure (*p, "one plain sample, stored  ", 1);
+        }
+        {
+            auto p = make (false);
+            p->edit (fillRichPatch);
+            const auto t0 = juce::Time::getMillisecondCounterHiRes();
+            for (int i = 0; i < 100; ++i)
+                p->edit ([i] (Patch& patch) { patch.layers[0].source.params[0].value = (float) i * 0.1f; }, "x");
+            std::cout << "  one knob step (message thread): " << juce::String ((juce::Time::getMillisecondCounterHiRes() - t0) / 100.0, 2) << " ms" << std::endl;
+        }
+    }
+}
+
+int main (int argc, char* argv[])
+{
+    const juce::ScopedJuceInitialiser_GUI juceInit;
+    const juce::StringArray args (argv + 1, argc - 1);
+
+    if (args.contains ("--bench"))
+    {
+        benchmark();
+        return 0;
+    }
+
+    if (args.contains ("--gui-only"))
+    {
+        testGui (juce::File::getCurrentWorkingDirectory());
+        return failures == 0 ? 0 : 1;
+    }
+
+    testPlayback();
+    testEnvelopes();
+    testSamplePart();
+    testEffects();
+    testMidi();
+    testState();
+    testStress();
+
+    if (! args.contains ("--no-gui"))
+    {
+        const int snapshotIndex = args.indexOf ("--snapshot");
+        testGui (snapshotIndex >= 0 && snapshotIndex + 1 < args.size() ? juce::File (args[snapshotIndex + 1])
+                                                                       : juce::File::getCurrentWorkingDirectory());
+    }
+
+    std::cout << (failures == 0 ? "All tests passed" : juce::String (failures) + " test(s) failed") << std::endl;
+    return failures == 0 ? 0 : 1;
+}

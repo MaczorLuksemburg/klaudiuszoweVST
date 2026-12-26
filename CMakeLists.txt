@@ -47,6 +47,7 @@ add_subdirectory(plugins/MSC)
 add_subdirectory(plugins/DynMap)
 add_subdirectory(plugins/WaveRef)
 add_subdirectory(plugins/FloorMatch)
+add_subdirectory(plugins/HitStack)
 
 # Standalone apps
 add_subdirectory(apps/LavAlign)

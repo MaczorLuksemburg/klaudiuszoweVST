@@ -1,0 +1,232 @@
+#include "PluginProcessor.h"
+#include "PluginEditor.h"
+
+namespace
+{
+    constexpr int maxHistory = 200;
+
+    juce::String dbText (float v, int) { return (v > 0.0f ? "+" : "") + juce::String (v, 1) + " dB"; }
+    juce::String percentText (float v, int) { return juce::String (juce::roundToInt (v)) + " %"; }
+    juce::String msText (float v, int) { return juce::String (v, v < 100.0f ? 1 : 0) + " ms"; }
+
+    // Parameter IDs are saved in projects: never rename or remove them, add new ones at the end.
+    juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
+    {
+        using Range = juce::NormalisableRange<float>;
+        using Attributes = juce::AudioParameterFloatAttributes;
+        juce::AudioProcessorValueTreeState::ParameterLayout layout;
+
+        for (int i = 1; i <= hs::numMacros; ++i)
+            layout.add (std::make_unique<juce::AudioParameterFloat> (
+                juce::ParameterID ("macro" + juce::String (i), 1), "Macro " + juce::String (i), Range (0.0f, 100.0f), 0.0f,
+                Attributes().withStringFromValueFunction (percentText)));
+
+        layout.add (std::make_unique<juce::AudioParameterFloat> (
+            juce::ParameterID ("out", 1), "Output", Range (-36.0f, 12.0f), 0.0f, Attributes().withStringFromValueFunction (dbText)));
+        layout.add (std::make_unique<juce::AudioParameterFloat> (
+            juce::ParameterID ("vel_level", 1), "Velocity to Level", Range (0.0f, 100.0f), 50.0f,
+            Attributes().withStringFromValueFunction (percentText)));
+        layout.add (std::make_unique<juce::AudioParameterChoice> (
+            juce::ParameterID ("voices", 1), "Voices", juce::StringArray { "Poly", "Mono" }, 0));
+        layout.add (std::make_unique<juce::AudioParameterChoice> (
+            juce::ParameterID ("trigger", 1), "Trigger", juce::StringArray { "One-shot", "Gate" }, 0));
+        Range release (1.0f, 2000.0f);
+        release.setSkewForCentre (100.0f);
+        layout.add (std::make_unique<juce::AudioParameterFloat> (
+            juce::ParameterID ("release", 1), "Gate Release", release, 50.0f, Attributes().withStringFromValueFunction (msText)));
+        return layout;
+    }
+}
+
+HitStackProcessor::HitStackProcessor()
+    : AudioProcessor (BusesProperties().withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
+      apvts (*this, nullptr, "HITSTACK", createLayout())
+{
+    for (int i = 0; i < hs::numMacros; ++i)
+        macroValues[(size_t) i] = apvts.getRawParameterValue ("macro" + juce::String (i + 1));
+    outValue      = apvts.getRawParameterValue ("out");
+    velocityValue = apvts.getRawParameterValue ("vel_level");
+    voicesValue   = apvts.getRawParameterValue ("voices");
+    triggerValue  = apvts.getRawParameterValue ("trigger");
+    releaseValue  = apvts.getRawParameterValue ("release");
+    midiWithAudition.ensureSize (4096);
+    setPatch (std::make_shared<hs::Patch>(), true);
+}
+
+bool HitStackProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
+{
+    return layouts.getMainOutputChannelSet() == juce::AudioChannelSet::stereo();
+}
+
+void HitStackProcessor::prepareToPlay (double sampleRate, int)
+{
+    engine.prepare (sampleRate);
+}
+
+void HitStackProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
+{
+    const juce::ScopedNoDenormals noDenormals;
+
+    if (auto* head = getPlayHead())
+        if (const auto position = head->getPosition())
+            if (const auto tempo = position->getBpm())
+                bpm = *tempo;
+
+    hs::Engine::Settings settings;
+    for (size_t i = 0; i < settings.macros.size(); ++i)
+        settings.macros[i] = macroValues[i]->load() * 0.01f;
+    settings.outputGain = outValue->load() == 0.0f ? 1.0f : juce::Decibels::decibelsToGain (outValue->load());
+    settings.velocityToLevel = velocityValue->load() * 0.01f;
+    settings.mono = voicesValue->load() > 0.5f;
+    settings.gate = triggerValue->load() > 0.5f;
+    settings.releaseMs = releaseValue->load();
+
+    const juce::MidiBuffer* events = &midi;
+    if (auditionPending.exchange (false))
+    {
+        midiWithAudition.clear();
+        midiWithAudition.addEvent (juce::MidiMessage::noteOn (1, rootNote.load(), (juce::uint8) 100), 0);
+        midiWithAudition.addEvents (midi, 0, buffer.getNumSamples(), 0);
+        events = &midiWithAudition;
+    }
+
+    engine.process (buffer, *events, settings, bpm.load(), isNonRealtime());
+    midi.clear();
+}
+
+juce::AudioProcessorEditor* HitStackProcessor::createEditor()
+{
+    return new HitStackEditor (*this);
+}
+
+//==============================================================================
+hs::PatchPtr HitStackProcessor::getPatch() const
+{
+    const std::lock_guard lock (patchMutex);
+    return patch;
+}
+
+void HitStackProcessor::publish (hs::PatchPtr p)
+{
+    {
+        const std::lock_guard lock (patchMutex);
+        patch = p;
+    }
+    rootNote = p->rootNote;
+    engine.setPatch (std::move (p));
+    ++serial;
+}
+
+void HitStackProcessor::setPatch (hs::PatchPtr p, bool clearHistory)
+{
+    if (clearHistory)
+    {
+        history = { p };
+        historyIndex = 0;
+        currentGesture.clear();
+    }
+    publish (std::move (p));
+}
+
+void HitStackProcessor::edit (const std::function<void (hs::Patch&)>& change, const juce::String& gesture)
+{
+    auto next = std::make_shared<hs::Patch> (*getPatch());
+    change (*next);
+
+    if (gesture.isNotEmpty() && gesture == currentGesture)
+        history[(size_t) historyIndex] = next;
+    else
+    {
+        history.resize ((size_t) historyIndex + 1);
+        history.push_back (next);
+        if ((int) history.size() > maxHistory)
+            history.erase (history.begin());
+        historyIndex = (int) history.size() - 1;
+        currentGesture = gesture;
+        updateHostDisplay (ChangeDetails().withNonParameterStateChanged (true));
+    }
+    publish (std::move (next));
+}
+
+void HitStackProcessor::undo()
+{
+    if (! canUndo())
+        return;
+    currentGesture.clear();
+    publish (history[(size_t) --historyIndex]);
+}
+
+void HitStackProcessor::redo()
+{
+    if (! canRedo())
+        return;
+    currentGesture.clear();
+    publish (history[(size_t) ++historyIndex]);
+}
+
+int HitStackProcessor::loadSample (const juce::File& file, int layer, juce::String& error)
+{
+    if (layer < 0 && (int) getPatch()->layers.size() >= hs::maxLayers)
+    {
+        error = "All " + juce::String (hs::maxLayers) + " layers are in use";
+        return -1;
+    }
+    auto sample = hs::SampleData::fromFile (file, error);
+    if (sample == nullptr)
+        return -1;
+
+    int result = layer;
+    edit ([&] (hs::Patch& p)
+    {
+        if (layer >= 0 && layer < (int) p.layers.size())
+        {
+            p.layers[(size_t) layer].sample = sample;
+            p.layers[(size_t) layer].missingFile.clear();
+            return;
+        }
+        p.addLayer (sample);
+        result = (int) p.layers.size() - 1;
+    });
+    return result;
+}
+
+hs::HitKey HitStackProcessor::viewHit() const
+{
+    hs::HitKey k;
+    k.note = (juce::uint8) getPatch()->rootNote;
+    k.velocity = (juce::uint8) juce::roundToInt (99.0f / 126.0f * (float) (hs::HitKey::velocitySteps - 1));
+    k.bpm = (float) bpm.load();
+    for (size_t i = 0; i < k.macros.size(); ++i)
+        k.macros[i] = (juce::uint8) juce::roundToInt (macroValues[i]->load() * 2.55f);
+    return k;
+}
+
+//==============================================================================
+void HitStackProcessor::getStateInformation (juce::MemoryBlock& destData)
+{
+    auto state = apvts.copyState();
+    state.removeChild (state.getChildWithName ("PATCH"), nullptr);
+    state.setProperty ("uiWidth", uiWidth.load(), nullptr);
+    state.appendChild (getPatch()->toTree(), nullptr);
+    juce::MemoryOutputStream stream (destData, false);
+    state.writeToStream (stream);   // binary: the samples are inside
+}
+
+void HitStackProcessor::setStateInformation (const void* data, int sizeInBytes)
+{
+    auto state = juce::ValueTree::readFromData (data, (size_t) juce::jmax (0, sizeInBytes));
+    if (! state.hasType (apvts.state.getType()))
+        return;
+
+    const auto patchTree = state.getChildWithName ("PATCH");
+    uiWidth = (int) state["uiWidth"];
+    auto loaded = std::make_shared<hs::Patch> (hs::Patch::fromTree (patchTree));
+    state.removeChild (patchTree, nullptr);
+    apvts.replaceState (state);
+    setPatch (std::move (loaded), true);
+}
+
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
+{
+    return new HitStackProcessor();
+}
