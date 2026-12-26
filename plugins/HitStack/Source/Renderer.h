@@ -3,6 +3,8 @@
 #include "Dsp.h"
 #include "Patch.h"
 
+#include <map>
+
 // Turns a patch into sound for one hit. The audio thread (first time a sound is heard) and the background
 // threads (which store the result) run this same code in the same fixed steps, so both give identical samples.
 namespace hs
@@ -48,6 +50,8 @@ namespace hs
         void start (const SourceValues&);
         virtual int latency() const { return 0; }
         virtual int tailSamples() const { return 0; }                    // longest silent gap inside its tail
+        juce::uint32 id() const { return module.id; }
+        float meter() const { return meterValue; }                       // what the block's picture shows, see Traces
         virtual void process (float* left, float* right, int count, juce::int64 time) = 0;
 
         Effect (const Module&, double sampleRate);
@@ -60,24 +64,17 @@ namespace hs
         bool constant (int i) const { return players[(size_t) i].isConstant(); }
 
         Module module;
+        float meterValue = 0.0f;
         float sampleRate;
         std::array<ParamPlayer, maxParams> players;
         std::array<std::array<float, maxBlock>, maxParams> buffers {};
     };
 
-    // Level, width and pan at the end of a layer or of the sum.
-    class OutputStage
+    // What blocks really did to a hit, one value per 64 samples, for the pictures behind their knobs: gain in dB for
+    // the compressor and the transient shaper, level of the reverb. Collecting it never changes the sound.
+    struct Traces
     {
-    public:
-        void prepare (const Module&, double sampleRate);
-        void start (const SourceValues&);
-        void process (float* left, float* right, int count, juce::int64 time);
-
-    private:
-        std::array<ParamPlayer, 3> players;
-        std::array<std::array<float, Effect::maxBlock>, 3> buffers {};
-        float polarity = 1.0f;
-        bool neutral = true;
+        std::map<juce::uint32, std::vector<float>> values;
     };
 
     class LayerRenderer
@@ -87,6 +84,7 @@ namespace hs
         void start (const HitInput&, bool withDelay);
         bool add (float* left, float* right, int count, juce::int64 time);   // mixes in; false once it has ended
         bool ended() const { return done; }
+        void collect (Traces* t) { traces = t; }
 
     private:
         void read (float* left, float* right, int count);
@@ -97,12 +95,13 @@ namespace hs
         double sampleRate;
         ParamPlayer pitch, gain;
         std::vector<std::unique_ptr<Effect>> effects;
-        OutputStage output;
+        Traces* traces = nullptr;
+        float volume = 1.0f;
         int latency = 0, silenceNeeded = 0;
 
         juce::int64 startTime = 0, clock = 0;
         double position = 0.0, first = 0.0, last = 0.0, baseRatio = 1.0;
-        float fadeIn = 0.0f, fadeOut = 0.0f;
+        float fadeIn = 0.0f, fadeOut = 0.0f, fadeInCurve = 0.0f, fadeOutCurve = 0.0f;
         bool reverse = false, sourceEnded = false, done = false;
         int silent = 0;
         std::array<float, Effect::maxBlock> pitchBuffer {}, gainBuffer {}, tempL {}, tempR {};
@@ -120,6 +119,7 @@ namespace hs
         void start (const HitInput&);
         void render (float* left, float* right, int count);   // overwrites
         bool finished() const { return ended && fifoRead >= fifoSize; }
+        void collect (Traces*);   // of the solo layer, or of the sum effects
 
     private:
         void nextBlock();
@@ -128,7 +128,7 @@ namespace hs
         bool solo;
         std::vector<std::unique_ptr<LayerRenderer>> layers;
         std::vector<std::unique_ptr<Effect>> sumEffects;
-        OutputStage sumOutput;
+        Traces* traces = nullptr;
         int latency = 0, silenceNeeded = 0, silent = 0;
         juce::int64 clock = 0, maxLength;
         bool ended = true;

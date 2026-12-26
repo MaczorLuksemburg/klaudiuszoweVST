@@ -7,7 +7,7 @@ namespace hs
     juce::String sourceName (int source)
     {
         if (source == sourceVelocity) return "Velocity";
-        if (source == sourceKey)      return "Key";
+        if (source == sourceKey)      return "Pitch";   // of the played note
         return "Macro " + juce::String (source + 1);
     }
 
@@ -68,6 +68,41 @@ namespace hs
         return juce::jlimit (min, max, v);
     }
 
+    float ParamDef::rangeToUnits (float range) const
+    {
+        if (unit == Unit::semitones || unit == Unit::dB) return range * (max - min);
+        if (unit == Unit::hz)                            return range * std::log2 (max / min);
+        return range * 100.0f;
+    }
+
+    float ParamDef::unitsToRange (float units) const
+    {
+        return juce::jlimit (0.0f, 1.0f, units / rangeToUnits (1.0f));
+    }
+
+    juce::String ParamDef::rangeText (float range) const
+    {
+        const float v = rangeToUnits (range);
+        const auto number = std::abs (v - std::round (v)) < 0.05f ? juce::String (juce::roundToInt (v)) : juce::String (v, 1);
+        return juce::String (juce::CharPointer_UTF8 ("\xc2\xb1")) + number
+             + (unit == Unit::semitones ? " st" : unit == Unit::dB ? " dB" : unit == Unit::hz ? " oct" : " %");
+    }
+
+    float ParamDef::defaultRange() const
+    {
+        if (unit == Unit::semitones || unit == Unit::dB) return unitsToRange (24.0f);
+        if (unit == Unit::hz)                            return unitsToRange (4.0f);
+        return unit == Unit::percent || unit == Unit::pan ? 1.0f : 0.5f;
+    }
+
+    std::vector<float> ParamDef::rangePresets() const
+    {
+        if (unit == Unit::semitones) return { 1.0f, 2.0f, 5.0f, 7.0f, 12.0f, 24.0f, 36.0f, 48.0f };
+        if (unit == Unit::dB)        return { 3.0f, 6.0f, 12.0f, 24.0f, 48.0f };
+        if (unit == Unit::hz)        return { 0.5f, 1.0f, 2.0f, 4.0f, 6.0f };
+        return { 10.0f, 25.0f, 50.0f, 100.0f };
+    }
+
     //==============================================================================
     const ModuleDef& defOf (ModuleType type)
     {
@@ -75,33 +110,37 @@ namespace hs
         using U = Unit;
         static const std::array<ModuleDef, (size_t) ModuleType::numTypes> defs
         {{
-            { "sample", "Sample", "Where the sound starts: pitch, level into the effects, start delay and trim",
+            { "sample", "Sample", "Where the sound starts. Trim and fades are on the strip above the waveform",
               { { "pitch",   "Pitch",    -48.0f, 48.0f,   0.0f,   S::linear, U::semitones, true,  "Pitch in semitones, resampled: lower is also longer" },
                 { "gain",    "Gain",     -48.0f, 24.0f,   0.0f,   S::linear, U::dB,        true,  "Level into the effects (how hard distortion and compressors are hit)" },
-                { "delay",   "Delay",      0.0f, 2000.0f, 0.0f,   S::cubic,  U::ms,        false, "Start delay of this layer (added to the note value next to it)" },
+                { "delay",   "Delay",      0.0f, 2000.0f, 0.0f,   S::cubic,  U::ms,        false, "Start delay of this layer (added to Sync)" },
                 { "start",   "Start",      0.0f, 100.0f,  0.0f,   S::linear, U::percent,   false, "Where in the file playback starts" },
                 { "end",     "End",        0.0f, 100.0f,  100.0f, S::linear, U::percent,   false, "Where in the file playback ends" },
-                { "fadein",  "Fade In",    0.0f, 500.0f,  0.0f,   S::cubic,  U::ms,        false, "Fade at the start" },
-                { "fadeout", "Fade Out",   0.0f, 500.0f,  0.0f,   S::cubic,  U::ms,        false, "Fade before the end point" } },
+                { "fadein",  "Fade in",    0.0f, 5000.0f, 0.0f,   S::cubic,  U::ms,        false, "Fade at the start" },
+                { "fadeout", "Fade out",   0.0f, 5000.0f, 0.0f,   S::cubic,  U::ms,        false, "Fade before the end point" },
+                { "fadeincurve",  "Fade in shape",  -1.0f, 1.0f, 0.0f, S::linear, U::plain, false, "Shape of the fade in" },
+                { "fadeoutcurve", "Fade out shape", -1.0f, 1.0f, 0.0f, S::linear, U::plain, false, "Shape of the fade out" } },
               { { "reverse",  "Direction", { "Forward", "Reverse" }, 0 },
-                { "keytrack", "Pitch follows notes", { "Fixed", "Keys" }, 1 },
-                { "sync",     "Delay by note value", { "Free", "+1/64", "+1/32", "+1/16T", "+1/16", "+1/8T", "+1/8", "+1/4" }, 0 } },
-              4 },
-            { "output", "Output", "Where the sound ends: level, position and width after all effects",
-              { { "volume",  "Volume",   -60.0f, 12.0f,   0.0f,   S::linear, U::dB,        true,  "Level after the effects" },
+                { "keytrack", "Notes", { "Fixed", "Follow" }, 1 },
+                { "sync",     "Sync", { "Off", "1/64", "1/32", "1/16T", "1/16", "1/8T", "1/8", "1/4" }, 0 } },
+              sampleP::reverse, { sampleP::pitch, sampleP::gain },
+              { { false, sampleP::delay }, { true, sampleP::sync }, { true, sampleP::keytrack } } },
+            { "control", "Control", "Level, position and width, wherever you need them in the chain",
+              { { "volume",  "Volume",   -60.0f, 12.0f,   0.0f,   S::linear, U::dB,        true,  "Level" },
                 { "pan",     "Pan",     -100.0f, 100.0f,  0.0f,   S::linear, U::pan,       true,  "Left / right balance" },
                 { "width",   "Width",      0.0f, 200.0f,  100.0f, S::linear, U::percent,   true,  "Stereo width: 0 % is mono" } },
-              { { "polarity", "Polarity", { "+", "-" }, 0 } },
-              2 },
-            { "distortion", "Distortion", "Waveshaper, 4x oversampled. Draw mode: make your own curve",
+              { { "polarity", "Polarity", { "Normal", "Inverted" }, 0 } },
+              -1, { ctrlP::volume, ctrlP::pan }, { { false, ctrlP::width }, { true, ctrlP::polarity } } },
+            { "distortion", "Distortion", "Waveshaper, 4x oversampled. Draw your own curve from its menu",
               { { "drive",   "Drive",      0.0f, 48.0f,   12.0f,  S::linear, U::dB,        true,  "Gain into the shaper" },
                 { "bias",    "Bias",    -100.0f, 100.0f,  0.0f,   S::linear, U::percent,   true,  "Pushes the wave off centre: even harmonics" },
-                { "lowkeep", "Low Keep",  20.0f, 1000.0f, 20.0f,  S::log,    U::hz,        true,  "Everything below this stays clean (20 Hz = off)" },
+                { "lowkeep", "Low keep",  20.0f, 1000.0f, 20.0f,  S::log,    U::hz,        true,  "Everything below this stays clean (20 Hz = off)" },
                 { "tone",    "Tone",     500.0f, 20000.0f, 20000.0f, S::log, U::hz,        true,  "Low-pass after the shaper (20 kHz = off)" },
                 { "out",     "Out",      -36.0f, 12.0f,   0.0f,   S::linear, U::dB,        true,  "Level of the distorted signal" },
                 { "mix",     "Mix",        0.0f, 100.0f,  100.0f, S::linear, U::percent,   true,  "Dry / distorted" } },
-              { { "mode", "Shape", { "Soft", "Hard", "Fold", "Draw" }, 0 } },
-              3 },
+              { { "mode", "Shape", { "Soft", "Hard", "Fold", "Drawn" }, 0 } },
+              distP::mode, { distP::drive, distP::mix },
+              { { false, distP::bias }, { false, distP::lowKeep }, { false, distP::tone }, { false, distP::out } } },
             { "compressor", "Compressor", "Peak compressor. Lookahead costs no latency: the hit is known in advance",
               { { "threshold", "Threshold", -60.0f, 0.0f,  -18.0f, S::linear, U::dB,       true,  "Level where compression starts" },
                 { "ratio",   "Ratio",      1.0f, 30.0f,   4.0f,   S::log,    U::ratio,     true,  "How hard it compresses" },
@@ -109,49 +148,50 @@ namespace hs
                 { "release", "Release",    2.0f, 1000.0f, 80.0f,  S::log,    U::ms,        true,  "How fast the gain comes back" },
                 { "makeup",  "Makeup",     0.0f, 36.0f,   0.0f,   S::linear, U::dB,        true,  "Gain after compression" },
                 { "mix",     "Mix",        0.0f, 100.0f,  100.0f, S::linear, U::percent,   true,  "Dry / compressed" } },
-              { { "lookahead", "Lookahead", { "0 ms", "2 ms", "8 ms" }, 0 } },
-              3 },
+              { { "lookahead", "Lookahead", { "No lookahead", "2 ms ahead", "8 ms ahead" }, 0 } },
+              compP::lookahead, { compP::threshold, compP::ratio },
+              { { false, compP::attack }, { false, compP::release }, { false, compP::makeup }, { false, compP::mix } } },
             { "filter", "Filter", "Sweepable filter, exact to the sample even on fast envelopes",
               { { "cutoff",  "Cutoff",    20.0f, 20000.0f, 2000.0f, S::log,  U::hz,        true,  "Filter frequency" },
                 { "reso",    "Reso",       0.0f, 100.0f,  10.0f,  S::linear, U::percent,   true,  "Resonance" },
                 { "spread",  "Spread",  -100.0f, 100.0f,  0.0f,   S::linear, U::percent,   true,  "Moves left and right apart, up to an octave each way" },
                 { "mix",     "Mix",        0.0f, 100.0f,  100.0f, S::linear, U::percent,   true,  "Dry / filtered" } },
-              { { "type",  "Type",  { "Low-pass", "High-pass", "Band-pass", "Notch" }, 0 },
-                { "slope", "Slope", { "12", "24" }, 1 } },
-              2 },
+              { { "shape", "Type", { "Low-pass 12", "Low-pass 24", "High-pass 12", "High-pass 24", "Band-pass 12", "Band-pass 24", "Notch 12", "Notch 24" }, 1 } },
+              filtP::shape, { filtP::cutoff, filtP::resonance }, { { false, filtP::spread }, { false, filtP::mix } } },
             { "eq", "EQ", "Low shelf, bell and high shelf",
-              { { "lowfreq",  "Low",      20.0f, 1000.0f, 100.0f, S::log,    U::hz,        true,  "Low shelf frequency" },
-                { "lowgain",  "Low Gain", -24.0f, 24.0f,  0.0f,   S::linear, U::dB,        true,  "Low shelf gain" },
-                { "midfreq",  "Mid",      50.0f, 15000.0f, 800.0f, S::log,   U::hz,        true,  "Bell frequency" },
-                { "midgain",  "Mid Gain", -24.0f, 24.0f,  0.0f,   S::linear, U::dB,        true,  "Bell gain" },
+              { { "lowfreq",  "Low at",   20.0f, 1000.0f, 100.0f, S::log,    U::hz,        true,  "Low shelf frequency" },
+                { "lowgain",  "Low",     -24.0f, 24.0f,   0.0f,   S::linear, U::dB,        true,  "Low shelf gain" },
+                { "midfreq",  "Mid at",   50.0f, 15000.0f, 800.0f, S::log,   U::hz,        true,  "Bell frequency" },
+                { "midgain",  "Mid",     -24.0f, 24.0f,   0.0f,   S::linear, U::dB,        true,  "Bell gain" },
                 { "midq",     "Mid Q",     0.2f, 20.0f,   1.0f,   S::log,    U::plain,     true,  "Bell width: higher is narrower" },
-                { "highfreq", "High",   1000.0f, 20000.0f, 8000.0f, S::log,  U::hz,        true,  "High shelf frequency" },
-                { "highgain", "High Gain", -24.0f, 24.0f, 0.0f,   S::linear, U::dB,        true,  "High shelf gain" } },
+                { "highfreq", "High at", 1000.0f, 20000.0f, 8000.0f, S::log, U::hz,        true,  "High shelf frequency" },
+                { "highgain", "High",    -24.0f, 24.0f,   0.0f,   S::linear, U::dB,        true,  "High shelf gain" } },
               {},
-              4 },
+              -1, { eqP::lowGain, eqP::midGain, eqP::highGain },
+              { { false, eqP::lowFreq }, { false, eqP::midFreq }, { false, eqP::highFreq }, { false, eqP::midQ } } },
             { "transient", "Transient", "Turns the attack and the body up or down, whatever the level",
               { { "attack",  "Attack",  -100.0f, 100.0f,  0.0f,   S::linear, U::percent,   true,  "Attack: up to 15 dB either way" },
                 { "sustain", "Sustain", -100.0f, 100.0f,  0.0f,   S::linear, U::percent,   true,  "Body and tail: up to 15 dB either way" },
                 { "speed",   "Speed",      2.0f, 100.0f,  15.0f,  S::log,    U::ms,        false, "How long the attack is" },
                 { "mix",     "Mix",        0.0f, 100.0f,  100.0f, S::linear, U::percent,   true,  "Dry / shaped" } },
               {},
-              2 },
+              -1, { transP::attack, transP::sustain }, { { false, transP::speed }, { false, transP::mix } } },
             { "reverb", "Reverb", "Dense stereo reverb",
               { { "size",    "Size",       5.0f, 100.0f,  40.0f,  S::linear, U::percent,   false, "Room size" },
                 { "decay",   "Decay",      0.1f, 10.0f,   0.8f,   S::log,    U::seconds,   true,  "Time to fall by 60 dB" },
                 { "predelay","Pre-delay",  0.0f, 200.0f,  0.0f,   S::cubic,  U::ms,        false, "Gap before the reverb" },
                 { "damp",    "Damp",     500.0f, 20000.0f, 7000.0f, S::log,  U::hz,        true,  "Highs above this die faster" },
-                { "lowcut",  "Low Cut",   20.0f, 1000.0f, 120.0f, S::log,    U::hz,        true,  "Keeps lows out of the reverb" },
-                { "width",   "Width",      0.0f, 150.0f,  100.0f, S::linear, U::percent,   true,  "Stereo width of the reverb" },
+                { "lowcut",  "Low cut",   20.0f, 1000.0f, 120.0f, S::log,    U::hz,        true,  "Keeps lows out of the reverb" },
                 { "mix",     "Mix",        0.0f, 100.0f,  25.0f,  S::linear, U::percent,   true,  "At 50 % dry and reverb are both at full level" } },
               {},
-              4 }
+              -1, { revP::decay, revP::mix },
+              { { false, revP::size }, { false, revP::preDelay }, { false, revP::damp }, { false, revP::lowCut } } }
         }};
         return defs[(size_t) type];
     }
 
     //==============================================================================
-    static float bend (float x, float curve)
+    float bend (float x, float curve)
     {
         if (std::abs (curve) < 0.001f)
             return x;
@@ -256,7 +296,6 @@ namespace hs
     //==============================================================================
     Patch::Patch()
     {
-        sumOutput = Module::create (ModuleType::output, nextId++);
         for (int i = 0; i < numMacros; ++i)
             macroNames[(size_t) i] = "Macro " + juce::String (i + 1);
     }
@@ -266,7 +305,6 @@ namespace hs
         Layer layer;
         layer.sample = std::move (sample);
         layer.source = Module::create (ModuleType::sample, nextId++);
-        layer.output = Module::create (ModuleType::output, nextId++);
         layers.push_back (std::move (layer));
         return layers.back();
     }
@@ -293,13 +331,12 @@ namespace hs
         for (auto& l : layers)
         {
             if (l.source.id == moduleId) return &l.source;
-            if (l.output.id == moduleId) return &l.output;
             for (auto& m : l.effects)
                 if (m.id == moduleId) return &m;
         }
         for (auto& m : sumEffects)
             if (m.id == moduleId) return &m;
-        return sumOutput.id == moduleId ? &sumOutput : nullptr;
+        return nullptr;
     }
 
     Module* Patch::find (juce::uint32 moduleId)
@@ -324,6 +361,20 @@ namespace hs
 
     //==============================================================================
     // Saving. Only what differs from the defaults is written; ids below must stay as they are.
+    static juce::Identifier sourceId (int source)
+    {
+        return source == sourceVelocity ? juce::Identifier ("mod_velocity")
+             : source == sourceKey      ? juce::Identifier ("mod_key")
+                                        : juce::Identifier ("mod_macro" + juce::String (source + 1));
+    }
+
+    // Version 1 (the first prototype) had eight macros, numbered sources and a fixed Output block.
+    static juce::var readSource (const juce::ValueTree& t, int source)
+    {
+        const int old = source == sourceVelocity ? 8 : source == sourceKey ? 9 : source;
+        return t.getProperty (sourceId (source), t.getProperty ("mod" + juce::String (old), 0.0f));
+    }
+
     static juce::ValueTree moduleTree (const Module& m)
     {
         const auto& d = m.def();
@@ -349,11 +400,11 @@ namespace hs
             pt.setProperty ("value", p.value, nullptr);
             for (int s = 0; s < numSources; ++s)
                 if (p.mod[(size_t) s] != 0.0f)
-                    pt.setProperty ("mod" + juce::String (s), p.mod[(size_t) s], nullptr);
+                    pt.setProperty (sourceId (s), p.mod[(size_t) s], nullptr);
             if (! (p.env == Envelope {}))
             {
                 juce::ValueTree e ("ENV");
-                e.setProperty ("depth", p.env.depth, nullptr);
+                e.setProperty ("range", p.env.range, nullptr);
                 e.setProperty ("on", p.env.on, nullptr);
                 for (auto& q : p.env.points)
                 {
@@ -387,7 +438,7 @@ namespace hs
 
     static bool readModule (const juce::ValueTree& t, Module& out, juce::uint32& nextId)
     {
-        const auto type = t["type"].toString();
+        const auto type = t["type"].toString().replace ("output", "control");
         int index = -1;
         for (int i = 0; i < (int) ModuleType::numTypes; ++i)
             if (type == defOf ((ModuleType) i).id)
@@ -404,6 +455,11 @@ namespace hs
             out.choices[i] = juce::jlimit (0, d.choices[i].options.size() - 1,
                                            (int) t.getProperty (juce::String ("c_") + d.choices[i].id, d.choices[i].def));
 
+        if (out.type == ModuleType::filter && t.hasProperty ("c_type"))
+            out.choices[filtP::shape] = juce::jlimit (0, 7, (int) t["c_type"] * 2 + 1);
+        if (out.type == ModuleType::filter && t.hasProperty ("c_slope"))
+            out.choices[filtP::shape] &= ~1;   // only 12 dB/oct was ever written
+
         std::vector<ShapePoint> shape;
         for (auto child : t)
         {
@@ -419,11 +475,11 @@ namespace hs
                 auto& p = out.params[i];
                 p.value = juce::jlimit (d.params[i].min, d.params[i].max, finite (child["value"], d.params[i].def));
                 for (int s = 0; s < numSources; ++s)
-                    p.mod[(size_t) s] = juce::jlimit (-1.0f, 1.0f, finite (child.getProperty ("mod" + juce::String (s), 0.0f), 0.0f));
+                    p.mod[(size_t) s] = juce::jlimit (-1.0f, 1.0f, finite (readSource (child, s), 0.0f));
                 const auto e = child.getChildWithName ("ENV");
                 if (e.isValid())
                 {
-                    p.env.depth = juce::jlimit (-1.0f, 1.0f, finite (e.getProperty ("depth", 1.0f), 1.0f));
+                    p.env.range = juce::jlimit (0.0f, 1.0f, finite (e.getProperty ("range", e.getProperty ("depth", 1.0f)), 1.0f));
                     p.env.on = e.getProperty ("on", true);
                     for (auto q : e)
                         p.env.points.push_back ({ juce::jmax (0.0f, finite (q["ms"], 0.0f)),
@@ -442,10 +498,19 @@ namespace hs
         return true;
     }
 
+    static bool oldOutput (const juce::ValueTree& t, const Module&) { return t["type"].toString() == "output"; }
+
+    // A version 1 Output block only stays, as a Control at the end, when it did something.
+    static void finish (std::vector<Module>& effects, Module& output)
+    {
+        if (output.id != 0 && ! (output == Module::create (ModuleType::control, output.id)) && (int) effects.size() < maxModules)
+            effects.push_back (std::move (output));
+    }
+
     juce::ValueTree Patch::toTree() const
     {
         juce::ValueTree t ("PATCH");
-        t.setProperty ("version", 1, nullptr);
+        t.setProperty ("version", 2, nullptr);
         t.setProperty ("root", rootNote, nullptr);
         for (int i = 0; i < numMacros; ++i)
             t.setProperty ("macro" + juce::String (i + 1), macroNames[(size_t) i], nullptr);
@@ -455,6 +520,7 @@ namespace hs
             juce::ValueTree lt ("LAYER");
             lt.setProperty ("mute", l.mute, nullptr);
             lt.setProperty ("solo", l.solo, nullptr);
+            lt.setProperty ("volume", l.volume, nullptr);
             if (l.sample != nullptr)
             {
                 lt.setProperty ("name", l.sample->name, nullptr);
@@ -465,14 +531,12 @@ namespace hs
             else
                 lt.setProperty ("path", l.missingFile, nullptr);
             lt.appendChild (moduleTree (l.source), nullptr);
-            lt.appendChild (moduleTree (l.output), nullptr);
             for (auto& m : l.effects)
                 lt.appendChild (moduleTree (m), nullptr);
             t.appendChild (lt, nullptr);
         }
 
         juce::ValueTree sum ("SUM");
-        sum.appendChild (moduleTree (sumOutput), nullptr);
         for (auto& m : sumEffects)
             sum.appendChild (moduleTree (m), nullptr);
         t.appendChild (sum, nullptr);
@@ -489,16 +553,20 @@ namespace hs
         for (auto child : t)
         {
             if (child.hasType ("SUM"))
+            {
+                Module last;
                 for (auto mt : child)
                 {
                     Module m;
                     if (! readModule (mt, m, p.nextId))
                         continue;
-                    if (m.type == ModuleType::output)
-                        p.sumOutput = std::move (m);
+                    if (oldOutput (mt, m))
+                        last = std::move (m);
                     else if (m.type != ModuleType::sample && (int) p.sumEffects.size() < maxModules)
                         p.sumEffects.push_back (std::move (m));
                 }
+                finish (p.sumEffects, last);
+            }
 
             if (! child.hasType ("LAYER") || (int) p.layers.size() >= maxLayers)
                 continue;
@@ -518,6 +586,8 @@ namespace hs
                 l.missingFile = path;
             l.mute = child["mute"];
             l.solo = child["solo"];
+            l.volume = juce::jlimit (-60.0f, 12.0f, finite (child.getProperty ("volume", 0.0f), 0.0f));
+            Module last;
             for (auto mt : child)
             {
                 Module m;
@@ -525,11 +595,12 @@ namespace hs
                     continue;
                 if (m.type == ModuleType::sample)
                     l.source = std::move (m);
-                else if (m.type == ModuleType::output)
-                    l.output = std::move (m);
+                else if (oldOutput (mt, m))
+                    last = std::move (m);
                 else if ((int) l.effects.size() < maxModules)
                     l.effects.push_back (std::move (m));
             }
+            finish (l.effects, last);
         }
         return p;
     }

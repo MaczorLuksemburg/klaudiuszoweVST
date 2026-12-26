@@ -38,13 +38,11 @@ namespace hs
             if (! patch.audible (i))
                 continue;
             look (l.source);
-            look (l.output);
             for (auto& m : l.effects)
                 look (m);
             u.note = u.note || l.source.choices[sampleP::keytrack] == 1;
             u.tempo = u.tempo || l.source.choices[sampleP::sync] != 0;
         }
-        look (patch.sumOutput);
         for (auto& m : patch.sumEffects)
             look (m);
         return u;
@@ -384,6 +382,7 @@ namespace hs
             view->sampleRate = rate;
             view->layer = job->layer;
             HitRenderer renderer (*job->patch, rate, job->layer);
+            renderer.collect (&view->traces);
             renderer.start (job->hit.input (job->patch->rootNote));
             while (! renderer.finished())
             {

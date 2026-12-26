@@ -2,96 +2,145 @@
 
 namespace hs::ui
 {
-    WaveEditor::WaveEditor (UiState& s) : ui (s)
+    WaveEditor::WaveEditor (UiState& s) : ui (s) { refresh(); }
+
+    const Layer* WaveEditor::layer() const
     {
-        viewChoice.setOptions ({ "Both", "Original", "Wet" }, 0);
-        viewChoice.setColour (juce::TextButton::buttonOnColourId, colours::wave);
-        viewChoice.setTooltip ("Original: the file as it is. Wet: what you hear from this layer");
-        viewChoice.onChange = [this] (int) { repaint(); };
-        fitButton.setTooltip ("Show the whole sound. Mouse wheel zooms, Shift + wheel scrolls");
-        fitButton.onClick = [this] { fit(); };
-        addAndMakeVisible (viewChoice);
-        addAndMakeVisible (fitButton);
-        setTooltip ("Click: add a point. Drag: move it (Shift snaps). Right-click: remove. Alt-drag: bend the line. Ctrl-drag: start delay");
-        refresh();
+        return ui.layer >= 0 && ui.layer < (int) patch->layers.size() ? &patch->layers[(size_t) ui.layer] : nullptr;
     }
 
     const Param* WaveEditor::param() const
     {
-        const auto* m = patch != nullptr ? patch->find (ref.module) : nullptr;
-        return m != nullptr ? &m->params[(size_t) ref.param] : nullptr;
+        const auto* m = patch->find (ui.selected.module);
+        return m != nullptr ? &m->params[(size_t) ui.selected.param] : nullptr;
     }
 
     const ParamDef* WaveEditor::def() const
     {
-        const auto* m = patch != nullptr ? patch->find (ref.module) : nullptr;
-        return m != nullptr ? &m->def().params[(size_t) ref.param] : nullptr;
+        const auto* m = patch->find (ui.selected.module);
+        return m != nullptr ? &m->def().params[(size_t) ui.selected.param] : nullptr;
     }
 
-    float WaveEditor::baseNorm() const
-    {
-        return modulatedNorm (*def(), *param(), ui.processor.viewHit().input (patch->rootNote).sources);
-    }
-
-    // The points are edited through the depth, so they follow the mouse; near zero that would explode.
-    float WaveEditor::usableDepth() const
-    {
-        const float d = param()->env.depth;
-        return std::abs (d) < 0.05f ? 1.0f : d;
-    }
+    const Module* WaveEditor::drawn() const { return ui.drawing != 0 ? patch->find (ui.drawing) : nullptr; }
 
     void WaveEditor::refresh()
     {
         patch = ui.processor.getPatch();
-        ref = ui.selected;
         delayMs = ui.layerDelayMs();
-        if (preview != nullptr && preview->layer != ui.layer)
-            preview = nullptr;
+        measureSpeed();
+        setTooltip (drawn() != nullptr ? "Click: add a point. Drag: move it. Right-click: remove it"
+                                       : "Click: add a point. Drag: move it (Shift snaps). Right-click: remove it. Alt-drag: bend the line. Ctrl-drag: start delay");
         repaint();
     }
 
-    void WaveEditor::setPreview (PreviewPtr p)
+    void WaveEditor::previewChanged()
     {
-        if (p == nullptr || p->layer != ui.layer)
-            return;
-        preview = std::move (p);
-        if (fitPending)
+        if (fitPending && ui.preview != nullptr)
             fit();
         repaint();
     }
 
+    //==============================================================================
+    float WaveEditor::sampleValue (int p) const { return layer()->source.params[(size_t) p].value; }
+    ParamRef WaveEditor::sampleParam (int p) const { return { layer()->source.id, p }; }
+
+    void WaveEditor::setSample (int p, float value, const char* gesture)
+    {
+        const auto& d = defOf (ModuleType::sample).params[(size_t) p];
+        ui.change (sampleParam (p), [v = juce::jlimit (d.min, d.max, value)] (Param& q) { q.value = v; }, gesture);
+        refresh();
+    }
+
+    double WaveEditor::fileMs() const
+    {
+        const auto* l = layer();
+        return l != nullptr && l->sample != nullptr ? l->sample->length() * 1000.0 / l->sample->sampleRate : 0.0;
+    }
+
+    double WaveEditor::trimmedBefore() const
+    {
+        const auto* l = layer();
+        if (l == nullptr)
+            return 0.0;
+        return fileMs() * 0.01 * (l->source.choices[sampleP::reverse] == 1 ? 100.0 - sampleValue (sampleP::end) : sampleValue (sampleP::start));
+    }
+
+    double WaveEditor::playedMs() const
+    {
+        return layer() == nullptr ? 0.0 : fileMs() * 0.01 * std::max (0.0f, sampleValue (sampleP::end) - sampleValue (sampleP::start));
+    }
+
+    void WaveEditor::measureSpeed()
+    {
+        travelled.clear();
+        constantSpeed = 1.0;
+        const auto* l = layer();
+        if (l == nullptr || l->sample == nullptr)
+            return;
+
+        const auto& d = defOf (ModuleType::sample).params[sampleP::pitch];
+        const auto& p = l->source.params[sampleP::pitch];
+        const float base = modulatedNorm (d, p, ui.processor.viewHit().input (patch->rootNote).sources);
+        constantSpeed = std::exp2 (d.fromNorm (base) / 12.0);
+        if (! p.env.active())
+            return;
+
+        // Up to the end of the file, trimmed or not, so the end handle can be dragged back out.
+        const double all = fileMs() - trimmedBefore();
+        speedStep = std::max (0.25, all / 4000.0);
+        double at = 0.0;
+        for (int i = 0; i < 60000 && at < all; ++i)
+        {
+            travelled.push_back (at);
+            at += speedStep * std::exp2 (d.fromNorm (base + p.env.range * p.env.offsetAt ((float) ((i + 0.5) * speedStep))) / 12.0);
+        }
+        travelled.push_back (at);
+    }
+
+    double WaveEditor::travelledAt (double ms) const
+    {
+        if (travelled.empty() || ms <= 0.0)
+            return ms * constantSpeed;
+        const double p = ms / speedStep;
+        const auto i = (size_t) p;
+        return i + 1 >= travelled.size() ? travelled.back() : travelled[i] + (travelled[i + 1] - travelled[i]) * (p - (double) i);
+    }
+
+    double WaveEditor::whenTravelled (double file) const
+    {
+        if (travelled.empty() || file <= 0.0)
+            return file / constantSpeed;
+        const auto at = std::lower_bound (travelled.begin(), travelled.end(), file);
+        if (at == travelled.end())
+            return (double) (travelled.size() - 1) * speedStep;
+        if (at == travelled.begin())
+            return 0.0;
+        const double below = *(at - 1);
+        return ((double) (at - travelled.begin() - 1) + (file - below) / std::max (1.0e-9, *at - below)) * speedStep;
+    }
+
+    //==============================================================================
     double WaveEditor::contentMs() const
     {
-        double ms = 50.0;
-        if (ui.layer >= 0 && ui.layer < (int) patch->layers.size())
-            if (const auto& s = patch->layers[(size_t) ui.layer].sample)
-                ms = std::max (ms, delayMs + s->length() * 1000.0 / s->sampleRate);
-        if (preview != nullptr)
-        {
-            // Up to where it stays below -60 dB.
-            size_t end = preview->left.size();
-            while (end > 0 && std::abs (preview->left[end - 1]) < 0.001f && std::abs (preview->right[end - 1]) < 0.001f)
-                --end;
-            ms = std::max (ms, delayMs + (double) end * 1000.0 / preview->sampleRate);
-        }
-        if (const auto* p = param(); p != nullptr && ! p->env.points.empty())
-            ms = std::max (ms, delayMs + p->env.points.back().ms);
+        double ms = std::max (50.0, delayMs + ui.audibleMs);
+        if (fileMs() > 0.0)
+            ms = std::max (ms, delayMs + fileMs() - trimmedBefore());
         return ms;
     }
 
     void WaveEditor::fit()
     {
         fitPending = false;
-        viewStart = 0.0;
-        viewEnd = contentMs() * 1.03;
+        viewStart = std::min (0.0, delayMs - trimmedBefore());
+        viewEnd = contentMs();
         repaint();
     }
 
     void WaveEditor::limitView()
     {
-        const double longest = std::max (contentMs() * 1.5, 100.0);
-        const double span = juce::jlimit (0.5, longest, viewEnd - viewStart);
-        viewStart = juce::jlimit (0.0, longest - span, viewStart);
+        const double low = std::min (0.0, delayMs - trimmedBefore()), high = std::max (contentMs() * 1.5, 100.0);
+        const double span = juce::jlimit (0.5, high - low, viewEnd - viewStart);
+        viewStart = juce::jlimit (low, high - span, viewStart);
         viewEnd = viewStart + span;
     }
 
@@ -107,55 +156,67 @@ namespace hs::ui
         return viewStart + (double) (x - r.getX()) / r.getWidth() * (viewEnd - viewStart);
     }
 
-    float WaveEditor::yOf (float norm) const
+    float WaveEditor::yOf (float offset) const
     {
-        const auto r = plot().reduced (0.0f, 8.0f);
-        return r.getBottom() - norm * r.getHeight();
+        const auto r = plot().reduced (0.0f, 12.0f);
+        return r.getCentreY() - offset * r.getHeight() * 0.5f;
     }
 
-    float WaveEditor::normAt (float y) const
+    float WaveEditor::offsetAt (float y) const
     {
-        const auto r = plot().reduced (0.0f, 8.0f);
-        return juce::jlimit (0.0f, 1.0f, (r.getBottom() - y) / r.getHeight());
+        const auto r = plot().reduced (0.0f, 12.0f);
+        return juce::jlimit (-1.0f, 1.0f, (r.getCentreY() - y) / (r.getHeight() * 0.5f));
     }
 
-    float WaveEditor::snap (float norm, bool on) const
+    float WaveEditor::curveX (float x) const { const auto r = plot().reduced (inset, 12.0f); return r.getX() + x * r.getWidth(); }
+    float WaveEditor::curveY (float y) const { const auto r = plot().reduced (inset, 12.0f); return r.getBottom() - y * r.getHeight(); }
+
+    ShapePoint WaveEditor::curveAt (juce::Point<float> p) const
+    {
+        const auto r = plot().reduced (inset, 12.0f);
+        return { juce::jlimit (0.0f, 1.0f, (p.x - r.getX()) / r.getWidth()), juce::jlimit (0.0f, 1.0f, (r.getBottom() - p.y) / r.getHeight()) };
+    }
+
+    double WaveEditor::gridStep() const
+    {
+        for (double candidate : { 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0 })
+            if (candidate / (viewEnd - viewStart) * plot().getWidth() > 90.0)
+                return candidate;
+        return 5000.0;
+    }
+
+    float WaveEditor::snapped (float offset, bool on) const
     {
         if (! on)
-            return norm;
+            return offset;
         const auto& d = *def();
+        const float range = param()->env.points.empty() ? d.defaultRange() : param()->env.range;
         if (d.unit == Unit::semitones || d.unit == Unit::dB)
-            return d.toNorm (std::round (d.fromNorm (norm)));
-        return std::round (norm * 20.0f) / 20.0f;
-    }
-
-    void WaveEditor::resized()
-    {
-        auto top = getLocalBounds().removeFromTop (26).withTrimmedBottom (2);
-        fitButton.setBounds (top.removeFromRight (44));
-        top.removeFromRight (6);
-        viewChoice.setBounds (top.removeFromRight (190));
+            return std::round (d.rangeToUnits (offset * range)) / d.rangeToUnits (range);
+        return std::round (offset * 10.0f) / 10.0f;
     }
 
     //==============================================================================
     void WaveEditor::drawWave (juce::Graphics& g, const float* left, const float* right, int length, double samplesPerMs,
-                               double startMs, juce::Colour colour)
+                               double startMs, juce::Colour colour, bool reversed)
     {
-        const auto r = plot().reduced (inset, 0.0f);
-        const float mid = r.getCentreY(), half = r.getHeight() * 0.5f - 8.0f;
-        const double perPixel = (viewEnd - viewStart) * samplesPerMs / r.getWidth();
-        const double first = (viewStart - startMs) * samplesPerMs;
+        const auto r = plot();
+        const float mid = r.getCentreY(), half = r.getHeight() * 0.5f - 12.0f;
+        const double perPixel = (viewEnd - viewStart) * samplesPerMs / r.reduced (inset, 0.0f).getWidth();
+        const double first = (msAt (r.getX()) - startMs) * samplesPerMs;
+        const auto index = [&] (juce::int64 i) { return (size_t) (reversed ? length - 1 - i : i); };
         g.setColour (colour);
 
         if (perPixel < 1.0)
         {
             // Zoomed in to single samples: a line with dots.
             juce::Path line;
-            const int from = std::max (0, (int) std::floor (first)), to = std::min (length - 1, (int) std::ceil (first + perPixel * r.getWidth()));
-            for (int i = from; i <= to; ++i)
+            const auto from = std::max ((juce::int64) 0, (juce::int64) std::floor (first));
+            const auto to = std::min ((juce::int64) length - 1, (juce::int64) std::ceil (first + perPixel * r.getWidth()));
+            for (auto i = from; i <= to; ++i)
             {
-                const auto p = juce::Point<float> (r.getX() + (float) ((i - first) / perPixel),
-                                                   mid - juce::jlimit (-1.0f, 1.0f, 0.5f * (left[i] + right[i])) * half);
+                const auto p = juce::Point<float> (r.getX() + (float) (((double) i - first) / perPixel),
+                                                   mid - juce::jlimit (-1.0f, 1.0f, 0.5f * (left[index (i)] + right[index (i)])) * half);
                 i == from ? line.startNewSubPath (p) : line.lineTo (p);
                 if (perPixel < 0.15)
                     g.fillEllipse (juce::Rectangle<float> (4.0f, 4.0f).withCentre (p));
@@ -172,235 +233,326 @@ namespace hs::ui
             const auto to = std::max (from + 1, (juce::int64) std::floor (first + (x + step) * perPixel));
             if (to <= 0 || from >= length)
                 continue;
-            float low = 1.0f, high = -1.0f;
+            float low = 0.0f, high = 0.0f;   // filled from the centre line, so slow waves read as well
             for (auto i = std::max ((juce::int64) 0, from); i < std::min ((juce::int64) length, to); ++i)
             {
-                low = std::min (low, std::min (left[i], right[i]));
-                high = std::max (high, std::max (left[i], right[i]));
+                low = std::min (low, std::min (left[index (i)], right[index (i)]));
+                high = std::max (high, std::max (left[index (i)], right[index (i)]));
             }
-            low = juce::jlimit (-1.0f, 0.0f, low);     // filled from the centre line, so slow waves read as well
-            high = juce::jlimit (0.0f, 1.0f, high);
+            low = std::max (-1.0f, low);
+            high = std::min (1.0f, high);
             columns.addWithoutMerging ({ r.getX() + x, mid - high * half, step, std::max (1.0f, (high - low) * half) });
         }
         g.fillRectList (columns);
-    }
-
-    double WaveEditor::gridStep() const
-    {
-        for (double candidate : { 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0 })
-            if (candidate / (viewEnd - viewStart) * plot().getWidth() > 70.0)
-                return candidate;
-        return 5000.0;
     }
 
     void WaveEditor::paint (juce::Graphics& g)
     {
         const auto& pal = palette();
         const auto r = plot();
-
-        const bool isSum = ui.layer < 0;
-        const Layer* layer = isSum || ui.layer >= (int) patch->layers.size() ? nullptr : &patch->layers[(size_t) ui.layer];
-        g.setColour (pal.text);
-        g.setFont (klaud::font (14.0f, true));
-        g.drawText (isSum ? juce::String ("Sum of all layers")
-                          : "Layer " + juce::String (ui.layer + 1) + (layer != nullptr && layer->sample != nullptr ? "   " + layer->sample->name : juce::String()),
-                    getLocalBounds().removeFromTop (26).withTrimmedRight (260), juce::Justification::centredLeft, true);
-
-        g.setColour (juce::Colour (0xff0d0e13));
+        g.setColour (colours::plot);
         g.fillRoundedRectangle (r, 5.0f);
 
+        if (drawn() != nullptr)
+        {
+            drawCurve (g);
+            return;
+        }
+
+        const double step = gridStep();
+        const double firstLine = std::ceil (viewStart / step) * step;
         {
             juce::Graphics::ScopedSaveState clip (g);
             g.reduceClipRegion (r.toNearestInt());
-
-            // Time grid.
-            const double stepMs = gridStep();
-            for (double t = std::ceil (viewStart / stepMs) * stepMs; t < viewEnd; t += stepMs)
-            {
-                g.setColour (juce::Colours::white.withAlpha (0.045f));
+            g.setColour (juce::Colours::white.withAlpha (0.05f));
+            for (double t = firstLine; t < viewEnd; t += step)
                 g.fillRect (xOf (t), r.getY(), 1.0f, r.getHeight());
-            }
-            g.fillRect (r.getX(), r.getCentreY(), r.getWidth(), 1.0f);
 
-            const int view = viewChoice.getSelected();
-            if (layer != nullptr && layer->sample != nullptr && view != 2)
+            const auto* l = layer();
+            if (l != nullptr && l->sample != nullptr && view != 2)
             {
-                const auto& s = *layer->sample;
-                const auto& start = layer->source.params[sampleP::start];
-                const int skip = juce::jlimit (0, s.length() - 1, juce::roundToInt (start.value * 0.01 * s.length()));
-                drawWave (g, s.audio.getReadPointer (0) + skip, s.audio.getReadPointer (1) + skip, s.length() - skip, s.sampleRate * 0.001, delayMs,
-                          view == 1 ? colours::wave.withAlpha (0.8f) : pal.textDim.withAlpha (0.38f));
+                const auto& s = *l->sample;
+                drawWave (g, s.audio.getReadPointer (0), s.audio.getReadPointer (1), s.length(), s.sampleRate * 0.001, delayMs - trimmedBefore(),
+                          view == 1 ? colours::wave.withAlpha (0.8f) : juce::Colours::white.withAlpha (0.16f), l->source.choices[sampleP::reverse] == 1);
             }
-            if (preview != nullptr && view != 1 && ! preview->left.empty())
-                drawWave (g, preview->left.data(), preview->right.data(), (int) preview->left.size(), preview->sampleRate * 0.001, delayMs,
-                          colours::wave.withAlpha (view == 0 ? 0.62f : 0.8f));
+            if (const auto& p = ui.preview; p != nullptr && p->layer == ui.layer && view != 1 && ! p->left.empty())
+                drawWave (g, p->left.data(), p->right.data(), (int) p->left.size(), p->sampleRate * 0.001, delayMs, colours::wave.withAlpha (0.62f), false);
 
-            if (delayMs > 0.0)
+            if (l != nullptr && l->sample != nullptr)
             {
-                g.setColour (juce::Colours::black.withAlpha (0.35f));
-                g.fillRect (r.withRight (xOf (delayMs)));
-                g.setColour (colours::wave.withAlpha (0.7f));
-                g.fillRect (xOf (delayMs), r.getY(), 1.0f, r.getHeight());
+                // What is outside the start and end is dimmed.
+                const float from = xOf (delayMs), to = xOf (delayMs + whenTravelled (playedMs()));
+                g.setColour (colours::plot.withAlpha (0.6f));
+                if (from > r.getX() + inset + 0.5f)
+                    g.fillRect (r.withRight (from));
+                if (sampleValue (l->source.choices[sampleP::reverse] == 1 ? sampleP::start : sampleP::end) != (l->source.choices[sampleP::reverse] == 1 ? 0.0f : 100.0f)
+                    && ui.audibleMs < whenTravelled (playedMs()) + 5.0)
+                    g.fillRect (r.withLeft (to));
+                drawFades (g);
             }
 
             if (patch->layers.empty())
             {
                 g.setColour (dropping ? pal.text : pal.textDim);
-                g.setFont (klaud::font (18.0f));
+                g.setFont (klaud::font (20.0f));
                 g.drawText ("Drop a sample to start", r, juce::Justification::centred, false);
             }
             else
                 drawEnvelope (g);
-
-            g.setColour (pal.textDim);
-            g.setFont (klaud::font (11.0f));
-            if (const auto* d = def(); d != nullptr && d->envelope && ! patch->layers.empty())
-                for (float n : { 1.0f, 0.5f, 0.0f })
-                {
-                    const auto text = d->text (d->fromNorm (n));
-                    const float w = juce::GlyphArrangement::getStringWidth (klaud::font (11.0f), text) + 8.0f;
-                    const auto box = juce::Rectangle<float> (r.getRight() - w - 4.0f, yOf (n) - 7.0f, w, 14.0f);
-                    g.setColour (juce::Colour (0xff0d0e13).withAlpha (0.75f));
-                    g.fillRoundedRectangle (box, 3.0f);
-                    g.setColour (pal.textDim);
-                    g.drawText (text, box, juce::Justification::centred, false);
-                }
         }
 
-        // Time labels.
+        g.setColour (pal.textDim);
+        g.setFont (klaud::font (12.0f));
+        for (double t = firstLine; t < viewEnd; t += step)
         {
-            g.setColour (pal.textDim);
-            g.setFont (klaud::font (11.0f));
-            const double stepMs = gridStep();
-            for (double t = std::ceil (viewStart / stepMs) * stepMs; t < viewEnd; t += stepMs)
-            {
-                const float x = xOf (t);
-                if (x < r.getRight() - 30.0f)
-                    g.drawText (t >= 1000.0 && stepMs >= 100.0 ? juce::String (t / 1000.0, 1) + " s" : juce::String (t, stepMs < 1.0 ? 1 : 0) + " ms",
-                                juce::Rectangle<float> (x + (x < r.getX() + 20.0f ? 0.0f : -30.0f), r.getBottom() + 2.0f, 60.0f, 14.0f),
-                                x < r.getX() + 20.0f ? juce::Justification::centredLeft : juce::Justification::centred, false);
-            }
+            const float x = xOf (t);
+            if (x > r.getX() + 4.0f && x < r.getRight() - 30.0f)
+                g.drawText (std::abs (t) >= 1000.0 && step >= 100.0 ? juce::String (t / 1000.0, 1) + " s" : juce::String (t, step < 1.0 ? 1 : 0) + " ms",
+                            juce::Rectangle<float> (std::max (r.getX() + 2.0f, x - 30.0f), r.getBottom() + 2.0f, 60.0f, 14.0f),
+                            x - 30.0f < r.getX() + 2.0f ? juce::Justification::centredLeft : juce::Justification::centred, false);
         }
 
-        g.setColour (dropping ? colours::wave : pal.panelOutline);
-        g.drawRoundedRectangle (r.reduced (0.5f), 5.0f, 1.0f);
+        drawStrip (g);
+        if (dropping)
+        {
+            g.setColour (colours::wave);
+            g.drawRoundedRectangle (r.reduced (1.0f), 5.0f, 2.0f);
+        }
     }
 
+    //==============================================================================
+    juce::Rectangle<float> WaveEditor::handleArea (Handle h) const
+    {
+        const auto* l = layer();
+        if (l == nullptr || l->sample == nullptr || h == Handle::none)
+            return {};
+        const float y = 3.0f, size = 12.0f;
+        const float start = xOf (delayMs), end = xOf (delayMs + whenTravelled (playedMs()));
+        switch (h)   // brackets outside the sound, fade squares inside it, so they never cover each other
+        {
+            case Handle::start:   return { start - 9.0f, y, 8.0f, size };
+            case Handle::end:     return { end + 1.0f, y, 8.0f, size };
+            case Handle::fadeIn:  return { std::min (end - size, xOf (delayMs + sampleValue (sampleP::fadeIn))), y, size, size };
+            case Handle::fadeOut: return { std::max (start, xOf (delayMs + whenTravelled (std::max (0.0, playedMs() - sampleValue (sampleP::fadeOut)))) - size), y, size, size };
+            case Handle::none:    break;
+        }
+        return {};
+    }
+
+    void WaveEditor::drawStrip (juce::Graphics& g)
+    {
+        const auto strip = getLocalBounds().toFloat().withHeight (stripHeight);
+        const auto* l = layer();
+        if (l == nullptr || l->sample == nullptr)
+            return;
+        juce::Graphics::ScopedSaveState clip (g);
+        g.reduceClipRegion (strip.toNearestInt());
+
+        const float start = xOf (delayMs), end = xOf (delayMs + whenTravelled (playedMs()));
+        g.setColour (palette().panel);
+        g.fillRoundedRectangle (juce::Rectangle<float>::leftTopRightBottom (start, 6.0f, end, 12.0f), 3.0f);
+
+        for (auto h : { Handle::start, Handle::end, Handle::fadeIn, Handle::fadeOut })
+        {
+            const auto a = handleArea (h);
+            const bool lit = h == hoverHandle || (h == handle && (drag == Drag::handle || drag == Drag::handleBend));
+            g.setColour (lit ? palette().text : h == Handle::start || h == Handle::end ? palette().textDim : colours::wave);
+            if (h == Handle::fadeIn || h == Handle::fadeOut)
+                g.fillRect (a);
+            else
+            {
+                const bool left = h == Handle::start;
+                g.fillRect (left ? a.getRight() - 2.5f : a.getX(), a.getY(), 2.5f, a.getHeight());
+                g.fillRect (a.getX(), a.getY(), a.getWidth(), 2.5f);
+            }
+        }
+    }
+
+    void WaveEditor::drawFades (juce::Graphics& g)
+    {
+        const auto r = plot().reduced (0.0f, 12.0f);
+        const auto one = [&] (double from, double to, float curve, bool in)
+        {
+            if (to - from < 1.0e-3)
+                return;
+            juce::Path line, shade;
+            constexpr int steps = 48;
+            for (int i = 0; i <= steps; ++i)
+            {
+                const float t = (float) i / steps, level = bend (in ? t : 1.0f - t, curve);
+                const juce::Point<float> p { xOf (from + (to - from) * t), r.getBottom() - level * r.getHeight() };
+                i == 0 ? line.startNewSubPath (p) : line.lineTo (p);
+            }
+            shade = line;
+            shade.lineTo (xOf (in ? from : to), plot().getY());
+            shade.closeSubPath();
+            g.setColour (colours::plot.withAlpha (0.35f));
+            g.fillPath (shade);
+            g.setColour (colours::wave.withAlpha (0.9f));
+            g.strokePath (line, juce::PathStrokeType (1.5f));
+        };
+        const double end = whenTravelled (playedMs());
+        one (delayMs, delayMs + std::min (end, (double) sampleValue (sampleP::fadeIn)), sampleValue (sampleP::fadeInCurve), true);
+        one (delayMs + whenTravelled (std::max (0.0, playedMs() - sampleValue (sampleP::fadeOut))), delayMs + end, sampleValue (sampleP::fadeOutCurve), false);
+    }
+
+    WaveEditor::Handle WaveEditor::handleAt (juce::Point<float> p) const
+    {
+        if (p.y > stripHeight || drawn() != nullptr)
+            return Handle::none;
+        for (auto h : { Handle::fadeIn, Handle::fadeOut, Handle::start, Handle::end })
+            if (handleArea (h).expanded (2.0f, 4.0f).contains (p))
+                return h;
+        return Handle::none;
+    }
+
+    //==============================================================================
     void WaveEditor::drawEnvelope (juce::Graphics& g)
     {
         const auto* d = def();
         const auto* p = param();
-        if (d == nullptr || p == nullptr)
-            return;
         const auto r = plot();
-
         const auto hint = [&] (const juce::String& text)
         {
-            g.setColour (palette().text.withAlpha (0.55f));
-            g.setFont (klaud::font (12.5f));
-            g.drawText (text, r.withTrimmedRight (84.0f).withHeight (26.0f), juce::Justification::centredRight, false);
+            g.setFont (klaud::font (13.0f));
+            const float w = juce::GlyphArrangement::getStringWidth (klaud::font (13.0f), text) + 20.0f;
+            const auto box = juce::Rectangle<float> (r.getCentreX() - w * 0.5f, r.getY() + 8.0f, w, 24.0f);
+            g.setColour (colours::plot.withAlpha (0.8f));
+            g.fillRoundedRectangle (box, 5.0f);
+            g.setColour (palette().text.withAlpha (0.75f));
+            g.drawText (text, box, juce::Justification::centred, false);
         };
+        if (d == nullptr || p == nullptr)
+            return;
         if (! d->envelope)
         {
             hint (juce::String (d->name) + " is set once per hit, so it has no envelope");
             return;
         }
 
-        const float base = baseNorm();
         const auto& env = p->env;
-        const float dashes[] { 5.0f, 4.0f };
-        if (env.points.empty())
+        const bool empty = env.points.empty();
+        const float dashes[] { 5.0f, 5.0f };
+        juce::Path middle, dashed;
+        middle.startNewSubPath (r.getX(), yOf (0.0f));
+        middle.lineTo (r.getRight(), yOf (0.0f));
+        juce::PathStrokeType (1.2f).createDashedStroke (dashed, middle, dashes, 2);
+        g.setColour (colours::edit.withAlpha (empty ? 0.7f : 0.4f));
+        g.fillPath (dashed);
+        if (empty)
         {
-            juce::Path line, dashed;
-            line.startNewSubPath (r.getX(), yOf (juce::jlimit (0.0f, 1.0f, base)));
-            line.lineTo (r.getRight(), yOf (juce::jlimit (0.0f, 1.0f, base)));
-            juce::PathStrokeType (1.5f).createDashedStroke (dashed, line, dashes, 2);
-            g.setColour (colours::envelope.withAlpha (0.75f));
-            g.fillPath (dashed);
             hint ("Click the waveform to draw an envelope for " + juce::String (d->name));
             return;
         }
 
-        // Where the knob is: the envelope is an offset from this line.
-        g.setColour (colours::envelope.withAlpha (0.25f));
-        g.fillRect (r.getX(), yOf (juce::jlimit (0.0f, 1.0f, base)), r.getWidth(), 1.0f);
-
-        const float alpha = env.on ? 1.0f : 0.35f;
-        const auto raw = [&] (double ms) { return base + env.depth * env.offsetAt ((float) (ms - delayMs)); };
-        juce::Path inside, outside, area;
-        bool insideOpen = false, outsideOpen = false;
-        const float startX = std::max (r.getX(), xOf (delayMs));
-        area.startNewSubPath (startX, r.getBottom());
+        const float alpha = env.on ? 1.0f : 0.35f, startX = xOf (delayMs);
+        juce::Path line;
+        bool open = false;
         const auto visit = [&] (double ms)
         {
-            const float n = raw (ms), x = std::max (startX, xOf (ms)), y = yOf (juce::jlimit (0.0f, 1.0f, n));
-            const bool over = n > 1.0001f || n < -0.0001f;
-            auto& now = over ? outside : inside;
-            bool& open = over ? outsideOpen : insideOpen;
-            bool& other = over ? insideOpen : outsideOpen;
-            if (other)
-                (over ? inside : outside).lineTo (x, y);
-            other = false;
-            open ? now.lineTo (x, y) : now.startNewSubPath (x, y);
+            const juce::Point<float> at { std::max (startX, xOf (ms)), yOf (env.offsetAt ((float) (ms - delayMs))) };
+            open ? line.lineTo (at) : line.startNewSubPath (at);
             open = true;
-            area.lineTo (x, y);
         };
         size_t next = 0;
-        while (next < env.points.size() && delayMs + env.points[next].ms < msAt (startX))
+        const float left = std::max (r.getX(), startX);
+        while (next < env.points.size() && delayMs + env.points[next].ms < msAt (left))
             ++next;
-        for (float x = startX; x <= r.getRight(); x += 1.0f)
+        for (float x = left; x <= r.getRight(); x += 1.0f)
         {
             // Corners and steps are drawn at their exact time, not at the nearest pixel.
             while (next < env.points.size() && xOf (delayMs + env.points[next].ms) <= x)
             {
                 const double at = delayMs + env.points[next].ms;
-                if (at > viewStart)
-                    visit (at - 1.0e-4 * std::max (1.0, at));
+                if (next > 0)
+                    visit (at - 1.0e-4 * std::max (1.0, std::abs (at)));
                 visit (at);
                 ++next;
             }
             visit (msAt (x));
         }
-        area.lineTo (r.getRight(), r.getBottom());
-        area.closeSubPath();
-        g.setColour (colours::envelope.withAlpha (0.08f * alpha));
-        g.fillPath (area);
+        g.setColour (colours::edit.withAlpha (alpha));
+        g.strokePath (line, juce::PathStrokeType (2.2f, juce::PathStrokeType::curved));
 
-        g.setColour (colours::envelope.withAlpha (alpha));
-        g.strokePath (inside, juce::PathStrokeType (2.0f, juce::PathStrokeType::curved));
-        juce::Path dashed;
-        juce::PathStrokeType (2.0f).createDashedStroke (dashed, outside, dashes, 2);
-        g.fillPath (dashed);
+        // The scale: how far from the knob the edges are.
+        g.setFont (klaud::font (12.0f));
+        const auto edge = d->rangeText (env.range).substring (1);
+        for (const auto& [offset, text] : { std::pair<float, juce::String> { 1.0f, "+" + edge }, { 0.0f, "knob" }, { -1.0f, "-" + edge } })
+        {
+            const float w = juce::GlyphArrangement::getStringWidth (klaud::font (12.0f), text) + 10.0f;
+            const auto box = juce::Rectangle<float> (r.getRight() - w - 4.0f, yOf (offset) - (offset == 0.0f ? 19.0f : 8.0f), w, 16.0f);
+            g.setColour (colours::plot.withAlpha (0.8f));
+            g.fillRoundedRectangle (box, 3.0f);
+            g.setColour (palette().textDim);
+            g.drawText (text, box, juce::Justification::centred, false);
+        }
 
+        const float base = modulatedNorm (*d, *p, ui.processor.viewHit().input (patch->rootNote).sources);
         for (int i = 0; i < (int) env.points.size(); ++i)
         {
             const auto& q = env.points[(size_t) i];
-            const float n = base + usableDepth() * q.offset;
-            const auto centre = juce::Point<float> (xOf (delayMs + q.ms), yOf (juce::jlimit (0.0f, 1.0f, n)));
+            const auto centre = juce::Point<float> (xOf (delayMs + q.ms), yOf (q.offset));
             const bool lit = i == hover || (drag == Drag::point && i == dragIndex);
-            const auto dot = juce::Rectangle<float> (lit ? 11.0f : 8.0f, lit ? 11.0f : 8.0f).withCentre (centre);
-            const bool limited = n > 1.0001f || n < -0.0001f;
-            g.setColour (limited ? juce::Colour (0xff0d0e13) : colours::envelope.withAlpha (alpha));
-            g.fillEllipse (dot);
-            g.setColour (limited ? colours::envelope.withAlpha (alpha) : juce::Colour (0xff0d0e13));
-            g.drawEllipse (dot, 1.5f);
+            const float size = lit ? 13.0f : 10.0f;
+            g.setColour (colours::plot);
+            g.fillEllipse (juce::Rectangle<float> (size + 3.0f, size + 3.0f).withCentre (centre));
+            g.setColour (colours::edit.withAlpha (alpha));
+            g.fillEllipse (juce::Rectangle<float> (size, size).withCentre (centre));
+            if (! lit)
+                continue;
 
-            if (lit)
-            {
-                const auto text = d->text (d->fromNorm (n)) + "  at " + juce::String (q.ms, q.ms < 100.0f ? 2 : 1) + " ms" + (limited ? "  (at the limit)" : "");
-                const float w = juce::GlyphArrangement::getStringWidth (klaud::font (12.0f), text) + 14.0f;
-                auto box = juce::Rectangle<float> (w, 20.0f).withCentre ({ centre.x, centre.y - 20.0f }).constrainedWithin (r.reduced (4.0f));
-                if (box.contains (centre))
-                    box.translate (0.0f, 34.0f);
-                g.setColour (palette().panel.withAlpha (0.95f));
-                g.fillRoundedRectangle (box, 4.0f);
-                g.setColour (palette().text);
-                g.setFont (klaud::font (12.0f));
-                g.drawText (text, box, juce::Justification::centred, false);
-            }
+            const float n = base + env.range * q.offset;
+            const auto text = d->text (d->fromNorm (n)) + "  at " + juce::String (q.ms, q.ms < 100.0f ? 2 : 1) + " ms"
+                            + (n > 1.0001f || n < -0.0001f ? "  (limit)" : "");
+            const float w = juce::GlyphArrangement::getStringWidth (klaud::font (13.0f), text) + 16.0f;
+            auto box = juce::Rectangle<float> (w, 24.0f).withCentre ({ centre.x, centre.y - 26.0f }).constrainedWithin (r.reduced (4.0f));
+            if (box.expanded (2.0f).contains (centre))
+                box.translate (0.0f, 42.0f);
+            g.setColour (palette().panel);
+            g.fillRoundedRectangle (box, 5.0f);
+            g.setColour (palette().text);
+            g.setFont (klaud::font (13.0f));
+            g.drawText (text, box, juce::Justification::centred, false);
         }
         if (! env.on)
             hint ("Envelope is off");
+    }
+
+    void WaveEditor::drawCurve (juce::Graphics& g)
+    {
+        const auto& shape = drawn()->shape;
+        g.setColour (juce::Colours::white.withAlpha (0.05f));
+        for (float n : { 0.0f, 0.25f, 0.5f, 0.75f, 1.0f })
+        {
+            g.fillRect (curveX (n), curveY (1.0f), 1.0f, curveY (0.0f) - curveY (1.0f));
+            g.fillRect (curveX (0.0f), curveY (n), curveX (1.0f) - curveX (0.0f), 1.0f);
+        }
+        g.setColour (juce::Colours::white.withAlpha (0.16f));
+        g.drawLine (curveX (0.0f), curveY (0.0f), curveX (1.0f), curveY (1.0f), 1.0f);
+
+        juce::Path line;
+        line.startNewSubPath (curveX (0.0f), curveY (shape.front().x <= 0.0f ? shape.front().y : 0.0f));
+        for (auto& p : shape)
+            line.lineTo (curveX (p.x), curveY (p.y));
+        line.lineTo (curveX (1.0f), curveY (shape.back().y));
+        auto fill = line;
+        fill.lineTo (curveX (1.0f), curveY (0.0f));
+        fill.lineTo (curveX (0.0f), curveY (0.0f));
+        fill.closeSubPath();
+        g.setColour (colours::edit.withAlpha (0.1f));
+        g.fillPath (fill);
+        g.setColour (colours::edit);
+        g.strokePath (line, juce::PathStrokeType (2.2f));
+        for (int i = 0; i < (int) shape.size(); ++i)
+        {
+            const float size = i == hover || i == dragIndex ? 13.0f : 10.0f;
+            g.fillEllipse (juce::Rectangle<float> (size, size).withCentre ({ curveX (shape[(size_t) i].x), curveY (shape[(size_t) i].y) }));
+        }
+        g.setColour (palette().textDim);
+        g.setFont (klaud::font (12.0f));
+        const auto r = plot();
+        g.drawText ("quiet in", juce::Rectangle<float> (r.getX() + inset, r.getBottom() + 2.0f, 80.0f, 14.0f), juce::Justification::centredLeft, false);
+        g.drawText ("loud in", juce::Rectangle<float> (r.getRight() - inset - 80.0f, r.getBottom() + 2.0f, 80.0f, 14.0f), juce::Justification::centredRight, false);
     }
 
     //==============================================================================
@@ -409,60 +561,116 @@ namespace hs::ui
         const auto* p = param();
         if (p == nullptr || def() == nullptr || ! def()->envelope)
             return -1;
-        const float base = baseNorm(), depth = usableDepth();
         int best = -1;
-        float distance = 10.0f;
+        float distance = 12.0f;
         for (int i = 0; i < (int) p->env.points.size(); ++i)
         {
             const auto& q = p->env.points[(size_t) i];
-            const auto centre = juce::Point<float> (xOf (delayMs + q.ms), yOf (juce::jlimit (0.0f, 1.0f, base + depth * q.offset)));
-            if (centre.getDistanceFrom (at) < distance)
+            const float away = juce::Point<float> (xOf (delayMs + q.ms), yOf (q.offset)).getDistanceFrom (at);
+            if (away < distance)
             {
-                distance = centre.getDistanceFrom (at);
+                distance = away;
                 best = i;
             }
         }
         return best;
     }
 
+    int WaveEditor::curvePointAt (juce::Point<float> at) const
+    {
+        const auto& shape = drawn()->shape;
+        for (int i = 0; i < (int) shape.size(); ++i)
+            if (juce::Point<float> (curveX (shape[(size_t) i].x), curveY (shape[(size_t) i].y)).getDistanceFrom (at) < 12.0f)
+                return i;
+        return -1;
+    }
+
+    void WaveEditor::editCurve (const std::function<void (std::vector<ShapePoint>&)>& f, const juce::String& gesture)
+    {
+        ui.processor.edit ([&, id = ui.drawing] (Patch& p) { if (auto* m = p.find (id)) f (m->shape); }, gesture);
+        refresh();
+    }
+
     void WaveEditor::mouseMove (const juce::MouseEvent& e)
     {
-        const int now = pointAt (e.position);
-        if (now != hover)
+        const int now = drawn() != nullptr ? curvePointAt (e.position) : pointAt (e.position);
+        const auto h = handleAt (e.position);
+        if (now != hover || h != hoverHandle)
         {
             hover = now;
+            hoverHandle = h;
             repaint();
         }
-        setMouseCursor (! plot().contains (e.position) ? juce::MouseCursor::NormalCursor
-                      : e.mods.isCtrlDown() && ui.layer >= 0 ? juce::MouseCursor::LeftRightResizeCursor
-                      : e.mods.isAltDown() ? juce::MouseCursor::UpDownResizeCursor
-                      : now >= 0 ? juce::MouseCursor::DraggingHandCursor : juce::MouseCursor::CrosshairCursor);
+        setMouseCursor (h != Handle::none ? juce::MouseCursor::LeftRightResizeCursor
+                      : ! plot().contains (e.position) ? juce::MouseCursor::NormalCursor
+                      : now >= 0 ? juce::MouseCursor::DraggingHandCursor
+                      : drawn() == nullptr && e.mods.isCtrlDown() && ui.layer >= 0 ? juce::MouseCursor::LeftRightResizeCursor
+                      : drawn() == nullptr && e.mods.isAltDown() ? juce::MouseCursor::UpDownResizeCursor : juce::MouseCursor::CrosshairCursor);
     }
 
     void WaveEditor::mouseExit (const juce::MouseEvent&)
     {
         hover = -1;
+        hoverHandle = Handle::none;
         repaint();
     }
 
     void WaveEditor::mouseDown (const juce::MouseEvent& e)
     {
         drag = Drag::none;
+        dragIndex = -1;
+        moved = false;
+        ui.processor.endGesture();
+
+        if (drawn() != nullptr)
+        {
+            const int hit = curvePointAt (e.position);
+            if (e.mods.isPopupMenu())
+            {
+                if (hit >= 0 && drawn()->shape.size() > 2)
+                    editCurve ([hit] (auto& s) { s.erase (s.begin() + hit); }, {});
+                hover = -1;
+                return;
+            }
+            drag = Drag::curvePoint;
+            dragIndex = hit;
+            if (hit < 0)
+                editCurve ([this, at = curveAt (e.position)] (auto& s)
+                {
+                    const auto place = std::find_if (s.begin(), s.end(), [&] (auto& q) { return q.x > at.x; });
+                    dragIndex = (int) std::distance (s.begin(), place);
+                    s.insert (place, at);
+                }, "shape");
+            return;
+        }
+
         if (patch->layers.empty())
         {
             ui.chooseFile (-1);
             return;
         }
+
+        handle = handleAt (e.position);
+        if (handle != Handle::none)
+        {
+            const bool fade = handle == Handle::fadeIn || handle == Handle::fadeOut;
+            if (e.mods.isPopupMenu() && ! fade)
+                return;
+            drag = e.mods.isPopupMenu() ? Drag::handleBend : Drag::handle;
+            dragStartValue = drag == Drag::handleBend ? sampleValue (handle == Handle::fadeIn ? sampleP::fadeInCurve : sampleP::fadeOutCurve)
+                                                      : (float) trimmedBefore();
+            dragViewStart = viewStart;
+            return;
+        }
         if (! plot().contains (e.position))
             return;
-        ui.processor.endGesture();
 
         if (e.mods.isCtrlDown() && ! e.mods.isPopupMenu())
         {
             if (ui.layer >= 0)
             {
                 drag = Drag::delay;
-                dragStartValue = patch->layers[(size_t) ui.layer].source.params[sampleP::delay].value;
+                dragStartValue = sampleValue (sampleP::delay);
             }
             return;
         }
@@ -476,13 +684,14 @@ namespace hs::ui
         if (e.mods.isPopupMenu())
         {
             if (hit >= 0)
-                ui.change (ref, [hit] (Param& q)
+                ui.change (ui.selected, [hit] (Param& q)
                 {
                     q.env.points.erase (q.env.points.begin() + hit);
                     if (q.env.points.empty())
                         q.env = {};
                 });
             hover = -1;
+            refresh();
             return;
         }
 
@@ -492,7 +701,7 @@ namespace hs::ui
             for (int i = 0; i + 1 < (int) p->env.points.size(); ++i)
                 if (ms >= p->env.points[(size_t) i].ms && ms < p->env.points[(size_t) i + 1].ms)
                 {
-                    drag = Drag::curve;
+                    drag = Drag::bend;
                     dragIndex = i;
                     dragStartValue = p->env.points[(size_t) i].curve;
                 }
@@ -506,16 +715,19 @@ namespace hs::ui
             return;
         }
 
-        const float offset = (snap (normAt (e.position.y), e.mods.isShiftDown()) - baseNorm()) / usableDepth();
+        const float offset = snapped (offsetAt (e.position.y), e.mods.isShiftDown());
         const float end = (float) std::max (contentMs() - delayMs, (double) ms + 1.0);
-        ui.change (ref, [&] (Param& q)
+        ui.change (ui.selected, [&] (Param& q)
         {
             auto& points = q.env.points;
             if (points.empty())   // starts and ends on the knob's own value
+            {
                 points = { { 0.0f, 0.0f }, { end, 0.0f } };
+                q.env.range = d->defaultRange();
+            }
             const auto at = std::find_if (points.begin(), points.end(), [ms] (auto& o) { return o.ms > ms; });
             dragIndex = (int) std::distance (points.begin(), at);
-            points.insert (at, { ms, juce::jlimit (-1.0f, 1.0f, offset) });
+            points.insert (at, { ms, offset });
             q.env.on = true;
         }, "point");
         refresh();
@@ -523,37 +735,90 @@ namespace hs::ui
 
     void WaveEditor::mouseDrag (const juce::MouseEvent& e)
     {
-        if (drag == Drag::delay)
-        {
-            const double perPixel = (viewEnd - viewStart) / plot().reduced (inset, 0.0f).getWidth();
-            const float ms = juce::jlimit (0.0f, 2000.0f, dragStartValue + (float) (e.getDistanceFromDragStartX() * perPixel));
-            const ParamRef delay { patch->layers[(size_t) ui.layer].source.id, sampleP::delay };
-            ui.change (delay, [ms] (Param& q) { q.value = ms; }, "delay");
-            refresh();
-            return;
-        }
-        const auto* p = param();
-        if (p == nullptr || drag == Drag::none || dragIndex < 0 || dragIndex >= (int) p->env.points.size())
-            return;
+        moved = moved || e.getDistanceFromDragStart() > 2;
+        const double perPixel = (viewEnd - viewStart) / plot().reduced (inset, 0.0f).getWidth();
+        const double ms = msAt (e.position.x) - delayMs;
 
-        if (drag == Drag::curve)
+        switch (drag)
         {
-            const auto& a = p->env.points[(size_t) dragIndex];
-            const auto& b = p->env.points[(size_t) dragIndex + 1];
-            const float direction = (b.offset - a.offset) * usableDepth() > 0.0f ? 1.0f : -1.0f;
+            case Drag::none:
+                return;
+
+            case Drag::curvePoint:
+            {
+                auto at = curveAt (e.position);
+                editCurve ([&] (auto& s)
+                {
+                    const auto i = (size_t) dragIndex;
+                    if (i >= s.size()) return;
+                    if (i > 0)            at.x = std::max (at.x, s[i - 1].x);
+                    if (i + 1 < s.size()) at.x = std::min (at.x, s[i + 1].x);
+                    s[i] = at;
+                }, "shape");
+                return;
+            }
+
+            case Drag::delay:
+                setSample (sampleP::delay, dragStartValue + (float) (e.getDistanceFromDragStartX() * perPixel), "delay");
+                return;
+
+            case Drag::handleBend:
+                setSample (handle == Handle::fadeIn ? sampleP::fadeInCurve : sampleP::fadeOutCurve,
+                           juce::jlimit (-1.0f, 1.0f, dragStartValue + (float) e.getDistanceFromDragStartY() * 0.012f), "fade shape");
+                return;
+
+            case Drag::handle:
+            {
+                const bool reversed = layer()->source.choices[sampleP::reverse] == 1;
+                const double file = fileMs(), before = trimmedBefore(), shortest = std::min (1.0, file);
+                if (handle == Handle::fadeIn)
+                    setSample (sampleP::fadeIn, (float) juce::jlimit (0.0, whenTravelled (playedMs()), ms), "fade");
+                else if (handle == Handle::fadeOut)
+                    setSample (sampleP::fadeOut, (float) juce::jlimit (0.0, playedMs(), playedMs() - travelledAt (std::max (0.0, ms))), "fade");
+                else if (handle == Handle::end)
+                {
+                    const double stop = juce::jlimit (before + shortest, file, before + travelledAt (std::max (0.0, ms)));
+                    const float percent = (float) (stop / file * 100.0);
+                    setSample (reversed ? sampleP::start : sampleP::end, reversed ? 100.0f - percent : percent, "trim");
+                }
+                else
+                {
+                    // The file stays still on screen and the start moves over it.
+                    const double stop = before + playedMs(), speed = constantSpeed;
+                    const double startNow = juce::jlimit (0.0, stop - shortest, (double) dragStartValue + e.getDistanceFromDragStartX() * perPixel * speed);
+                    const double span = viewEnd - viewStart;
+                    const float percent = (float) (startNow / file * 100.0);
+                    setSample (reversed ? sampleP::end : sampleP::start, reversed ? 100.0f - percent : percent, "trim");
+                    viewStart = dragViewStart - (startNow - dragStartValue) / speed;
+                    viewEnd = viewStart + span;
+                }
+                return;
+            }
+
+            case Drag::bend:
+            case Drag::point:
+                break;
+        }
+
+        const auto* p = param();
+        if (p == nullptr || dragIndex < 0 || dragIndex >= (int) p->env.points.size())
+            return;
+        if (drag == Drag::bend)
+        {
+            const float direction = p->env.points[(size_t) dragIndex + 1].offset > p->env.points[(size_t) dragIndex].offset ? 1.0f : -1.0f;
             const float curve = juce::jlimit (-1.0f, 1.0f, dragStartValue + direction * (float) e.getDistanceFromDragStartY() * 0.006f);
-            ui.change (ref, [=, i = (size_t) dragIndex] (Param& q) { q.env.points[i].curve = curve; }, "curve");
+            ui.change (ui.selected, [=, i = (size_t) dragIndex] (Param& q) { q.env.points[i].curve = curve; }, "curve");
         }
         else
         {
-            const float offset = juce::jlimit (-1.0f, 1.0f, (snap (normAt (e.position.y), e.mods.isShiftDown()) - baseNorm()) / usableDepth());
-            float ms = (float) std::max (0.0, msAt (e.position.x) - delayMs);
+            const float offset = snapped (offsetAt (e.position.y), e.mods.isShiftDown());
+            float at = (float) std::max (0.0, ms);
             const auto& points = p->env.points;
             if (dragIndex > 0)
-                ms = std::max (ms, points[(size_t) dragIndex - 1].ms);
+                at = std::max (at, points[(size_t) dragIndex - 1].ms);
             if (dragIndex + 1 < (int) points.size())
-                ms = std::min (ms, points[(size_t) dragIndex + 1].ms);
-            ui.change (ref, [=, i = (size_t) dragIndex] (Param& q) { q.env.points[i].ms = ms; q.env.points[i].offset = offset; }, "point");
+                at = std::min (at, points[(size_t) dragIndex + 1].ms);
+            ui.change (ui.selected, [=, i = (size_t) dragIndex] (Param& q) { q.env.points[i].ms = at; q.env.points[i].offset = offset; }, "point");
         }
         refresh();
     }
@@ -561,13 +826,36 @@ namespace hs::ui
     void WaveEditor::mouseUp (const juce::MouseEvent&)
     {
         ui.processor.endGesture();
+        if (drag == Drag::handleBend && ! moved)
+        {
+            const int p = handle == Handle::fadeIn ? sampleP::fadeInCurve : sampleP::fadeOutCurve;
+            juce::PopupMenu menu;
+            menu.setLookAndFeel (&getLookAndFeel());
+            for (const auto& [name, value] : { std::pair<const char*, float> { "Straight", 0.0f }, { "Soft", -0.35f }, { "Fast", -0.8f }, { "Slow", 0.35f }, { "Very slow", 0.8f } })
+                menu.addItem (name, true, sampleValue (p) == value, [this, p, value] { setSample (p, value, ""); });
+            menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withMousePosition().withDeletionCheck (*this));
+        }
         drag = Drag::none;
         dragIndex = -1;
         repaint();
     }
 
+    void WaveEditor::mouseDoubleClick (const juce::MouseEvent& e)
+    {
+        switch (handleAt (e.position))
+        {
+            case Handle::fadeIn:  setSample (sampleP::fadeIn, 0.0f, ""); break;
+            case Handle::fadeOut: setSample (sampleP::fadeOut, 0.0f, ""); break;
+            case Handle::start:
+            case Handle::end:     setSample (sampleP::start, 0.0f, "whole file"); setSample (sampleP::end, 100.0f, "whole file"); ui.processor.endGesture(); fit(); break;
+            case Handle::none:    break;
+        }
+    }
+
     void WaveEditor::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel)
     {
+        if (drawn() != nullptr)
+            return;
         const double span = viewEnd - viewStart;
         if (e.mods.isShiftDown() || std::abs (wheel.deltaX) > std::abs (wheel.deltaY))
         {

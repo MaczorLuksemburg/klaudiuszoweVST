@@ -4,101 +4,83 @@
 
 namespace hs::ui
 {
-    // The little picture in a block: transfer curve, filter response... The distortion's "Draw" curve is edited here.
-    class BlockDisplay : public juce::Component, public juce::SettableTooltipClient
-    {
-    public:
-        BlockDisplay (UiState&, juce::uint32 module);
-        void refresh (const Module&, const Layer*);
-        void paint (juce::Graphics&) override;
-        void mouseDown (const juce::MouseEvent&) override;
-        void mouseDrag (const juce::MouseEvent&) override;
-        void mouseUp (const juce::MouseEvent&) override;
-
-    private:
-        bool drawable() const { return module.type == ModuleType::distortion && module.choices[distP::mode] == dsp::drawShape; }
-        juce::Point<float> toScreen (ShapePoint) const;
-        ShapePoint fromScreen (juce::Point<float>) const;
-        float value (int i) const { return module.params[(size_t) i].value; }
-
-        UiState& ui;
-        Module module;
-        SamplePtr sample;
-        int dragging = -1;
-    };
-
     class ChainView;
 
-    // One block: a header (on/off, drag to move, remove), its choices, its display and its knobs.
+    // One block. Every block has the same size: a title, an optional menu, two or three knobs, up to four value
+    // boxes, and behind them a faint picture of what the block does to this very sound (brighter while you turn
+    // something). Sample and Control have no picture.
     class ModuleBlock : public juce::Component
     {
     public:
         ModuleBlock (UiState&, const Module&, ChainView&);
-        void refresh (const Module&, const Layer*);
+        void refresh (const Module&);
         void paint (juce::Graphics&) override;
+        void paintOverChildren (juce::Graphics&) override;
         void resized() override;
         void mouseDown (const juce::MouseEvent&) override;
         void mouseDrag (const juce::MouseEvent&) override;
         void mouseUp (const juce::MouseEvent&) override;
+        void mouseEnter (const juce::MouseEvent&) override { repaint(); }
+        void mouseExit (const juce::MouseEvent&) override  { repaint(); }
 
-        juce::uint32 id() const { return moduleId; }
-        static int widthOf (ModuleType);
+        juce::uint32 id() const { return module.id; }
 
     private:
-        bool isFixed() const { return type == ModuleType::sample || type == ModuleType::output; }
+        static constexpr int headerHeight = 26;
+        bool isSample() const { return module.type == ModuleType::sample; }
+        void paintPicture (juce::Graphics&);
         void showMenu();
 
         UiState& ui;
         ChainView& chain;
-        juce::uint32 moduleId;
-        ModuleType type;
-        bool on = true, moving = false;
-        BlockDisplay display;
-        std::vector<std::unique_ptr<Knob>> knobs;
-        struct Choice
-        {
-            std::unique_ptr<juce::ComboBox> box;
-            std::unique_ptr<klaud::ChoiceButtons> buttons;
-        };
-        std::vector<Choice> choices;
-        juce::TextButton power { "" }, remove { "x" };
+        Module module;
+        bool moving = false;
+        std::vector<std::unique_ptr<ParamControl>> controls;                    // knobs, then boxes
+        std::vector<int> controlParams;
+        size_t numKnobs = 0;
+        std::vector<std::pair<std::unique_ptr<ChoiceField>, int>> choiceFields;
+        std::vector<juce::Component*> fieldOrder;
+        std::unique_ptr<juce::ComboBox> menu;
+        juce::TextButton remove { "x" };
     };
 
-    // The chain of the current layer: Sample, any number of effects in any order, Output.
+    // The chain of the current layer, eight equal blocks to a row and a second row when it gets longer, so
+    // everything is always in view.
     class ChainView : public juce::Component
     {
     public:
+        static constexpr int perRow = 8, gap = 6, blockHeight = 218;
+
         explicit ChainView (UiState&);
         void refresh();
+        int rows() const;
+        static int heightFor (int rows) { return rows * blockHeight + (rows - 1) * gap; }
         void resized() override;
+        void paintOverChildren (juce::Graphics&) override;
         void showAddMenu (juce::Component& target, int position);
 
         // Called by a block while its header is dragged.
-        void dragBlock (juce::uint32 id, int screenX);
+        void dragBlock (juce::uint32 id, juce::Point<int> screen);
         void dropBlock (juce::uint32 id);
 
         ModuleBlock* block (juce::uint32 id);
 
     private:
+        // The empty cell after the last block, and the thin zones between blocks that show a plus under the mouse.
         struct AddButton : juce::Button
         {
-            explicit AddButton (bool isLarge) : juce::Button ("Add effect"), large (isLarge) {}
+            explicit AddButton (bool isCell) : juce::Button ("Add effect"), cell (isCell) {}
             void paintButton (juce::Graphics&, bool, bool) override;
-            bool large;
+            bool cell;
         };
 
-        struct Content : juce::Component
-        {
-            int marker = -1;
-            void paintOverChildren (juce::Graphics&) override;
-        };
-
-        void layoutContent();
+        int firstEffect() const { return source != nullptr ? 1 : 0; }
+        int numCells() const { return firstEffect() + (int) effects.size(); }
+        bool showsAddCell() const { return (int) effects.size() < maxModules && (numCells() % perRow != 0 || numCells() == 0); }
+        juce::Rectangle<int> cell (int index) const;
 
         UiState& ui;
-        juce::Viewport viewport;
-        Content content;
-        std::unique_ptr<ModuleBlock> source, output;
+        std::unique_ptr<ModuleBlock> source;
         std::vector<std::unique_ptr<ModuleBlock>> effects;
         std::vector<std::unique_ptr<AddButton>> between;
         AddButton add { true };

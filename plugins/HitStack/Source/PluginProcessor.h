@@ -5,7 +5,7 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 
 // The patch (layers, blocks, envelopes) lives next to the host parameters: hosts need a fixed parameter list,
-// so automation goes through the eight macros, which can be assigned to any knob.
+// so automation goes through the four macros, which can be assigned to any knob.
 class HitStackProcessor : public juce::AudioProcessor
 {
 public:

@@ -77,6 +77,7 @@ namespace hs
         double sampleRate = 48000.0;
         int layer = -1;
         double renderMs = 0.0;
+        Traces traces;      // of this layer's (or the sum's) blocks
     };
 
     using PreviewPtr = std::shared_ptr<const Preview>;

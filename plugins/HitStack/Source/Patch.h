@@ -20,9 +20,9 @@
 namespace hs
 {
     constexpr int maxLayers  = 8;
-    constexpr int maxModules = 16;   // effects per layer
-    constexpr int maxParams  = 8;
-    constexpr int numMacros  = 8;
+    constexpr int maxModules = 15;   // effects per layer: with Sample that fills two rows of eight blocks
+    constexpr int maxParams  = 9;
+    constexpr int numMacros  = 4;
 
     // Modulation sources, read once per hit. Macros and velocity run 0..1, key -1..1 (two octaves around the root).
     enum Source { sourceMacro1 = 0, sourceVelocity = numMacros, sourceKey, numSources };
@@ -46,6 +46,13 @@ namespace hs
         float fromNorm (float norm) const;
         juce::String text (float value) const;
         float parse (const juce::String&) const;
+
+        // An envelope's range in the unit you think in: semitones, dB, octaves (Hz), otherwise % of the travel.
+        juce::String rangeText (float range) const;
+        float rangeToUnits (float range) const;
+        float unitsToRange (float units) const;
+        float defaultRange() const;
+        std::vector<float> rangePresets() const;   // in units
     };
 
     struct ChoiceDef
@@ -56,7 +63,7 @@ namespace hs
         int def;
     };
 
-    enum class ModuleType { sample, output, distortion, compressor, filter, eq, transient, reverb, numTypes };
+    enum class ModuleType { sample, control, distortion, compressor, filter, eq, transient, reverb, numTypes };
 
     struct ModuleDef
     {
@@ -65,23 +72,33 @@ namespace hs
         const char* tip;
         std::vector<ParamDef> params;
         std::vector<ChoiceDef> choices;
-        int columns;          // knob columns in the block
+
+        // The block's layout: a menu under the title, two or three knobs for what is set by ear, and value boxes for
+        // what is set by number. Every block has the same size.
+        struct Field { bool isChoice; int index; };
+        int menu;                    // choice shown as the menu, -1 = none
+        std::vector<int> knobs;
+        std::vector<Field> fields;   // up to four
     };
 
     const ModuleDef& defOf (ModuleType);
 
     // Parameter and choice positions inside each module.
-    namespace sampleP { enum { pitch, gain, delay, start, end, fadeIn, fadeOut };  enum { reverse, keytrack, sync }; }
-    namespace outP    { enum { volume, pan, width };                              enum { polarity }; }
+    namespace sampleP { enum { pitch, gain, delay, start, end, fadeIn, fadeOut, fadeInCurve, fadeOutCurve };  enum { reverse, keytrack, sync }; }
+    namespace ctrlP   { enum { volume, pan, width };                              enum { polarity }; }
     namespace distP   { enum { drive, bias, lowKeep, tone, out, mix };            enum { mode }; }
     namespace compP   { enum { threshold, ratio, attack, release, makeup, mix };  enum { lookahead }; }
-    namespace filtP   { enum { cutoff, resonance, spread, mix };                  enum { type, slope }; }
+    namespace filtP   { enum { cutoff, resonance, spread, mix };                  enum { shape }; }   // shape = type * 2 + (24 dB/oct ? 1 : 0)
     namespace eqP     { enum { lowFreq, lowGain, midFreq, midGain, midQ, highFreq, highGain }; }
     namespace transP  { enum { attack, sustain, speed, mix }; }
-    namespace revP    { enum { size, decay, preDelay, damp, lowCut, width, mix }; }
+    namespace revP    { enum { size, decay, preDelay, damp, lowCut, mix }; }
+
+    // Straight at 0, bent either way towards -1 and 1.
+    float bend (float x, float curve);
 
     // An envelope is an offset from the knob, in the knob's own travel (so semitones, dB or octaves): turning the
-    // knob never touches these points. Offsets that leave the range are only clamped when they are played.
+    // knob never touches these points, and the drawing on screen stays where it is. A point at 1 adds `range`, one
+    // at 0 is the knob itself. Values that leave the parameter's limits are only clamped when they are played.
     struct EnvPoint
     {
         float ms = 0.0f, offset = 0.0f;
@@ -92,10 +109,10 @@ namespace hs
     struct Envelope
     {
         std::vector<EnvPoint> points;
-        float depth = 1.0f;   // -1..1
+        float range = 1.0f;   // 0..1 of the knob's travel
         bool on = true;
-        bool active() const { return on && ! points.empty() && depth != 0.0f; }
-        float offsetAt (float ms) const;   // before depth
+        bool active() const { return on && ! points.empty() && range != 0.0f; }
+        float offsetAt (float ms) const;   // before the range
         bool operator== (const Envelope&) const = default;
     };
 
@@ -154,7 +171,8 @@ namespace hs
         SamplePtr sample;
         juce::String missingFile;   // set when a project's file could not be found
         bool mute = false, solo = false;
-        Module source, output;
+        float volume = 0.0f;        // dB, -60 = silent
+        Module source;
         std::vector<Module> effects;
     };
 
@@ -162,7 +180,6 @@ namespace hs
     {
         std::vector<Layer> layers;
         std::vector<Module> sumEffects;
-        Module sumOutput;
         int rootNote = 60;
         std::array<juce::String, numMacros> macroNames;
         juce::uint32 nextId = 1;

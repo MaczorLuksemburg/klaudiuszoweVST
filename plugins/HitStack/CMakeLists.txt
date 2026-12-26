@@ -15,6 +15,13 @@ juce_add_plugin(HitStack
     COPY_PLUGIN_AFTER_BUILD  TRUE
     ${KLAUD_PLUGIN_COPY_ARGS})
 
+# Inter (SIL Open Font License, Fonts/OFL.txt).
+juce_add_binary_data(HitStackFonts
+    HEADER_NAME HitStackFonts.h
+    NAMESPACE HitStackFonts
+    SOURCES Fonts/Inter-Medium.otf Fonts/Inter-SemiBold.otf)
+set_target_properties(HitStackFonts PROPERTIES POSITION_INDEPENDENT_CODE TRUE)
+
 target_sources(HitStack PRIVATE
     Source/Patch.cpp
     Source/Renderer.cpp
@@ -36,6 +43,7 @@ target_compile_definitions(HitStack PUBLIC
 target_link_libraries(HitStack
     PRIVATE
         klaud_shared
+        HitStackFonts
         juce::juce_audio_utils
     PUBLIC
         juce::juce_recommended_config_flags

@@ -1,5 +1,7 @@
 #include "Renderer.h"
 
+#include <juce_audio_basics/juce_audio_basics.h>
+
 namespace hs
 {
     using juce::int64;
@@ -64,7 +66,7 @@ namespace hs
                     x = (std::exp (s.curve * x) - 1.0f) * s.scale;
                 offset = s.from + (s.to - s.from) * x;
             }
-            dest[i] = def->fromNorm (base + param.env.depth * offset);
+            dest[i] = def->fromNorm (base + param.env.range * offset);
         }
     }
 
@@ -248,6 +250,7 @@ namespace hs
                     const float level = dsp::gainToDb (std::max (std::abs (left[i]), std::abs (right[i])));
                     const float target = dsp::compressorGain (level, threshV[i], ratioV[i]);
                     gainDb += (target - gainDb) * (target < gainDb ? attackCoef : releaseCoef);
+                    meterValue = gainDb;
 
                     const float g = dsp::dbToGain (gainDb + makeV[i]), wet = mixV[i] * 0.01f;
                     const float amount = 1.0f + (g - 1.0f) * wet;
@@ -283,8 +286,8 @@ namespace hs
                 const auto* resV    = values (resonance, time, count);
                 const auto* spreadV = values (spread, time, count);
                 const auto* mixV    = values (mix, time, count);
-                const auto type = (dsp::SvfCoefs::Type) module.choices[filtP::type];
-                const bool steep = module.choices[slope] == 1;
+                const auto type = (dsp::SvfCoefs::Type) (module.choices[filtP::shape] / 2);
+                const bool steep = module.choices[filtP::shape] % 2 == 1;
 
                 for (int i = 0; i < count; ++i)
                 {
@@ -415,6 +418,7 @@ namespace hs
                     const float falling = juce::jlimit (0.0f, 1.0f, dsp::gainToDb (body + 1.0e-5f) / 12.0f - dsp::gainToDb (fast + 1.0e-5f) / 12.0f);
                     const float target = 0.15f * (attV[i] * rising + susV[i] * falling);
                     gainDb += (target - gainDb) * smooth;
+                    meterValue = gainDb;
 
                     const float g = 1.0f + (dsp::dbToGain (gainDb) - 1.0f) * mixV[i] * 0.01f;
                     left[i] *= g;
@@ -477,8 +481,8 @@ namespace hs
                 const auto* decayV = values (decay, time, count);
                 const auto* dampV  = values (damp, time, count);
                 const auto* cutV   = values (lowCut, time, count);
-                const auto* widthV = values (width, time, count);
                 const auto* mixV   = values (mix, time, count);
+                meterValue = 0.0f;
 
                 for (int i = 0; i < count; ++i)
                 {
@@ -534,10 +538,10 @@ namespace hs
 
                     const float wetL = 0.5f * (outs[0] - outs[2] + outs[4] - outs[6]);
                     const float wetR = 0.5f * (outs[1] - outs[3] + outs[5] - outs[7]);
-                    const float mid = 0.5f * (wetL + wetR), side = 0.5f * (wetL - wetR) * widthV[i] * 0.01f;
                     const float m = mixV[i] * 0.01f, dry = std::min (1.0f, 2.0f * (1.0f - m)), wet = std::min (1.0f, 2.0f * m);
-                    left[i]  = left[i] * dry + (mid + side) * wet;
-                    right[i] = right[i] * dry + (mid - side) * wet;
+                    left[i]  = left[i] * dry + wetL * wet;
+                    right[i] = right[i] * dry + wetR * wet;
+                    meterValue = std::max (meterValue, std::max (std::abs (wetL), std::abs (wetR)) * wet);
                 }
             }
 
@@ -556,6 +560,49 @@ namespace hs
             dsp::SvfCoefs cutCoefs;
             float dampCoef = 1.0f, lastDecay = -1.0f, lastDamp = -1.0f, lastCut = -1.0f;
         };
+
+        //==============================================================================
+        class Control : public Effect
+        {
+        public:
+            using Effect::Effect;
+
+            void reset() override
+            {
+                using namespace ctrlP;
+                sign = module.choices[polarity] == 1 ? -1.0f : 1.0f;
+                neutral = sign > 0.0f && constant (volume) && constant (pan) && constant (width)
+                       && players[volume].value() == 0.0f && players[pan].value() == 0.0f && players[width].value() == 100.0f;
+            }
+
+            void process (float* left, float* right, int count, int64 time) override
+            {
+                if (neutral)
+                    return;
+                const auto* volumeV = values (ctrlP::volume, time, count);
+                const auto* panV    = values (ctrlP::pan, time, count);
+                const auto* widthV  = values (ctrlP::width, time, count);
+
+                for (int i = 0; i < count; ++i)
+                {
+                    const float g = level (volumeV[i]) * sign, p = panV[i] * 0.01f, w = widthV[i] * 0.01f;
+                    float l = left[i], r = right[i];
+                    if (w != 1.0f)
+                    {
+                        const float mid = 0.5f * (l + r), side = 0.5f * (l - r) * w;
+                        l = mid + side;
+                        r = mid - side;
+                    }
+                    left[i]  = l * g * std::min (1.0f, 1.0f - p);
+                    right[i] = r * g * std::min (1.0f, 1.0f + p);
+                }
+            }
+
+        private:
+            GainCache level;
+            float sign = 1.0f;
+            bool neutral = true;
+        };
     }
 
     std::unique_ptr<Effect> Effect::create (const Module& m, double rate)
@@ -568,57 +615,11 @@ namespace hs
             case ModuleType::eq:         return std::make_unique<Eq> (m, rate);
             case ModuleType::transient:  return std::make_unique<Transient> (m, rate);
             case ModuleType::reverb:     return std::make_unique<Reverb> (m, rate);
+            case ModuleType::control:    return std::make_unique<Control> (m, rate);
             case ModuleType::sample:
-            case ModuleType::output:
             case ModuleType::numTypes:   break;
         }
         return nullptr;
-    }
-
-    //==============================================================================
-    void OutputStage::prepare (const Module& m, double rate)
-    {
-        const auto& d = m.def();
-        for (size_t i = 0; i < players.size(); ++i)
-            players[i].prepare (d.params[i], m.params[i], rate);
-        polarity = m.choices[outP::polarity] == 1 ? -1.0f : 1.0f;
-    }
-
-    void OutputStage::start (const SourceValues& sources)
-    {
-        neutral = polarity > 0.0f;
-        static constexpr float still[] { 0.0f, 0.0f, 100.0f };
-        for (size_t i = 0; i < players.size(); ++i)
-        {
-            players[i].start (sources);
-            buffers[i].fill (players[i].value());
-            neutral = neutral && players[i].isConstant() && players[i].value() == still[i];
-        }
-    }
-
-    void OutputStage::process (float* left, float* right, int count, int64 time)
-    {
-        if (neutral)
-            return;
-        for (size_t i = 0; i < players.size(); ++i)
-            if (! players[i].isConstant())
-                players[i].fill (buffers[i].data(), time, count);
-
-        GainCache volume;
-        for (size_t i = 0; i < (size_t) count; ++i)
-        {
-            const float g = volume (buffers[outP::volume][i]) * polarity;
-            const float pan = buffers[outP::pan][i] * 0.01f, width = buffers[outP::width][i] * 0.01f;
-            float l = left[i], r = right[i];
-            if (width != 1.0f)
-            {
-                const float mid = 0.5f * (l + r), side = 0.5f * (l - r) * width;
-                l = mid + side;
-                r = mid - side;
-            }
-            left[i]  = l * g * std::min (1.0f, 1.0f - pan);
-            right[i] = r * g * std::min (1.0f, 1.0f + pan);
-        }
     }
 
     //==============================================================================
@@ -635,7 +636,7 @@ namespace hs
                 silenceNeeded += effects.back()->tailSamples();
             }
         silenceNeeded += latency + juce::roundToInt (0.02 * rate);
-        output.prepare (l.output, rate);
+        volume = l.volume <= -59.95f ? 0.0f : l.volume == 0.0f ? 1.0f : dsp::dbToGain (l.volume);
         layer.effects.clear();
         dsp::SincTable::touch();
     }
@@ -653,13 +654,14 @@ namespace hs
         gain.start (hit.sources);
         for (auto& e : effects)
             e->start (hit.sources);
-        output.start (hit.sources);
 
         const auto length = (double) layer.sample->length();
         first = std::round (fixed (sampleP::start) * 0.01 * length);
         last  = std::round (fixed (sampleP::end) * 0.01 * length);
         fadeIn  = fixed (sampleP::fadeIn) * 0.001f * (float) sampleRate;
         fadeOut = fixed (sampleP::fadeOut) * 0.001f * (float) layer.sample->sampleRate;
+        fadeInCurve  = fixed (sampleP::fadeInCurve);
+        fadeOutCurve = fixed (sampleP::fadeOutCurve);
         reverse = layer.source.choices[sampleP::reverse] == 1;
         const double track = layer.source.choices[sampleP::keytrack] == 1 ? hit.note - root : 0;
         baseRatio = layer.sample->sampleRate / sampleRate * (track == 0.0 ? 1.0 : std::exp2 (track / 12.0));
@@ -736,9 +738,9 @@ namespace hs
 
             float g = level (gainBuffer[(size_t) i]);
             if (fadeIn > 0.0f)
-                g *= std::min (1.0f, (float) (clock + i) / fadeIn);
+                g *= bend (std::min (1.0f, (float) (clock + i) / fadeIn), fadeInCurve);
             if (fadeOut > 0.0f)
-                g *= juce::jlimit (0.0f, 1.0f, (float) (span - 1.0 - position) / fadeOut);
+                g *= bend (juce::jlimit (0.0f, 1.0f, (float) (span - 1.0 - position) / fadeOut), fadeOutCurve);
             left[i] = l * g;
             right[i] = r * g;
             position += ratio;
@@ -753,8 +755,14 @@ namespace hs
         {
             e->process (left, right, count, time);
             time -= e->latency();
+            if (traces != nullptr && time >= 0)
+                traces->values[e->id()].push_back (e->meter());
         }
-        output.process (left, right, count, time);
+        if (volume != 1.0f)
+        {
+            juce::FloatVectorOperations::multiply (left, volume, count);
+            juce::FloatVectorOperations::multiply (right, volume, count);
+        }
         clock += count;
 
         if (! sourceEnded)
@@ -801,9 +809,15 @@ namespace hs
                     latency += sumEffects.back()->latency();
                     silenceNeeded += sumEffects.back()->tailSamples();
                 }
-            sumOutput.prepare (patch.sumOutput, rate);
         }
         silenceNeeded += latency;
+    }
+
+    void HitRenderer::collect (Traces* t)
+    {
+        traces = t;
+        for (auto& l : layers)
+            l->collect (solo ? t : nullptr);
     }
 
     void HitRenderer::start (const HitInput& hit)
@@ -812,8 +826,6 @@ namespace hs
             l->start (hit, ! solo);
         for (auto& e : sumEffects)
             e->start (hit.sources);
-        if (! solo)
-            sumOutput.start (hit.sources);
 
         clock = 0;
         silent = 0;
@@ -842,9 +854,9 @@ namespace hs
         {
             e->process (bufferL.data(), bufferR.data(), block, time);
             time -= e->latency();
+            if (traces != nullptr && time >= 0)
+                traces->values[e->id()].push_back (e->meter());
         }
-        if (! solo)
-            sumOutput.process (bufferL.data(), bufferR.data(), block, time);
         clock += block;
         fifoRead = 0;
         fifoSize = block;

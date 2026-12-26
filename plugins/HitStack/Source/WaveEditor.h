@@ -4,22 +4,26 @@
 
 namespace hs::ui
 {
-    // The waveform with the selected knob's envelope on top. The original stays put, the rendered sound follows
-    // every change. Times are those of the sound you hear, counted from the start of the layer.
+    // The big display. Usually the waveform with the selected control's envelope on top: the original stays put, the
+    // rendered sound follows every change, and the envelope stays exactly where it was drawn, whatever the knob does
+    // (its middle line is the knob). The strip above holds the trim and fade handles. While a block's curve is being
+    // drawn (UiState::drawing), the whole display is that curve instead.
     class WaveEditor : public juce::Component, public juce::FileDragAndDropTarget, public juce::SettableTooltipClient
     {
     public:
         explicit WaveEditor (UiState&);
 
         void refresh();                    // patch or selection changed
-        void setPreview (PreviewPtr);
+        void previewChanged();
+        void setView (int v) { view = v; repaint(); }
         void fitSoon() { fitPending = true; }
+        void fit();
 
         void paint (juce::Graphics&) override;
-        void resized() override;
         void mouseDown (const juce::MouseEvent&) override;
         void mouseDrag (const juce::MouseEvent&) override;
         void mouseUp (const juce::MouseEvent&) override;
+        void mouseDoubleClick (const juce::MouseEvent&) override;
         void mouseMove (const juce::MouseEvent&) override;
         void mouseExit (const juce::MouseEvent&) override;
         void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
@@ -28,43 +32,70 @@ namespace hs::ui
         void fileDragExit (const juce::StringArray&) override            { dropping = false; repaint(); }
         void filesDropped (const juce::StringArray&, int, int) override;
 
-        // For tests: where an envelope point is on screen.
-        juce::Point<float> pointPosition (double ms, float norm) const { return { xOf (ms + delayMs), yOf (norm) }; }
+        enum class Handle { none, start, end, fadeIn, fadeOut };
+
+        // For tests: where things are on screen.
+        juce::Point<float> pointPosition (double ms, float offset) const { return { xOf (ms + delayMs), yOf (offset) }; }
+        juce::Point<float> handlePosition (Handle h) const { return handleArea (h).getCentre(); }
+        juce::Point<float> curvePosition (float x, float y) const { return { curveX (x), curveY (y) }; }
 
     private:
-        enum class Drag { none, point, curve, delay };
+        enum class Drag { none, point, bend, delay, handle, handleBend, curvePoint };
+        static constexpr float inset = 10.0f, stripHeight = 18.0f, axisHeight = 17.0f;
 
-        static constexpr float inset = 8.0f;
-        juce::Rectangle<float> plot() const { return getLocalBounds().toFloat().withTrimmedTop (30.0f).withTrimmedBottom (17.0f).reduced (1.0f, 0.0f); }
+        juce::Rectangle<float> plot() const { return getLocalBounds().toFloat().withTrimmedTop (stripHeight).withTrimmedBottom (axisHeight); }
         float xOf (double ms) const;
         double msAt (float x) const;
-        float yOf (float norm) const;
-        float normAt (float y) const;
+        float yOf (float offset) const;        // envelope offset -1..1
+        float offsetAt (float y) const;
+        float curveX (float x) const;          // drawn curve, 0..1 both ways
+        float curveY (float y) const;
+        ShapePoint curveAt (juce::Point<float>) const;
+
         const ParamDef* def() const;
         const Param* param() const;
-        float baseNorm() const;            // knob plus modulation
-        float usableDepth() const;
+        const Layer* layer() const;
+        const Module* drawn() const;
         int pointAt (juce::Point<float>) const;
-        void fit();
+        int curvePointAt (juce::Point<float>) const;
+        Handle handleAt (juce::Point<float>) const;
+        juce::Rectangle<float> handleArea (Handle) const;
         void limitView();
         double contentMs() const;
         double gridStep() const;
-        void drawWave (juce::Graphics&, const float* left, const float* right, int length, double samplesPerMs, double startMs, juce::Colour);
+        float snapped (float offset, bool on) const;
+
+        // The file and the sound you hear run at different speeds when the pitch changes. "Travelled" is how much of
+        // the file (in its own ms) has been played at a moment of the sound.
+        void measureSpeed();
+        double travelledAt (double ms) const;
+        double whenTravelled (double fileMs) const;
+        double fileMs() const, trimmedBefore() const, playedMs() const;   // in the file's own ms
+        ParamRef sampleParam (int p) const;
+        void setSample (int p, float value, const char* gesture);
+        float sampleValue (int p) const;
+
+        void drawWave (juce::Graphics&, const float* left, const float* right, int length, double samplesPerMs, double startMs, juce::Colour, bool reversed);
+        void drawStrip (juce::Graphics&);
+        void drawFades (juce::Graphics&);
         void drawEnvelope (juce::Graphics&);
-        float snap (float norm, bool on) const;
+        void drawCurve (juce::Graphics&);
+
+        void editCurve (const std::function<void (std::vector<ShapePoint>&)>&, const juce::String& gesture);
 
         UiState& ui;
         PatchPtr patch;
-        PreviewPtr preview;
-        ParamRef ref;
         double delayMs = 0.0, viewStart = 0.0, viewEnd = 500.0;
+        std::vector<double> travelled;         // every speedStep ms; empty = constant speed
+        double speedStep = 0.5, constantSpeed = 1.0;
         bool fitPending = true, dropping = false;
+        int view = 0;
 
         Drag drag = Drag::none;
+        Handle handle = Handle::none, hoverHandle = Handle::none;
         int dragIndex = -1, hover = -1;
         float dragStartValue = 0.0f;
-
-        klaud::ChoiceButtons viewChoice;   // both, original, wet
-        juce::TextButton fitButton { "Fit" };
+        double dragViewStart = 0.0;
+        bool moved = false;
     };
 }

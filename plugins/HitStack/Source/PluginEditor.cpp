@@ -5,11 +5,11 @@ using namespace hs::ui;
 
 namespace
 {
-    constexpr int margin = 12, headerHeight = 50;
+    constexpr int margin = 12, headerHeight = 44, bottomHeight = 150;
 }
 
 HitStackMainView::HitStackMainView (HitStackProcessor& p, klaud::LookAndFeel& look)
-    : lookAndFeelSetter (*this, look), processor (p), ui (p), wave (ui), bar (ui), chain (ui), macros (ui)
+    : lookAndFeelSetter (*this, look), processor (p), ui (p), bar (ui), wave (ui), chain (ui)
 {
     play.setTooltip ("Plays the root note at velocity 100");
     play.onClick = [this] { processor.audition(); };
@@ -17,27 +17,40 @@ HitStackMainView::HitStackMainView (HitStackProcessor& p, klaud::LookAndFeel& lo
     redo.onClick = [this] { processor.redo(); };
     undo.setTooltip ("Ctrl + Z");
     redo.setTooltip ("Ctrl + Y");
+    playback.setTooltip ("Poly or mono, one-shot or gate, velocity to level");
+    playback.onClick = [this]
+    {
+        juce::CallOutBox::launchAsynchronously (std::make_unique<PlaybackPanel> (processor), playback.getBounds(), this);
+    };
     for (int n = 24; n <= 96; ++n)
-        root.addItem (juce::MidiMessage::getMidiNoteName (n, true, true, 3) + "  (" + juce::String (n) + ")", n + 1);
-    root.setTooltip ("Root note: this key plays the samples at their own pitch. C3 = MIDI note 60 (C5 in FL Studio)");
+        root.addItem ("Root " + juce::MidiMessage::getMidiNoteName (n, true, true, 3), n + 1);
+    root.setTooltip ("This key plays the samples at their own pitch. C3 is MIDI note 60, which FL Studio calls C5");
     root.onChange = [this]
     {
         const int note = root.getSelectedId() - 1;
         if (note >= 0 && note != processor.getPatch()->rootNote)
             processor.edit ([note] (Patch& q) { q.rootNote = note; });
     };
-    for (auto* c : std::initializer_list<juce::Component*> { &play, &undo, &redo, &root, &wave, &bar, &chain, &macros })
+    bar.fit.onClick = [this] { wave.fit(); };
+    bar.view.onChange = [this] (int v) { wave.setView (v); };
+    for (auto* c : std::initializer_list<juce::Component*> { &play, &undo, &redo, &playback, &root, &bar, &wave, &chain })
         addAndMakeVisible (c);
     for (int i = 0; i <= maxLayers; ++i)
     {
         strips.push_back (std::make_unique<LayerStrip> (ui, i < maxLayers ? i : -1));
-        addAndMakeVisible (*strips.back());
+        addChildComponent (*strips.back());
+        strips.back()->refresh();
+    }
+    for (int s = 0; s < numSources; ++s)
+    {
+        sources.push_back (std::make_unique<SourceTile> (ui, s));
+        addAndMakeVisible (*sources.back());
     }
 
     setWantsKeyboardFocus (true);
     ui.selectLayer (processor.getPatch()->layers.empty() ? -1 : 0);
     setSize (baseWidth, baseHeight);
-    sendLookAndFeelChange();   // text boxes made before their knobs had a parent
+    sendLookAndFeelChange();   // text boxes made before their controls had a parent
     update();
     startTimerHz (60);
 }
@@ -56,6 +69,11 @@ void HitStackMainView::update()
         const int layers = (int) processor.getPatch()->layers.size();
         if (std::exchange (seenLayers, layers) == 0 && layers > 0 && ui.layer < 0)   // first sample, or a project was loaded
             ui.selectLayer (0);
+        if (layers != laidOutLayers)
+        {
+            laidOutLayers = layers;
+            resized();
+        }
         root.setSelectedId (processor.getPatch()->rootNote + 1, juce::dontSendNotification);
         undo.setEnabled (processor.canUndo());
         redo.setEnabled (processor.canRedo());
@@ -74,9 +92,12 @@ void HitStackMainView::update()
         wave.refresh();
         bar.refresh();
         chain.refresh();
-        macros.refresh();
         for (auto& s : strips)
             s->refresh();
+        for (auto& s : sources)
+            s->refresh();
+        if (std::exchange (seenRows, chain.rows()) != chain.rows())
+            resized();
     }
 
     // Macros and tempo change the picture as well.
@@ -89,9 +110,19 @@ void HitStackMainView::update()
     if (const int now = processor.engine.previewCount(); now != seenPreview)
     {
         seenPreview = now;
-        wave.setPreview (processor.engine.getPreview());
+        if (auto p = processor.engine.getPreview(); p != nullptr && p->layer == ui.layer)
+        {
+            ui.setPreview (std::move (p));
+            wave.previewChanged();
+            for (auto* c : chain.getChildren())
+                c->repaint();
+        }
     }
-    macros.refresh();
+    if (const float out = processor.apvts.getRawParameterValue ("out")->load(); out != seenOut)
+    {
+        seenOut = out;
+        strips.back()->refresh();
+    }
 
     if (ui.messageTime != 0 && juce::Time::getMillisecondCounter() - ui.messageTime > 6000)
     {
@@ -100,8 +131,7 @@ void HitStackMainView::update()
     }
     const auto s = processor.engine.stats();
     const auto text = ui.message.isNotEmpty() ? ui.message
-                    : (s.rendering ? juce::String ("Rendering...") : juce::String (s.stored) + (s.stored == 1 ? " hit" : " hits") + " rendered")
-                          + "   " + juce::String ((double) s.bytes / 1048576.0, 1) + " MB   " + juce::String (s.liveVoices) + " live";
+                    : s.rendering ? juce::String ("rendering") : s.liveVoices > 0 ? juce::String ("live") : s.stored > 0 ? juce::String ("rendered") : juce::String();
     if (text != status)
     {
         status = text;
@@ -112,7 +142,9 @@ void HitStackMainView::update()
 bool HitStackMainView::keyPressed (const juce::KeyPress& key)
 {
     const auto command = juce::ModifierKeys::commandModifier;
-    if (key == juce::KeyPress ('z', command, 0))
+    if (key == juce::KeyPress (juce::KeyPress::escapeKey) && ui.drawing != 0)
+        ui.draw (0);
+    else if (key == juce::KeyPress ('z', command, 0))
         processor.undo();
     else if (key == juce::KeyPress ('y', command, 0) || key == juce::KeyPress ('z', command | juce::ModifierKeys::shiftModifier, 0))
         processor.redo();
@@ -126,45 +158,47 @@ void HitStackMainView::paint (juce::Graphics& g)
     const auto& pal = palette();
     g.fillAll (pal.background);
     g.setColour (pal.text);
-    g.setFont (klaud::font (26.0f, true));
-    g.drawText ("HitStack", margin + 2, 8, 130, 34, juce::Justification::centredLeft, false);
-    g.setColour (colours::wave.withAlpha (0.85f));
-    g.setFont (klaud::font (12.5f));
-    g.drawText ("layered one-shots, rendered while you work", 142, 18, 300, 18, juce::Justification::centredLeft, false);
-
-    g.setColour (ui.message.isNotEmpty() ? juce::Colour (0xfff07f5a) : pal.textDim);
-    g.setFont (klaud::font (12.0f));
-    g.drawText (status, 440, 16, 380, 20, juce::Justification::centredRight, true);
+    g.setFont (klaud::font (23.0f, true));
+    g.drawText ("HitStack", margin, 6, 120, 32, juce::Justification::centredLeft, false);
     g.setColour (pal.textDim);
-    g.setFont (klaud::font (11.0f));
-    g.drawText ("Maki Plugins", getWidth() - 110, 17, 98, 18, juce::Justification::centredRight, false);
-    g.setFont (klaud::font (12.0f));
-    g.drawText ("Root", 1016, 16, 32, 20, juce::Justification::centredRight, false);
+    g.setFont (klaud::font (13.0f));
+    g.drawText ("Maki Plugins", 124, 9, 100, 30, juce::Justification::centredLeft, false);
+    g.setColour (ui.message.isNotEmpty() ? juce::Colour (0xffef8a75) : pal.textDim);
+    g.drawText (status, 420, 9, 420, 28, juce::Justification::centredRight, true);
 }
 
 void HitStackMainView::resized()
 {
-    play.setBounds (836, 13, 64, 26);
-    undo.setBounds (908, 13, 50, 26);
-    redo.setBounds (962, 13, 50, 26);
-    root.setBounds (1054, 13, 92, 26);
+    auto header = getLocalBounds().reduced (margin, 0).withHeight (headerHeight).withSizeKeepingCentre (getWidth() - margin * 2, 28);
+    const auto place = [&header] (juce::Component& c, int width) { c.setBounds (header.removeFromRight (width)); header.removeFromRight (6); };
+    place (playback, 84);
+    place (root, 104);
+    place (redo, 56);
+    place (undo, 56);
+    header.removeFromRight (10);
+    place (play, 76);
 
     auto r = getLocalBounds().reduced (margin, 0).withTrimmedTop (headerHeight).withTrimmedBottom (margin);
-    wave.setBounds (r.removeFromTop (248));
-    r.removeFromTop (4);
     bar.setBounds (r.removeFromTop (30));
-    r.removeFromTop (4);
+    r.removeFromTop (3);
 
-    auto bottom = r.removeFromBottom (174);
-    r.removeFromBottom (2);
-    chain.setBounds (r);
+    auto bottom = r.removeFromBottom (bottomHeight);
+    r.removeFromBottom (8);
+    chain.setBounds (r.removeFromBottom (ChainView::heightFor (chain.rows())));
+    r.removeFromBottom (5);
+    wave.setBounds (r);
 
-    macros.setBounds (bottom.removeFromRight (480));
-    bottom.removeFromRight (8);
-    const int gap = 4, rowHeight = (bottom.getHeight() - gap * 4) / 5, columnWidth = (bottom.getWidth() - gap) / 2;
+    constexpr int tile = 84, gap = 6;
+    for (int i = 0; i < (int) sources.size(); ++i)
+        sources[(size_t) i]->setBounds (bottom.getRight() - ((int) sources.size() - i) * (tile + gap) + gap, bottom.getY(), tile, bottom.getHeight());
+    bottom.removeFromRight ((int) sources.size() * (tile + gap) + 4);
+
+    constexpr int rowGap = 3;
+    const int rowHeight = (bottom.getHeight() - rowGap * 4) / 5;
+    const int columns = seenLayers < 4 ? 1 : 2, columnWidth = (bottom.getWidth() - gap * (columns - 1)) / columns;   // room for the next one too
     for (int i = 0; i < maxLayers; ++i)
-        strips[(size_t) i]->setBounds (bottom.getX() + (i / 4) * (columnWidth + gap), bottom.getY() + (i % 4) * (rowHeight + gap), columnWidth, rowHeight);
-    strips.back()->setBounds (bottom.getX(), bottom.getY() + 4 * (rowHeight + gap), bottom.getWidth(), rowHeight);
+        strips[(size_t) i]->setBounds (bottom.getX() + (i / 4) * (columnWidth + gap), bottom.getY() + (i % 4) * (rowHeight + rowGap), columnWidth, rowHeight);
+    strips.back()->setBounds (bottom.getX(), bottom.getBottom() - rowHeight, bottom.getWidth(), rowHeight);
 }
 
 //==============================================================================

@@ -287,20 +287,34 @@ AI-made VST plugins for testing and fun.
 - Core promise: live and stored are bit-identical, so a sounding hit can switch from one to the other. Both run
   `HitRenderer`, which always works in the same 64-sample steps from the hit's start. Never make anything depend on the
   host's block size, on time, or on state shared between hits. `HitStack_Tests` compares them to the bit.
-- `HitKey` = what a hit depends on (note, velocity in 32 steps, macros in 256, tempo). `PatchUsage::reduce` drops what the
-  patch doesn't use, so hits share renders. Macros are read once, at the start of a hit. Velocity > Level, output, Gate
+- `HitKey` = what a hit depends on (note, velocity in 32 steps, 4 macros in 256, tempo). `PatchUsage::reduce` drops what
+  the patch doesn't use, so hits share renders. Macros are read once, at the start of a hit. Velocity > Level, output, Gate
   release and Mono are applied after the render and cost nothing.
 - Patches are immutable once shared: `HitStackProcessor::edit` copies, changes, publishes; undo is a list of pointers.
   Edits with the same gesture name are one step (`endGesture()` closes it). After an edit the last 24 played hits are
   rendered again first.
-- Envelopes are offsets from the knob in the knob's own travel (`ParamDef::toNorm`: semitones, dB, octaves), times depth.
-  The user's rule: turning a knob must never change or lose drawn points. Limits apply only to the value played.
+- Envelopes are offsets from the knob in the knob's own travel (`ParamDef::toNorm`: semitones, dB, octaves), times
+  `Envelope::range`, which the UI shows in real units. The user's rules: turning a knob never changes or loses drawn
+  points, and the drawing never moves on screen either (its middle line is the knob); only the waveform behind it changes.
 - Envelope times are in the sound you hear, from the layer's start (after its delay). They are exact to the sample behind
   any effect: each block reports its latency, later blocks read their envelopes that much earlier, and the renderer runs
   through the whole latency before the hit starts, so nothing is reported to the host.
-- Sample is always the first block and Output the last; anything between, in any order, the same effect any number of times.
+- Sample is always the first block; anything after it, in any order, the same effect any number of times. Level, pan and
+  width are the Control effect; each layer also has a plain level on its strip, the sum has the `out` parameter.
   Param/choice/module ids in `Patch.cpp` and parameter ids in `PluginProcessor.cpp` are saved: never rename or remove.
-- Hosts need a fixed parameter list, so automation goes through the 8 macros; velocity and key are assigned the same way.
+  `Patch::fromTree` still reads version 1 (eight macros, numbered sources, fixed Output block, `depth`).
+- UI rules agreed with the user (after looking at Phase Plant and Serum 2): no walls of small knobs. Every block has the
+  same fixed size, all are always in view (8 per row, a second row instead of scrolling, nothing expands): 2 big knobs
+  (EQ 3) for what is set by ear, value boxes for what is set by number (`ModuleDef::knobs` / `fields`), knob values only
+  under the mouse. A faint grey picture fills the block behind them, brighter while turning; compressor, transient and
+  reverb draw what they really did to this sound (`Traces`, collected with the preview). Sample and Control have none.
+  Blue = sound and values, violet = what is being edited, amber = modulation; no colour per effect.
+  Modulation amounts are progress bars (`AmountBar`). Trim brackets and fade squares are on the strip above the waveform,
+  not on it, because pitch envelopes start in that corner. Drawn curves are edited in the big display (`UiState::drawing`),
+  opened by "Draw..." in the block's menu; reuse that for any control that needs a curve.
+- Font: Inter (OFL, `Fonts/`), set as the default look's typeface by `InterLook`. JUCE's default on Windows is Verdana.
+- Hosts need a fixed parameter list, so automation goes through the 4 macros; velocity and pitch (the
+  played note) are assigned the same way: drag a tile onto a control, or right-click it.
 - Files up to 12 MB are saved inside the project; bigger ones by path only. Samples are cut at 60 s, hits at 20 s.
 - `HitStack_Tests`: `--bench` (CPU live vs stored), `--gui-only` / `--snapshot <dir>` (editor tests and PNGs). Measured on
   a two-core cloud VM: a patch with every block takes about 5-6 % of a core live, under 0.02 % stored.

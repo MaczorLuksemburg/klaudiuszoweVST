@@ -8,16 +8,30 @@ namespace hs::ui
 {
     const klaud::Palette& palette();
 
+    // Three colours with a meaning, nothing else: blue is sound and values, violet is what you are editing,
+    // amber is modulation.
     namespace colours
     {
-        const juce::Colour wave     { 0xff5ab4f0 };
-        const juce::Colour envelope { 0xffb78cff };
-        const juce::Colour macro    { 0xfff0b35a };
+        const juce::Colour wave  { 0xff5ab4f0 };
+        const juce::Colour edit  { 0xffa08cff };
+        const juce::Colour mod   { 0xfff0b35a };
+        const juce::Colour plot  { 0xff0f1014 };   // waveform area
+        const juce::Colour field { 0xff14151a };   // value boxes
     }
 
-    juce::Colour moduleColour (ModuleType);
+    // Inter, built into the plugin. JUCE's default on Windows is Verdana: too wide for small boxes. It is set as the
+    // default look's typeface, so everything that asks for the default font (the shared look included) gets it.
+    class InterLook : public juce::LookAndFeel_V4
+    {
+    public:
+        InterLook();
+        ~InterLook() override;
+        juce::Typeface::Ptr getTypefaceForFont (const juce::Font&) override;
 
-    // Which knob the envelope editor is showing.
+    private:
+        juce::Typeface::Ptr medium, semiBold;
+    };
+
     struct ParamRef
     {
         juce::uint32 module = 0;
@@ -25,26 +39,33 @@ namespace hs::ui
         bool operator== (const ParamRef&) const = default;
     };
 
-    // What the editor's parts share: the current layer and knob, and one way to change the patch.
+    // What the editor's parts share: the current layer and control, and one way to change the patch.
     class UiState
     {
     public:
         explicit UiState (HitStackProcessor& p) : processor (p) {}
 
         HitStackProcessor& processor;
-        int layer = -1;            // -1 = the sum
-        ParamRef selected;
-        juce::String message;      // shown in the header for a while (load errors)
+        int layer = -1;                  // -1 = the sum
+        ParamRef selected;               // its envelope is on the waveform
+        juce::uint32 drawing = 0;        // the block whose curve is being drawn in the big display, 0 = none
+        juce::String message;            // shown in the header for a while (load errors)
         juce::uint32 messageTime = 0;
+        PreviewPtr preview;
+        double audibleMs = 0.0;          // length of the preview above -60 dB
 
         void selectLayer (int newLayer);
         void select (ParamRef);
-        void keepSelectionValid();                       // after undo, removed blocks...
+        void draw (juce::uint32 module);
+        void keepSelectionValid();       // after undo, removed blocks...
+        void setPreview (PreviewPtr);
         int selectionSerial() const { return serial; }
 
         const Module* module (juce::uint32 id) const { return processor.getPatch()->find (id); }
         void change (ParamRef, const std::function<void (Param&)>&, const juce::String& gesture = {});
         void setChoice (juce::uint32 module, int choice, int value);
+        void assign (ParamRef, int source);
+        juce::String nameOf (int source) const;
         void loadFiles (const juce::StringArray&, int layer);   // -1 = new layers
         void chooseFile (int layer);
         double layerDelayMs() const;
@@ -56,69 +77,142 @@ namespace hs::ui
         std::unique_ptr<juce::FileChooser> chooser;
     };
 
-    // A knob of one block. Pressing it opens its envelope; a dot shows when it has one, or is assigned to a source.
-    class Knob : public juce::Component
+    // Dragged from a source tile onto a control.
+    juce::var dragOf (int source);
+    int sourceOf (const juce::var& dragged);   // -1 = something else
+
+    //==============================================================================
+    // Anything that edits one parameter: drag changes it, a click opens its envelope, right-click has the rest.
+    class ParamControl : public juce::Component, public juce::SettableTooltipClient, public juce::DragAndDropTarget
     {
     public:
-        Knob (UiState&, ParamRef, const ParamDef&, juce::Colour accent);
-        void refresh (const Param&);
-        void resized() override;
-        void paint (juce::Graphics&) override;
-        void paintOverChildren (juce::Graphics&) override;
-        void showMenu();
+        ParamControl (UiState&, ParamRef, const ParamDef&);
 
-    private:
-        struct KnobSlider : juce::Slider
-        {
-            Knob& owner;
-            explicit KnobSlider (Knob& k) : owner (k) {}
-            void mouseDown (const juce::MouseEvent&) override;
-            void mouseDrag (const juce::MouseEvent& e) override { if (! e.mods.isPopupMenu()) juce::Slider::mouseDrag (e); }
-            void mouseUp (const juce::MouseEvent& e) override   { if (! e.mods.isPopupMenu()) juce::Slider::mouseUp (e); }
-        };
+        void refresh (const Param&);
+        bool isBusy() const { return dragging; }
+        void setValue (float natural, const juce::String& gesture);
+
+        void mouseDown (const juce::MouseEvent&) override;
+        void mouseDrag (const juce::MouseEvent&) override;
+        void mouseUp (const juce::MouseEvent&) override;
+        void mouseDoubleClick (const juce::MouseEvent&) override;
+        void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
+        void mouseEnter (const juce::MouseEvent&) override { repaint(); }
+        void mouseExit (const juce::MouseEvent&) override  { repaint(); }
+
+        bool isInterestedInDragSource (const SourceDetails& d) override { return sourceOf (d.description) >= 0; }
+        void itemDragEnter (const SourceDetails&) override { dropping = true; repaint(); }
+        void itemDragExit (const SourceDetails&) override  { dropping = false; repaint(); }
+        void itemDropped (const SourceDetails&) override;
+
+    protected:
+        bool isSelected() const { return ui.selected == ref && ui.drawing == 0; }
+        float modulation() const;              // sum of all amounts, in knob travel
+        void typeValue();
+        void showMenu();
 
         UiState& ui;
         ParamRef ref;
         const ParamDef& def;
-        KnobSlider slider { *this };
-        bool hasEnvelope = false, envelopeOn = false, hasMod = false;
+        Param param;
+        bool dragging = false, dropping = false;
+        float dragNorm = 0.0f;
+        juce::Point<float> lastDrag;
+        std::unique_ptr<juce::TextEditor> editor;
     };
 
-    // Adds "Assign to" items for every source to a menu.
-    void addSourceItems (juce::PopupMenu&, UiState&, ParamRef);
-
-    // One line under the waveform: the selected knob, its envelope's depth, and what modulates it.
-    class EnvelopeBar : public juce::Component
+    class KnobControl : public ParamControl
     {
     public:
-        explicit EnvelopeBar (UiState&);
+        using ParamControl::ParamControl;
+        void paint (juce::Graphics&) override;
+    };
+
+    class FieldControl : public ParamControl
+    {
+    public:
+        using ParamControl::ParamControl;
+        void paint (juce::Graphics&) override;
+    };
+
+    // A value box for a choice: a click flips between two options or opens the list.
+    class ChoiceField : public juce::Component, public juce::SettableTooltipClient
+    {
+    public:
+        ChoiceField (UiState&, juce::uint32 module, int choice, const ChoiceDef&);
+        void refresh (int newValue) { value = newValue; repaint(); }
+        void paint (juce::Graphics&) override;
+        void mouseDown (const juce::MouseEvent&) override;
+        void mouseEnter (const juce::MouseEvent&) override { repaint(); }
+        void mouseExit (const juce::MouseEvent&) override  { repaint(); }
+
+    private:
+        UiState& ui;
+        juce::uint32 module;
+        int choice, value = 0;
+        const ChoiceDef& def;
+    };
+
+    // Horizontal bar with its text inside, filled like a progress bar. Used for modulation amounts and layer levels.
+    class AmountBar : public juce::Component, public juce::SettableTooltipClient
+    {
+    public:
+        std::function<juce::String()> text;
+        std::function<void (float)> onChange;      // new position, 0..1 or -1..1
+        std::function<void()> onEnd, onReset;
+        juce::Colour colour = colours::mod;
+        bool bipolar = true;                       // negative amounts fill from the right
+
+        void setAmount (float a) { if (a != amount) { amount = a; repaint(); } }
+        float getAmount() const { return amount; }
+        void paint (juce::Graphics&) override;
+        void mouseDown (const juce::MouseEvent&) override;
+        void mouseDrag (const juce::MouseEvent&) override;
+        void mouseUp (const juce::MouseEvent&) override;
+        void mouseDoubleClick (const juce::MouseEvent&) override { if (onReset) onReset(); }
+        void mouseEnter (const juce::MouseEvent&) override { repaint(); }
+        void mouseExit (const juce::MouseEvent&) override  { repaint(); }
+
+    private:
+        float amount = 0.0f, dragAmount = 0.0f, lastX = 0.0f;
+    };
+
+    // One line above the waveform: what is being edited, its envelope's range, and what modulates it.
+    class EditBar : public juce::Component
+    {
+    public:
+        explicit EditBar (UiState&);
         void refresh();
         void paint (juce::Graphics&) override;
         void resized() override;
 
+        klaud::ChoiceButtons view;                 // both, original, wet
+        juce::TextButton fit { "Fit" };
+
     private:
-        struct SourceBar : juce::Slider
-        {
-            int source = 0;
-        };
+        void showRangeMenu();
 
         UiState& ui;
-        juce::TextButton onButton { "Envelope" }, clearButton { "Clear" }, assignButton { "+ Assign" };
-        juce::Slider depth;
+        juce::TextButton onButton { "Envelope" }, clearButton { "Clear" }, assignButton { "+" }, doneButton { "Done" }, resetButton { "Reset" };
+        AmountBar range;
+        struct SourceBar : AmountBar { int source = 0; };
         std::vector<std::unique_ptr<SourceBar>> bars;
         ParamRef shown;
         juce::String title, value;
     };
 
-    // A row for one layer, an empty slot, or the sum.
+    // A row for one layer, the slot for the next one, or the sum.
     class LayerStrip : public juce::Component, public juce::FileDragAndDropTarget, public juce::SettableTooltipClient
     {
     public:
         LayerStrip (UiState&, int index);   // -1 = the sum
         void refresh();
+        bool isUsed() const { return kind != Kind::empty; }
         void paint (juce::Graphics&) override;
         void resized() override;
         void mouseDown (const juce::MouseEvent&) override;
+        void mouseEnter (const juce::MouseEvent&) override { repaint(); }
+        void mouseExit (const juce::MouseEvent&) override  { repaint(); }
         bool isInterestedInFileDrag (const juce::StringArray&) override;
         void fileDragEnter (const juce::StringArray&, int, int) override { dropping = true; repaint(); }
         void fileDragExit (const juce::StringArray&) override            { dropping = false; repaint(); }
@@ -133,26 +227,45 @@ namespace hs::ui
         SamplePtr sample;
         std::vector<float> peaks;
         juce::String name;
+        AmountBar level;
         juce::TextButton mute { "M" }, solo { "S" }, remove { "x" };
     };
 
-    // The eight macros and the settings that apply while playing.
-    class MacroPanel : public juce::Component
+    // The six modulation sources: four macros, velocity and pitch. Drag a tile's title onto any control.
+    class SourceTile : public juce::Component, public juce::SettableTooltipClient
     {
     public:
-        explicit MacroPanel (UiState&);
+        SourceTile (UiState&, int source);
         void refresh();
+        void paint (juce::Graphics&) override;
+        void resized() override;
+        void mouseDrag (const juce::MouseEvent&) override;
+        void mouseDoubleClick (const juce::MouseEvent&) override;
+
+    private:
+        struct MacroKnob : juce::Slider { void paint (juce::Graphics&) override; };
+
+        UiState& ui;
+        int source, targets = 0;
+        MacroKnob knob;
+        std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> attachment;
+        juce::Label nameEditor;
+    };
+
+    // Rarely changed settings, opened from the header.
+    class PlaybackPanel : public juce::Component
+    {
+    public:
+        explicit PlaybackPanel (HitStackProcessor&);
         void paint (juce::Graphics&) override;
         void resized() override;
 
     private:
-        using Attachment = juce::AudioProcessorValueTreeState::SliderAttachment;
-        UiState& ui;
-        std::array<juce::Slider, numMacros> macros;
-        std::array<juce::Label, numMacros> names;
-        juce::Slider velocity, release, out;
-        juce::Label velocityLabel, releaseLabel, outLabel;
         klaud::ChoiceButtons voices, trigger;
-        std::vector<std::unique_ptr<Attachment>> attachments;
+        juce::Slider velocity, release;
+        std::vector<std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment>> attachments;
     };
+
+    // Shared by the two kinds of knob.
+    void drawKnob (juce::Graphics&, juce::Point<float> centre, float radius, float value, float home, float modulation, bool bright);
 }

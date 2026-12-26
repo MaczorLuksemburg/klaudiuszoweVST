@@ -1,5 +1,7 @@
 #include "Components.h"
 
+#include <HitStackFonts.h>
+
 namespace hs::ui
 {
     const klaud::Palette& palette()
@@ -7,33 +9,47 @@ namespace hs::ui
         static const klaud::Palette p = []
         {
             klaud::Palette q;
-            q.background   = juce::Colour (0xff121319);
-            q.panel        = juce::Colour (0xff1a1c24);
-            q.panelOutline = juce::Colour (0xff2b2e3a);
-            q.track        = juce::Colour (0xff2d303c);
-            q.knobTop      = juce::Colour (0xff3c4050);
-            q.knobBottom   = juce::Colour (0xff1d1f28);
-            q.accent       = colours::envelope;
+            q.background   = juce::Colour (0xff17181d);
+            q.panel        = juce::Colour (0xff22242b);
+            q.panelOutline = juce::Colour (0xff34373f);
+            q.track        = juce::Colour (0xff434752);
+            q.knobTop      = juce::Colour (0xff3f424d);
+            q.knobBottom   = juce::Colour (0xff343741);
+            q.text         = juce::Colour (0xffeceef2);
+            q.textDim      = juce::Colour (0xffa9adb8);
+            q.accent       = colours::wave;
             return q;
         }();
         return p;
     }
 
-    juce::Colour moduleColour (ModuleType type)
+    InterLook::InterLook()
+        : medium (juce::Typeface::createSystemTypefaceFor (HitStackFonts::InterMedium_otf, HitStackFonts::InterMedium_otfSize)),
+          semiBold (juce::Typeface::createSystemTypefaceFor (HitStackFonts::InterSemiBold_otf, HitStackFonts::InterSemiBold_otfSize))
     {
-        switch (type)
-        {
-            case ModuleType::distortion: return juce::Colour (0xfff07f5a);
-            case ModuleType::compressor: return juce::Colour (0xffe3c55b);
-            case ModuleType::filter:     return juce::Colour (0xff4fc9c4);
-            case ModuleType::eq:         return juce::Colour (0xff7fcf6b);
-            case ModuleType::transient:  return juce::Colour (0xffef7fb0);
-            case ModuleType::reverb:     return juce::Colour (0xff7c93f5);
-            case ModuleType::sample:
-            case ModuleType::output:
-            case ModuleType::numTypes:   break;
-        }
-        return colours::wave;
+        juce::LookAndFeel::setDefaultLookAndFeel (this);
+        juce::Typeface::clearTypefaceCache();
+    }
+
+    InterLook::~InterLook()
+    {
+        juce::LookAndFeel::setDefaultLookAndFeel (nullptr);
+        juce::Typeface::clearTypefaceCache();
+    }
+
+    juce::Typeface::Ptr InterLook::getTypefaceForFont (const juce::Font& f)
+    {
+        if (f.getTypefaceName() == juce::Font::getDefaultSansSerifFontName())
+            return f.isBold() ? semiBold : medium;
+        return juce::LookAndFeel_V4::getTypefaceForFont (f);
+    }
+
+    juce::var dragOf (int source) { return "hitstack-source-" + juce::String (source); }
+
+    int sourceOf (const juce::var& dragged)
+    {
+        const auto s = dragged.toString();
+        return s.startsWith ("hitstack-source-") ? s.getTrailingIntValue() : -1;
     }
 
     //==============================================================================
@@ -41,15 +57,27 @@ namespace hs::ui
     {
         const auto patch = processor.getPatch();
         layer = juce::jlimit (-1, (int) patch->layers.size() - 1, newLayer);
-        selected = { layer < 0 ? patch->sumOutput.id : patch->layers[(size_t) layer].source.id, 0 };
+        selected = {};
+        if (layer >= 0)
+            selected.module = patch->layers[(size_t) layer].source.id;
+        else if (! patch->sumEffects.empty())
+            selected = { patch->sumEffects.front().id, patch->sumEffects.front().def().knobs.front() };
+        drawing = 0;
         ++serial;
     }
 
     void UiState::select (ParamRef ref)
     {
-        if (ref == selected)
+        if (ref == selected && drawing == 0)
             return;
         selected = ref;
+        drawing = 0;
+        ++serial;
+    }
+
+    void UiState::draw (juce::uint32 id)
+    {
+        drawing = id;
         ++serial;
     }
 
@@ -59,13 +87,28 @@ namespace hs::ui
         if (layer >= (int) patch->layers.size())
             selectLayer ((int) patch->layers.size() - 1);
 
-        const auto belongs = [&] (const Module& m) { return m.id == selected.module; };
         const auto& effects = patch->effectsOf (layer);
-        const bool here = std::any_of (effects.begin(), effects.end(), belongs)
-                       || (layer < 0 ? belongs (patch->sumOutput)
-                                     : belongs (patch->layers[(size_t) layer].source) || belongs (patch->layers[(size_t) layer].output));
-        if (! here)
+        const auto here = [&] (juce::uint32 id)
+        {
+            return std::any_of (effects.begin(), effects.end(), [id] (auto& m) { return m.id == id; })
+                || (layer >= 0 && patch->layers[(size_t) layer].source.id == id);
+        };
+        if (drawing != 0 && ! here (drawing))
+            draw (0);
+        if (! here (selected.module) && (selected.module != 0 || ! effects.empty()))
             selectLayer (layer);
+    }
+
+    void UiState::setPreview (PreviewPtr p)
+    {
+        preview = std::move (p);
+        audibleMs = 0.0;
+        if (preview == nullptr)
+            return;
+        size_t end = preview->left.size();
+        while (end > 0 && std::abs (preview->left[end - 1]) < 0.001f && std::abs (preview->right[end - 1]) < 0.001f)
+            --end;
+        audibleMs = (double) end * 1000.0 / preview->sampleRate;
     }
 
     void UiState::change (ParamRef ref, const std::function<void (Param&)>& f, const juce::String& gesture)
@@ -84,6 +127,17 @@ namespace hs::ui
             if (auto* m = p.find (id))
                 m->choices[(size_t) choice] = value;
         });
+    }
+
+    void UiState::assign (ParamRef ref, int source)
+    {
+        select (ref);
+        change (ref, [source] (Param& p) { if (p.mod[(size_t) source] == 0.0f) p.mod[(size_t) source] = 0.25f; });
+    }
+
+    juce::String UiState::nameOf (int source) const
+    {
+        return source < numMacros ? processor.getPatch()->macroNames[(size_t) source] : sourceName (source);
     }
 
     bool UiState::isAudioFile (const juce::String& path)
@@ -128,10 +182,8 @@ namespace hs::ui
 
     double UiState::layerDelayMs() const
     {
-        if (layer < 0)
-            return 0.0;
         const auto patch = processor.getPatch();
-        if (layer >= (int) patch->layers.size())
+        if (layer < 0 || layer >= (int) patch->layers.size())
             return 0.0;
         const auto& source = patch->layers[(size_t) layer].source;
         const auto& def = source.def().params[sampleP::delay];
@@ -141,256 +193,504 @@ namespace hs::ui
     }
 
     //==============================================================================
-    void addSourceItems (juce::PopupMenu& menu, UiState& ui, ParamRef ref)
+    ParamControl::ParamControl (UiState& s, ParamRef r, const ParamDef& d) : ui (s), ref (r), def (d)
     {
-        const auto patch = ui.processor.getPatch();
-        const auto* m = patch->find (ref.module);
-        if (m == nullptr)
-            return;
-        for (int s : { (int) sourceVelocity, (int) sourceKey, 0, 1, 2, 3, 4, 5, 6, 7 })
-        {
-            const bool assigned = m->params[(size_t) ref.param].mod[(size_t) s] != 0.0f;
-            const auto name = s < numMacros ? patch->macroNames[(size_t) s] : sourceName (s);
-            menu.addItem (name, true, assigned, [&ui, ref, s, assigned]
-            {
-                ui.select (ref);
-                ui.change (ref, [=] (Param& p) { p.mod[(size_t) s] = assigned ? 0.0f : 0.25f; });
-            });
-        }
+        setTooltip (juce::String (def.tip) + (def.envelope ? "\nClick to edit its envelope. Double-click resets, Shift is finer, right-click for more"
+                                                           : "\nDouble-click resets, Shift is finer, right-click for more"));
     }
 
-    Knob::Knob (UiState& s, ParamRef r, const ParamDef& d, juce::Colour accent) : ui (s), ref (r), def (d)
+    void ParamControl::refresh (const Param& p)
     {
-        slider.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
-        slider.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 60, 15);
-        slider.setColour (juce::Slider::rotarySliderFillColourId, accent);
-        slider.textFromValueFunction = [this] (double v) { return def.text (def.fromNorm ((float) v)); };
-        slider.valueFromTextFunction = [this] (const juce::String& t) { return (double) def.toNorm (def.parse (t)); };
-        slider.setRange (0.0, 1.0);
-        slider.setDoubleClickReturnValue (true, def.toNorm (def.def));
-        slider.setScrollWheelEnabled (false);
-        slider.setTooltip (juce::String (def.tip) + (def.envelope ? "\nClick: draw its envelope on the waveform. Right-click: assign velocity or a macro"
-                                                                  : "\nRight-click: assign velocity or a macro"));
-        slider.onValueChange = [this]
-        {
-            const float n = (float) slider.getValue();
-            const float value = std::abs (n - def.toNorm (def.def)) < 1.0e-6f ? def.def : def.fromNorm (n);
-            ui.change (ref, [=] (Param& p) { p.value = value; },
-                       "knob" + juce::String (ref.module) + "." + juce::String (ref.param));
-        };
-        slider.onDragEnd = [this] { ui.processor.endGesture(); };
-        addAndMakeVisible (slider);
-    }
-
-    void Knob::KnobSlider::mouseDown (const juce::MouseEvent& e)
-    {
-        owner.ui.select (owner.ref);
-        if (e.mods.isPopupMenu())
-        {
-            owner.showMenu();
-            return;
-        }
-        owner.ui.processor.endGesture();
-        juce::Slider::mouseDown (e);
-    }
-
-    void Knob::showMenu()
-    {
-        juce::PopupMenu menu;
-        menu.setLookAndFeel (&getLookAndFeel());
-        menu.addSectionHeader ("Assign to");
-        addSourceItems (menu, ui, ref);
-        menu.addSeparator();
-        menu.addItem ("Reset knob", [this] { slider.setValue (def.toNorm (def.def)); ui.processor.endGesture(); });
-        if (hasEnvelope)
-            menu.addItem ("Clear envelope", [this] { ui.change (ref, [] (Param& p) { p.env = {}; }); });
-        menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withMousePosition().withDeletionCheck (*this));
-    }
-
-    void Knob::refresh (const Param& p)
-    {
-        slider.setValue (def.toNorm (p.value), juce::dontSendNotification);
-        hasEnvelope = def.envelope && ! p.env.points.empty();
-        envelopeOn = p.env.on;
-        hasMod = std::any_of (p.mod.begin(), p.mod.end(), [] (float m) { return m != 0.0f; });
+        if (! (p == param))
+            param = p;
         repaint();
     }
 
-    void Knob::resized()
+    float ParamControl::modulation() const
     {
-        slider.setBounds (getLocalBounds().withTrimmedTop (13));
-        slider.setTextBoxStyle (juce::Slider::TextBoxBelow, false, getWidth(), 15);
+        float sum = 0.0f;
+        for (float m : param.mod)
+            sum += m;
+        return sum;
     }
 
-    void Knob::paint (juce::Graphics& g)
+    void ParamControl::setValue (float v, const juce::String& gesture)
     {
-        const bool chosen = ui.selected == ref;
-        if (chosen)
+        param.value = juce::jlimit (def.min, def.max, v);
+        ui.change (ref, [v = param.value] (Param& p) { p.value = v; }, gesture);
+        repaint();
+    }
+
+    void ParamControl::mouseDown (const juce::MouseEvent& e)
+    {
+        ui.select (ref);
+        if (e.mods.isPopupMenu())
         {
-            g.setColour (colours::envelope.withAlpha (0.13f));
-            g.fillRoundedRectangle (getLocalBounds().toFloat(), 4.0f);
+            showMenu();
+            return;
         }
-        g.setColour (chosen ? palette().text : palette().textDim);
-        g.setFont (klaud::font (11.0f));
-        g.drawText (def.name, getLocalBounds().removeFromTop (14), juce::Justification::centred, false);
+        ui.processor.endGesture();
+        dragging = true;
+        dragNorm = def.toNorm (param.value);
+        lastDrag = e.position;
+        if (auto* parent = getParentComponent())
+            parent->repaint();
     }
 
-    void Knob::paintOverChildren (juce::Graphics& g)
+    void ParamControl::mouseDrag (const juce::MouseEvent& e)
     {
-        float x = (float) getWidth() - 9.0f;
-        const auto dot = [&] (juce::Colour c)
+        if (! dragging)
+            return;
+        const auto moved = e.position - lastDrag;
+        lastDrag = e.position;
+        dragNorm = juce::jlimit (0.0f, 1.0f, dragNorm + (moved.x - moved.y) / (e.mods.isShiftDown() ? 1600.0f : 200.0f));
+        if (moved.x != 0.0f || moved.y != 0.0f)
+            setValue (std::abs (dragNorm - def.toNorm (def.def)) < 1.0e-6f ? def.def : def.fromNorm (dragNorm),
+                      "value" + juce::String (ref.module) + "." + juce::String (ref.param));
+    }
+
+    void ParamControl::mouseUp (const juce::MouseEvent&)
+    {
+        if (std::exchange (dragging, false))
+            ui.processor.endGesture();
+        if (auto* parent = getParentComponent())
+            parent->repaint();
+    }
+
+    void ParamControl::mouseDoubleClick (const juce::MouseEvent&)
+    {
+        setValue (def.def, {});
+        dragNorm = def.toNorm (def.def);
+    }
+
+    void ParamControl::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w)
+    {
+        const float step = (w.isReversed ? -w.deltaY : w.deltaY) * (e.mods.isShiftDown() ? 0.02f : 0.12f);
+        setValue (def.fromNorm (def.toNorm (param.value) + step), "wheel" + juce::String (ref.module) + "." + juce::String (ref.param));
+    }
+
+    void ParamControl::itemDropped (const SourceDetails& d)
+    {
+        dropping = false;
+        ui.assign (ref, sourceOf (d.description));
+        repaint();
+    }
+
+    void ParamControl::showMenu()
+    {
+        juce::PopupMenu menu;
+        menu.setLookAndFeel (&getLookAndFeel());
+        menu.addItem ("Type a value...", [this] { typeValue(); });
+        menu.addItem ("Reset", [this] { setValue (def.def, {}); });
+        if (! param.env.points.empty())
+            menu.addItem ("Clear envelope", [this] { ui.change (ref, [] (Param& p) { p.env = {}; }); });
+        menu.addSectionHeader ("Modulate with");
+        for (int s : { (int) sourceVelocity, (int) sourceKey, 0, 1, 2, 3 })
         {
-            g.setColour (c);
-            g.fillEllipse (x, 16.0f, 5.0f, 5.0f);
-            x -= 7.0f;
+            const bool assigned = param.mod[(size_t) s] != 0.0f;
+            menu.addItem (ui.nameOf (s), true, assigned, [this, s, assigned]
+            {
+                if (assigned) ui.change (ref, [s] (Param& p) { p.mod[(size_t) s] = 0.0f; });
+                else          ui.assign (ref, s);
+            });
+        }
+        menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withMousePosition().withDeletionCheck (*this));
+    }
+
+    void ParamControl::typeValue()
+    {
+        editor = std::make_unique<juce::TextEditor>();
+        editor->setFont (klaud::font (13.0f));
+        editor->setJustification (juce::Justification::centred);
+        editor->setColour (juce::TextEditor::backgroundColourId, colours::field);
+        editor->setColour (juce::TextEditor::outlineColourId, colours::edit);
+        editor->setColour (juce::TextEditor::focusedOutlineColourId, colours::edit);
+        editor->setText (def.text (param.value));
+        editor->setBounds (getLocalBounds().removeFromBottom (22));
+        addAndMakeVisible (*editor);
+        editor->grabKeyboardFocus();
+        editor->selectAll();
+        const auto close = [safe = juce::Component::SafePointer<ParamControl> (this)]
+        {
+            juce::MessageManager::callAsync ([safe] { if (safe != nullptr) safe->editor = nullptr; });
         };
-        if (hasEnvelope)
-            dot (colours::envelope.withAlpha (envelopeOn ? 1.0f : 0.4f));
-        if (hasMod)
-            dot (colours::macro);
+        editor->onReturnKey = [this, close] { setValue (def.parse (editor->getText()), {}); close(); };
+        editor->onEscapeKey = close;
+        editor->onFocusLost = close;
     }
 
     //==============================================================================
-    EnvelopeBar::EnvelopeBar (UiState& s) : ui (s)
+    void drawKnob (juce::Graphics& g, juce::Point<float> c, float radius, float value, float home, float modulation, bool bright)
     {
-        for (auto* b : { &onButton, &clearButton, &assignButton })
-            addAndMakeVisible (b);
-        onButton.setTooltip ("Switches this envelope off without losing it");
-        clearButton.setTooltip ("Removes the envelope's points (undo brings them back)");
-        assignButton.setTooltip ("Lets velocity, the played key or a macro move this knob");
-        onButton.setColour (juce::TextButton::buttonOnColourId, colours::envelope);
+        constexpr float from = juce::MathConstants<float>::pi * 1.25f, sweep = juce::MathConstants<float>::pi * 1.5f;
+        const auto angle = [] (float n) { return from + sweep * juce::jlimit (0.0f, 1.0f, n); };
+        const auto arc = [&] (float a, float b, float r, float width, juce::Colour colour)
+        {
+            juce::Path p;
+            p.addCentredArc (c.x, c.y, r, r, 0.0f, angle (std::min (a, b)), angle (std::max (a, b)), true);
+            g.setColour (colour);
+            g.strokePath (p, juce::PathStrokeType (width, juce::PathStrokeType::curved, juce::PathStrokeType::butt));
+        };
 
-        depth.setSliderStyle (juce::Slider::LinearBar);
-        depth.setRange (-100.0, 100.0, 1.0);
-        depth.setDoubleClickReturnValue (true, 100.0);
-        depth.textFromValueFunction = [] (double v) { return "Depth " + juce::String (juce::roundToInt (v)) + " %"; };
-        depth.valueFromTextFunction = [] (const juce::String& t) { return t.retainCharacters ("-0123456789").getDoubleValue(); };
-        depth.setTooltip ("How strongly the drawn envelope is applied; negative turns it upside down. The points stay as drawn");
-        depth.setScrollWheelEnabled (false);
-        depth.onValueChange = [this]
-        { ui.change (shown, [d = (float) depth.getValue() * 0.01f] (Param& p) { p.env.depth = d; }, "depth"); };
-        depth.onDragStart = depth.onDragEnd = [this] { ui.processor.endGesture(); };
-        addAndMakeVisible (depth);
+        arc (0.0f, 1.0f, radius - 2.0f, 4.0f, palette().track);
+        arc (home, value, radius - 2.0f, 4.0f, colours::wave);
+        if (modulation != 0.0f)
+            arc (value, value + modulation, radius + 2.5f, 2.5f, colours::mod);
+
+        const float body = radius - 7.0f;
+        g.setColour (palette().knobTop.brighter (bright ? 0.12f : 0.0f));
+        g.fillEllipse (juce::Rectangle<float> (body * 2.0f, body * 2.0f).withCentre (c));
+        const float a = angle (value);
+        const auto at = [&] (float r) { return c + juce::Point<float> (std::sin (a), -std::cos (a)) * r; };
+        g.setColour (palette().text);
+        g.drawLine ({ at (body * 0.35f), at (radius - 1.0f) }, 2.5f);
+    }
+
+    static float homeOf (const ParamDef& d)
+    {
+        return d.min < 0.0f && d.max > 0.0f && d.unit != Unit::plain && d.def == 0.0f ? d.toNorm (0.0f) : 0.0f;
+    }
+
+    void KnobControl::paint (juce::Graphics& g)
+    {
+        const auto r = getLocalBounds().toFloat();
+        const bool lit = isMouseOver() || dragging;
+        if (isSelected() || dropping)
+        {
+            g.setColour ((dropping ? colours::mod : colours::edit).withAlpha (0.18f));
+            g.fillRoundedRectangle (r, 6.0f);
+        }
+
+        const float radius = std::min (r.getWidth() * 0.5f - 4.0f, (r.getHeight() - 20.0f) * 0.5f);
+        drawKnob (g, { r.getCentreX(), radius + 4.0f }, radius, def.toNorm (param.value), homeOf (def), modulation(), lit);
+
+        if (! param.env.points.empty())
+        {
+            g.setColour (colours::edit.withAlpha (param.env.on ? 1.0f : 0.4f));
+            g.fillEllipse (r.getRight() - 11.0f, 4.0f, 7.0f, 7.0f);
+        }
+        // The name, or the value while the mouse is on it.
+        g.setColour (palette().text);
+        g.setFont (klaud::font (13.0f));
+        g.drawText (lit ? def.text (param.value) : juce::String (def.name), r.withTop (r.getBottom() - 18.0f).expanded (6.0f, 0.0f), juce::Justification::centred, false);
+    }
+
+    static void paintField (juce::Graphics& g, juce::Rectangle<float> r, const juce::String& name, const juce::String& value,
+                            juce::Colour outline, bool lit)
+    {
+        g.setColour (colours::field.withAlpha (lit ? 0.75f : 0.58f));
+        g.fillRoundedRectangle (r, 4.0f);
+        if (! outline.isTransparent())
+        {
+            g.setColour (outline);
+            g.drawRoundedRectangle (r.reduced (0.75f), 4.0f, 1.5f);
+        }
+        auto t = r.reduced (6.0f, 2.0f);
+        g.setColour (palette().textDim);
+        g.setFont (klaud::font (11.5f));
+        g.drawText (name, t.removeFromTop (t.getHeight() * 0.48f), juce::Justification::centredLeft, false);
+        g.setColour (palette().text);
+        g.setFont (klaud::font (13.0f));
+        g.drawText (value, t, juce::Justification::centredLeft, false);
+    }
+
+    void FieldControl::paint (juce::Graphics& g)
+    {
+        const auto r = getLocalBounds().toFloat();
+        paintField (g, r, def.name, def.text (param.value),
+                    dropping ? colours::mod : isSelected() ? colours::edit : juce::Colour(), isMouseOver() || dragging);
+        if (! param.env.points.empty())
+        {
+            g.setColour (colours::edit.withAlpha (param.env.on ? 1.0f : 0.4f));
+            g.fillEllipse (r.getRight() - 11.0f, 5.0f, 6.0f, 6.0f);
+        }
+        if (const float m = modulation(); m != 0.0f)
+        {
+            const float n = def.toNorm (param.value), a = juce::jlimit (0.0f, 1.0f, std::min (n, n + m)), b = juce::jlimit (0.0f, 1.0f, std::max (n, n + m));
+            const float w = r.getWidth() - 8.0f;
+            g.setColour (colours::mod);
+            g.fillRect (r.getX() + 4.0f + a * w, r.getBottom() - 2.5f, std::max (2.0f, (b - a) * w), 2.0f);
+        }
+    }
+
+    //==============================================================================
+    ChoiceField::ChoiceField (UiState& s, juce::uint32 m, int c, const ChoiceDef& d) : ui (s), module (m), choice (c), def (d)
+    {
+        setTooltip (choice == sampleP::sync && d.options.size() > 2 ? "Start delay as a note value, added to Delay"
+                  : d.options.contains ("Follow") ? "Follow: the played note changes the pitch. Fixed: every key sounds the same" : d.name);
+    }
+
+    void ChoiceField::paint (juce::Graphics& g)
+    {
+        paintField (g, getLocalBounds().toFloat(), def.name, def.options[value], juce::Colour(), isMouseOver());
+    }
+
+    void ChoiceField::mouseDown (const juce::MouseEvent&)
+    {
+        if (def.options.size() == 2)
+        {
+            ui.setChoice (module, choice, 1 - value);
+            return;
+        }
+        juce::PopupMenu menu;
+        menu.setLookAndFeel (&getLookAndFeel());
+        for (int i = 0; i < def.options.size(); ++i)
+            menu.addItem (def.options[i], true, i == value, [this, i] { ui.setChoice (module, choice, i); });
+        menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withDeletionCheck (*this));
+    }
+
+    //==============================================================================
+    void AmountBar::paint (juce::Graphics& g)
+    {
+        const auto r = getLocalBounds().toFloat().reduced (0.5f);
+        juce::Path shape;
+        shape.addRoundedRectangle (r, 4.0f);
+        g.setColour (colours::field);
+        g.fillPath (shape);
+        {
+            juce::Graphics::ScopedSaveState clip (g);
+            g.reduceClipRegion (shape);
+            const float w = std::min (1.0f, std::abs (amount)) * r.getWidth();
+            const auto fill = amount < 0.0f ? r.withLeft (r.getRight() - w) : r.withWidth (w);
+            g.setColour (colour.withAlpha (isMouseOverOrDragging() ? 0.55f : 0.42f));
+            g.fillRect (fill);
+            g.setColour (colour);
+            if (w > 0.0f)
+                g.fillRect (amount < 0.0f ? fill.withWidth (1.5f) : fill.withLeft (fill.getRight() - 1.5f));
+        }
+        g.setColour (palette().panelOutline.brighter (isMouseOverOrDragging() ? 0.4f : 0.1f));
+        g.strokePath (shape, juce::PathStrokeType (1.0f));
+        if (text)
+        {
+            g.setColour (palette().text);
+            g.setFont (klaud::font (12.5f));
+            g.drawFittedText (text(), getLocalBounds().reduced (5, 0), juce::Justification::centred, 1, 0.8f);
+        }
+    }
+
+    void AmountBar::mouseDown (const juce::MouseEvent& e)
+    {
+        dragAmount = amount;
+        lastX = e.position.x;
+    }
+
+    void AmountBar::mouseDrag (const juce::MouseEvent& e)
+    {
+        dragAmount = juce::jlimit (bipolar ? -1.0f : 0.0f, 1.0f, dragAmount + (e.position.x - lastX) / (float) getWidth() * (e.mods.isShiftDown() ? 0.15f : 1.0f));
+        lastX = e.position.x;
+        const float next = std::round (dragAmount * 200.0f) / 200.0f;
+        if (next != amount)
+        {
+            setAmount (next);
+            if (onChange)
+                onChange (next);
+        }
+    }
+
+    void AmountBar::mouseUp (const juce::MouseEvent&)
+    {
+        if (onEnd)
+            onEnd();
+    }
+
+    //==============================================================================
+    EditBar::EditBar (UiState& s) : ui (s)
+    {
+        view.setOptions ({ "Both", "Original", "Wet" }, 0);
+        view.setColour (juce::TextButton::buttonOnColourId, colours::wave);
+        view.setTooltip ("Original: the file as it is. Wet: what you hear from this layer");
+        fit.setTooltip ("Show the whole sound. Mouse wheel zooms, Shift + wheel scrolls");
+        onButton.setTooltip ("Switches this envelope off without losing it");
+        onButton.setColour (juce::TextButton::buttonOnColourId, colours::edit);
+        clearButton.setTooltip ("Removes the envelope's points (undo brings them back)");
+        assignButton.setTooltip ("Add a modulation source. You can also drag one from the tiles below onto any control");
+        for (auto* c : std::initializer_list<juce::Component*> { &view, &fit, &onButton, &clearButton, &assignButton, &doneButton, &resetButton, &range })
+            addAndMakeVisible (c);
+
+        range.colour = colours::edit;
+        range.bipolar = false;
+        range.setTooltip ("How far the top and bottom of the display are from the knob. Drag, or double-click for a list. The drawing stays where it is");
+        range.text = [this]
+        {
+            const auto* m = ui.module (shown.module);
+            return m == nullptr ? juce::String() : "Range " + m->def().params[(size_t) shown.param].rangeText (m->params[(size_t) shown.param].env.range);
+        };
+        range.onChange = [this] (float a)
+        {
+            const auto* m = ui.module (shown.module);
+            if (m == nullptr)
+                return;
+            const auto& d = m->def().params[(size_t) shown.param];
+            const bool whole = d.unit == Unit::semitones || d.unit == Unit::dB;
+            const float units = d.rangeToUnits (a), next = d.unitsToRange (std::max (whole ? 1.0f : d.unit == Unit::hz ? 0.1f : 1.0f,
+                                                                                       whole ? std::round (units) : units));
+            ui.change (shown, [next] (Param& p) { p.env.range = next; }, "range");
+        };
+        range.onEnd = [this] { ui.processor.endGesture(); };
+        range.onReset = [this] { showRangeMenu(); };
 
         onButton.onClick = [this] { ui.change (shown, [] (Param& p) { p.env.on = ! p.env.on; }); };
         clearButton.onClick = [this] { ui.change (shown, [] (Param& p) { p.env = {}; }); };
+        doneButton.onClick = [this] { ui.draw (0); };
+        resetButton.onClick = [this]
+        {
+            ui.processor.edit ([id = ui.drawing] (Patch& p) { if (auto* m = p.find (id)) m->shape = { { 0.0f, 0.0f }, { 1.0f, 1.0f } }; });
+        };
         assignButton.onClick = [this]
         {
             juce::PopupMenu menu;
             menu.setLookAndFeel (&getLookAndFeel());
-            addSourceItems (menu, ui, shown);
+            const auto* m = ui.module (shown.module);
+            for (int src : { (int) sourceVelocity, (int) sourceKey, 0, 1, 2, 3 })
+                if (m != nullptr && m->params[(size_t) shown.param].mod[(size_t) src] == 0.0f)
+                    menu.addItem (ui.nameOf (src), [this, src] { ui.assign (shown, src); });
             menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (assignButton).withDeletionCheck (*this));
         };
         refresh();
     }
 
-    void EnvelopeBar::refresh()
+    void EditBar::showRangeMenu()
     {
-        const auto patch = ui.processor.getPatch();
-        const auto* m = patch->find (ui.selected.module);
+        const auto* m = ui.module (shown.module);
         if (m == nullptr)
             return;
-        const auto& def = m->def().params[(size_t) ui.selected.param];
-        const auto& p = m->params[(size_t) ui.selected.param];
-        const bool sameKnob = shown == ui.selected;
+        const auto& d = m->def().params[(size_t) shown.param];
+        juce::PopupMenu menu;
+        menu.setLookAndFeel (&getLookAndFeel());
+        for (float units : d.rangePresets())
+        {
+            const float r = d.unitsToRange (units);
+            menu.addItem (d.rangeText (r), true, std::abs (r - m->params[(size_t) shown.param].env.range) < 0.002f,
+                          [this, r] { ui.change (shown, [r] (Param& p) { p.env.range = r; }); });
+        }
+        menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (range).withDeletionCheck (*this));
+    }
+
+    void EditBar::refresh()
+    {
+        const auto patch = ui.processor.getPatch();
+        const bool drawing = ui.drawing != 0;
+        const auto* m = patch->find (drawing ? ui.drawing : ui.selected.module);
+        const bool sameControl = shown == ui.selected;
         shown = ui.selected;
-        title = juce::String (m->def().name) + " / " + def.name;
-        value = def.text (p.value);
+        doneButton.setVisible (drawing);
+        resetButton.setVisible (drawing);
+        view.setVisible (! drawing);
+        fit.setVisible (! drawing);
 
-        const bool drawn = def.envelope && ! p.env.points.empty();
-        onButton.setToggleState (drawn && p.env.on, juce::dontSendNotification);
-        for (auto* c : std::initializer_list<juce::Component*> { &onButton, &depth, &clearButton })
-            c->setVisible (drawn);
-        depth.setValue (p.env.depth * 100.0, juce::dontSendNotification);
-        depth.updateText();
-
-        // One bar per assigned source; left alone while one is being dragged.
         std::vector<int> sources;
-        for (int s = 0; s < numSources; ++s)
-            if (p.mod[(size_t) s] != 0.0f)
-                sources.push_back (s);
-        const bool dragging = sameKnob && std::any_of (bars.begin(), bars.end(), [] (auto& b) { return b->isMouseButtonDown(); });
-        bool same = bars.size() == sources.size();
+        bool envelope = false;
+        title = value = {};
+        if (m != nullptr && drawing)
+        {
+            title = juce::String (m->def().name) + " / Drawn curve";
+            value = "left is quiet, right is loud";
+        }
+        else if (m != nullptr)
+        {
+            const auto& def = m->def().params[(size_t) shown.param];
+            const auto& p = m->params[(size_t) shown.param];
+            title = juce::String (m->def().name) + " / " + def.name;
+            value = def.text (p.value);
+            envelope = def.envelope && ! p.env.points.empty();
+            onButton.setToggleState (p.env.on, juce::dontSendNotification);
+            range.setAmount (p.env.range);
+            range.repaint();
+            for (int s = 0; s < numSources; ++s)
+                if (p.mod[(size_t) s] != 0.0f)
+                    sources.push_back (s);
+        }
+        for (auto* c : std::initializer_list<juce::Component*> { &onButton, &range, &clearButton })
+            c->setVisible (envelope);
+        assignButton.setVisible (m != nullptr && ! drawing && (int) sources.size() < numSources);
+
+        // One bar per source; left alone while one is being dragged (its amount may pass through zero).
+        const bool busy = sameControl && std::any_of (bars.begin(), bars.end(), [] (auto& b) { return b->isMouseButtonDown(); });
+        bool same = sameControl && bars.size() == sources.size();
         for (size_t i = 0; same && i < bars.size(); ++i)
             same = bars[i]->source == sources[i];
-
-        if ((! same || ! sameKnob) && ! dragging)
+        if (! same && ! busy)
         {
             bars.clear();
             for (int s : sources)
             {
                 auto b = std::make_unique<SourceBar>();
                 b->source = s;
-                b->setSliderStyle (juce::Slider::LinearBar);
-                b->setRange (-100.0, 100.0, 0.5);
-                b->setColour (juce::Slider::trackColourId, colours::macro);
-                b->setDoubleClickReturnValue (true, 0.0);
-                b->setScrollWheelEnabled (false);
-                b->setTooltip ("How far this source moves the knob, in % of its travel. Double-click removes it");
-                b->valueFromTextFunction = [] (const juce::String& t)
-                { return t.fromLastOccurrenceOf (" ", false, false).isEmpty() ? 0.0 : t.trimCharactersAtEnd ("% ").fromLastOccurrenceOf (" ", false, false).getDoubleValue(); };
-                b->textFromValueFunction = [this, s] (double v)
+                b->setTooltip ("How far this source moves the control, in % of its travel. Double-click removes it");
+                b->text = [this, s, bar = b.get()]
                 {
-                    const auto names = ui.processor.getPatch()->macroNames;
-                    return (s < numMacros ? names[(size_t) s] : sourceName (s)) + (v > 0.0 ? " +" : " ") + juce::String (juce::roundToInt (v)) + " %";
+                    const int percent = juce::roundToInt (bar->getAmount() * 100.0f);
+                    return ui.nameOf (s) + (percent > 0 ? " +" : " ") + juce::String (percent) + " %";
                 };
-                b->onValueChange = [this, s, bar = b.get()]
-                { ui.change (shown, [=, v = (float) bar->getValue() * 0.01f] (Param& q) { q.mod[(size_t) s] = v; }, "mod" + juce::String (s)); };
-                b->onDragStart = b->onDragEnd = [this] { ui.processor.endGesture(); };
+                b->onChange = [this, s] (float a) { ui.change (shown, [=] (Param& p) { p.mod[(size_t) s] = a; }, "mod" + juce::String (s)); };
+                b->onEnd = [this] { ui.processor.endGesture(); };
+                b->onReset = [this, s] { ui.change (shown, [s] (Param& p) { p.mod[(size_t) s] = 0.0f; }); };
                 addAndMakeVisible (*b);
-                b->sendLookAndFeelChange();
                 bars.push_back (std::move (b));
             }
         }
-        for (auto& b : bars)
-        {
-            b->setValue (p.mod[(size_t) b->source] * 100.0, juce::dontSendNotification);
-            b->updateText();
-        }
+        if (m != nullptr && ! drawing)
+            for (auto& b : bars)
+            {
+                b->setAmount (m->params[(size_t) shown.param].mod[(size_t) b->source]);
+                b->repaint();
+            }
         resized();
         repaint();
     }
 
-    void EnvelopeBar::resized()
+    void EditBar::resized()
     {
-        auto r = getLocalBounds().reduced (0, 3);
-        r.removeFromLeft (250);
-        onButton.setBounds (r.removeFromLeft (76));
-        r.removeFromLeft (6);
-        depth.setBounds (r.removeFromLeft (104));
-        r.removeFromLeft (6);
-        clearButton.setBounds (r.removeFromLeft (52));
-        r.removeFromLeft (24);
-
-        assignButton.setBounds (r.removeFromRight (76));
+        auto r = getLocalBounds().reduced (0, 2);
+        doneButton.setBounds (r.withLeft (r.getRight() - 64));
+        resetButton.setBounds (r.withLeft (r.getRight() - 134).withWidth (64));
+        fit.setBounds (r.removeFromRight (42));
         r.removeFromRight (6);
-        const int width = bars.empty() ? 0 : std::min (128, r.getWidth() / (int) bars.size() - 6);
-        for (auto it = bars.rbegin(); it != bars.rend(); ++it)
+        view.setBounds (r.removeFromRight (190));
+        r.removeFromRight (18);
+
+        r.removeFromLeft (270);
+        if (onButton.isVisible())
         {
-            (*it)->setBounds (r.removeFromRight (width));
-            r.removeFromRight (6);
+            onButton.setBounds (r.removeFromLeft (78));
+            r.removeFromLeft (5);
+            range.setBounds (r.removeFromLeft (118));
+            r.removeFromLeft (5);
+            clearButton.setBounds (r.removeFromLeft (52));
+            r.removeFromLeft (18);
         }
+        const int plus = assignButton.isVisible() ? 28 : 0;
+        const int width = bars.empty() ? 0 : std::min (132, (r.getWidth() - plus) / (int) bars.size() - 5);
+        for (auto& b : bars)
+        {
+            b->setBounds (r.removeFromLeft (width));
+            r.removeFromLeft (5);
+        }
+        assignButton.setBounds (r.removeFromLeft (plus));
     }
 
-    void EnvelopeBar::paint (juce::Graphics& g)
+    void EditBar::paint (juce::Graphics& g)
     {
-        auto r = getLocalBounds().withWidth (246);
-        g.setColour (colours::envelope);
-        g.setFont (klaud::font (14.0f, true));
+        const auto r = getLocalBounds().withWidth (264);
+        const auto bold = klaud::font (15.0f, true);
+        g.setColour (ui.drawing != 0 ? colours::edit : palette().text);
+        g.setFont (bold);
         g.drawText (title, r, juce::Justification::centredLeft, true);
-        const int used = juce::roundToInt (juce::GlyphArrangement::getStringWidth (klaud::font (14.0f, true), title)) + 10;
-        g.setColour (palette().text);
-        g.setFont (klaud::font (13.0f));
-        g.drawText (value, r.withTrimmedLeft (used), juce::Justification::centredLeft, true);
+        const int used = juce::roundToInt (juce::GlyphArrangement::getStringWidth (bold, title)) + 12;
+        g.setColour (palette().textDim);
+        g.setFont (klaud::font (13.5f));
+        g.drawText (value, getLocalBounds().withTrimmedLeft (used).withWidth (ui.drawing != 0 ? 260 : std::max (0, 266 - used)), juce::Justification::centredLeft, false);
     }
 
     //==============================================================================
     LayerStrip::LayerStrip (UiState& s, int i) : ui (s), index (i)
     {
-        for (auto* b : { &mute, &solo, &remove })
-            addChildComponent (b);
-        mute.setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xfff07f5a));
-        solo.setColour (juce::TextButton::buttonOnColourId, colours::macro);
+        level.colour = colours::wave;
+        level.bipolar = false;
+        for (auto* c : std::initializer_list<juce::Component*> { &mute, &solo, &remove, &level })
+            addChildComponent (c);
+        mute.setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xffe0705a));
+        solo.setColour (juce::TextButton::buttonOnColourId, colours::mod);
         mute.setTooltip ("Mute");
         solo.setTooltip ("Solo");
         remove.setTooltip ("Remove this layer (undo brings it back)");
@@ -402,6 +702,30 @@ namespace hs::ui
             ui.processor.edit ([this] (Patch& p) { p.layers.erase (p.layers.begin() + index); });
             ui.selectLayer (current > index ? current - 1 : current);
         };
+
+        const auto toDb = [] (float a, float low, float high) { return std::round ((low + a * (high - low)) * 10.0f) / 10.0f; };
+        const auto dbText = [] (float db) { return db <= -59.95f ? juce::String ("-inf") : (db > 0.0f ? "+" : "") + juce::String (db, 1) + " dB"; };
+        if (index >= 0)
+        {
+            level.setTooltip ("Level of this layer. Double-click resets. For a level that moves, add a Control block");
+            level.text = [this, dbText]
+            {
+                const auto patch = ui.processor.getPatch();
+                return index < (int) patch->layers.size() ? dbText (patch->layers[(size_t) index].volume) : juce::String();
+            };
+            level.onChange = [this, toDb] (float a)
+            { ui.processor.edit ([this, db = toDb (a, -60.0f, 12.0f)] (Patch& p) { p.layers[(size_t) index].volume = db; }, "level" + juce::String (index)); };
+            level.onReset = [this] { ui.processor.edit ([this] (Patch& p) { p.layers[(size_t) index].volume = 0.0f; }); };
+            level.onEnd = [this] { ui.processor.endGesture(); };
+        }
+        else
+        {
+            auto* out = ui.processor.apvts.getParameter ("out");
+            level.setTooltip ("Output level, applied after the render. Double-click resets");
+            level.text = [this, dbText] { return dbText (ui.processor.apvts.getRawParameterValue ("out")->load()); };
+            level.onChange = [out] (float a) { out->setValueNotifyingHost (a); };
+            level.onReset = [out] { out->setValueNotifyingHost (out->getDefaultValue()); };
+        }
         refresh();
     }
 
@@ -413,10 +737,13 @@ namespace hs::ui
         const bool isLayer = kind == Kind::layer;
         for (auto* b : { &mute, &solo, &remove })
             b->setVisible (isLayer);
+        level.setVisible (isLayer || kind == Kind::sum);
+        setVisible (kind != Kind::empty);
 
         if (isLayer)
         {
             const auto& l = patch->layers[(size_t) index];
+            level.setAmount ((l.volume + 60.0f) / 72.0f);
             mute.setToggleState (l.mute, juce::dontSendNotification);
             solo.setToggleState (l.solo, juce::dontSendNotification);
             name = l.sample != nullptr ? l.sample->name : "Missing: " + l.missingFile.fromLastOccurrenceOf ("/", false, false).fromLastOccurrenceOf ("\\", false, false);
@@ -426,7 +753,7 @@ namespace hs::ui
                 peaks.clear();
                 if (sample != nullptr)
                 {
-                    constexpr int columns = 160;
+                    constexpr int columns = 120;
                     for (int c = 0; c < columns; ++c)
                     {
                         const int from = (int) ((juce::int64) sample->length() * c / columns);
@@ -440,7 +767,10 @@ namespace hs::ui
         {
             sample = nullptr;
             peaks.clear();
+            if (kind == Kind::sum)
+                level.setAmount (ui.processor.apvts.getParameter ("out")->getValue());
         }
+        level.repaint();
         setTooltip (kind == Kind::next  ? "Drop WAV, FLAC, MP3, OGG or AIFF files here, or click to choose"
                   : kind == Kind::layer ? "Click to edit, drop a file to replace the sample"
                   : kind == Kind::sum   ? "Effects and level for all layers together" : "");
@@ -449,65 +779,64 @@ namespace hs::ui
 
     void LayerStrip::resized()
     {
-        auto r = getLocalBounds().reduced (6, 6);
-        remove.setBounds (r.removeFromRight (22));
-        r.removeFromRight (4);
-        solo.setBounds (r.removeFromRight (22));
-        r.removeFromRight (4);
-        mute.setBounds (r.removeFromRight (22));
+        auto r = getLocalBounds().reduced (4, 4);
+        remove.setBounds (r.removeFromRight (20));
+        r.removeFromRight (3);
+        solo.setBounds (r.removeFromRight (20));
+        r.removeFromRight (3);
+        mute.setBounds (r.removeFromRight (20));
+        r.removeFromRight (6);
+        level.setBounds (index < 0 ? getLocalBounds().reduced (4, 4).removeFromRight (100) : r.removeFromRight (74));
     }
 
     void LayerStrip::paint (juce::Graphics& g)
     {
         const auto& pal = palette();
         const auto area = getLocalBounds().toFloat().reduced (0.5f);
-        const bool current = ui.layer == index && (kind == Kind::layer || kind == Kind::sum);
+        const bool current = ui.layer == index && kind != Kind::next;
         auto r = getLocalBounds().reduced (10, 0);
 
-        if (kind == Kind::empty || kind == Kind::next)
+        if (kind == Kind::next)
         {
             juce::Path outline, dashed;
-            outline.addRoundedRectangle (area, 4.0f);
+            outline.addRoundedRectangle (area, 5.0f);
             const float dashes[] { 4.0f, 4.0f };
             juce::PathStrokeType (1.0f).createDashedStroke (dashed, outline, dashes, 2);
-            const bool ready = kind == Kind::next;
-            g.setColour (dropping ? colours::wave : pal.panelOutline.brighter (ready ? 0.3f : 0.0f));
+            const bool lit = dropping || isMouseOver();
+            g.setColour (lit ? colours::wave : pal.track);
             g.fillPath (dashed);
-            if (ready)
-            {
-                g.setColour (dropping || isMouseOver() ? pal.text : pal.textDim);
-                g.setFont (klaud::font (12.5f));
-                g.drawText (dropping ? "Drop to add a layer" : "+  Drop a sample here, or click to choose", r, juce::Justification::centred, true);
-            }
+            g.setColour (lit ? pal.text : pal.textDim);
+            g.setFont (klaud::font (13.0f));
+            g.drawText ("+  Drop a sample", r, juce::Justification::centred, true);
             return;
         }
 
-        g.setColour (current ? pal.panel.brighter (0.1f) : pal.panel);
-        g.fillRoundedRectangle (area, 4.0f);
-        g.setColour (dropping ? colours::wave : current ? colours::wave.withAlpha (0.7f) : pal.panelOutline);
-        g.drawRoundedRectangle (area, 4.0f, 1.0f);
+        g.setColour (current ? pal.panel.brighter (0.08f) : pal.panel);
+        g.fillRoundedRectangle (area, 5.0f);
+        g.setColour (dropping || current ? colours::wave : pal.panelOutline);
+        g.drawRoundedRectangle (area, 5.0f, 1.0f);
 
-        g.setFont (klaud::font (13.0f, current));
-        g.setColour (current ? pal.text : pal.text.withAlpha (0.75f));
+        g.setFont (klaud::font (13.5f, current));
+        g.setColour (current ? pal.text : pal.text.withAlpha (0.8f));
         if (kind == Kind::sum)
         {
             const auto count = ui.processor.getPatch()->sumEffects.size();
             g.drawText ("Sum", r.removeFromLeft (44), juce::Justification::centredLeft, false);
             g.setColour (pal.textDim);
-            g.setFont (klaud::font (12.0f));
-            g.drawText (count == 0 ? juce::String ("effects on all layers together") : juce::String (count) + (count == 1 ? " effect" : " effects") + " on all layers together",
+            g.setFont (klaud::font (13.0f));
+            g.drawText (count == 0 ? juce::String ("all layers together") : juce::String (count) + (count == 1 ? " effect" : " effects") + " on all layers",
                         r, juce::Justification::centredLeft, true);
             return;
         }
 
-        r.removeFromRight (82);
+        r.removeFromRight (154);
         g.drawText (juce::String (index + 1), r.removeFromLeft (16), juce::Justification::centredLeft, false);
-        g.drawText (name, r.removeFromLeft (150), juce::Justification::centredLeft, true);
-        r.removeFromLeft (8);
+        g.drawText (name, r.removeFromLeft (116), juce::Justification::centredLeft, true);
+        r.removeFromLeft (6);
         if (peaks.empty() || r.getWidth() < 10)
             return;
         g.setColour (colours::wave.withAlpha (mute.getToggleState() ? 0.2f : current ? 0.85f : 0.5f));
-        const float w = (float) r.getWidth() / (float) peaks.size(), half = (float) getHeight() * 0.5f - 6.0f;
+        const float w = (float) r.getWidth() / (float) peaks.size(), half = (float) getHeight() * 0.5f - 5.0f;
         for (size_t i = 0; i < peaks.size(); ++i)
         {
             const float h = std::max (0.5f, std::min (1.0f, peaks[i]) * half);
@@ -536,111 +865,173 @@ namespace hs::ui
     }
 
     //==============================================================================
-    MacroPanel::MacroPanel (UiState& s) : ui (s)
+    void SourceTile::MacroKnob::paint (juce::Graphics& g)
     {
-        auto& state = ui.processor.apvts;
-        const auto setUp = [&] (juce::Slider& k, const juce::String& id, juce::Colour colour, const juce::String& tip)
-        {
-            k.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
-            k.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 60, 15);
-            k.setColour (juce::Slider::rotarySliderFillColourId, colour);
-            k.setTooltip (tip);
-            addAndMakeVisible (k);
-            attachments.push_back (std::make_unique<Attachment> (state, id, k));
-        };
-        const auto setUpLabel = [this] (juce::Label& l, const juce::String& text)
-        {
-            l.setText (text, juce::dontSendNotification);
-            l.setFont (klaud::font (11.0f));
-            l.setColour (juce::Label::textColourId, palette().textDim);
-            l.setJustificationType (juce::Justification::centred);
-            l.setBorderSize ({});
-            l.setMinimumHorizontalScale (0.8f);
-            addAndMakeVisible (l);
-        };
+        const auto r = getLocalBounds().toFloat();
+        const float radius = std::min (r.getWidth() * 0.5f - 6.0f, (r.getHeight() - 18.0f) * 0.5f);
+        drawKnob (g, { r.getCentreX(), radius + 2.0f }, radius, (float) valueToProportionOfLength (getValue()), 0.0f, 0.0f, isMouseOverOrDragging());
+        g.setColour (palette().textDim);
+        g.setFont (klaud::font (13.0f));
+        g.drawText (juce::String (juce::roundToInt (getValue())) + " %", r.withTop (r.getBottom() - 16.0f), juce::Justification::centred, false);
+    }
 
-        for (size_t i = 0; i < macros.size(); ++i)
+    SourceTile::SourceTile (UiState& s, int src) : ui (s), source (src)
+    {
+        setTooltip (juce::String (source < numMacros ? "Automate the knob from the DAW; it is read at the start of each hit. "
+                                 : source == sourceVelocity ? "How hard the note is played. " : "The played note, up to two octaves either side of the root. ")
+                    + "Drag the title onto a control to assign it" + (source < numMacros ? ", double-click it to rename" : ""));
+        setMouseCursor (juce::MouseCursor::DraggingHandCursor);
+        if (source < numMacros)
         {
-            setUp (macros[i], "macro" + juce::String (i + 1), colours::macro,
-                   "Automate this from the DAW. Right-click any knob to assign it. Read at the start of each hit");
-            setUpLabel (names[i], {});
-            names[i].setEditable (false, true);
-            names[i].setTooltip ("Double-click to rename");
-            names[i].onTextChange = [this, i]
+            knob.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
+            knob.setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
+            knob.setTooltip (getTooltip());
+            addAndMakeVisible (knob);
+            attachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (ui.processor.apvts, "macro" + juce::String (source + 1), knob);
+            nameEditor.setFont (klaud::font (13.5f, true));
+            nameEditor.setJustificationType (juce::Justification::centred);
+            nameEditor.setBorderSize ({});
+            nameEditor.setEditable (false, false);
+            nameEditor.onEditorHide = [this] { nameEditor.setVisible (false); };
+            nameEditor.onTextChange = [this]
             {
-                auto text = names[i].getText().trim();
+                auto text = nameEditor.getText().trim();
                 if (text.isEmpty())
-                    text = sourceName ((int) i);
-                ui.processor.edit ([=] (Patch& p) { p.macroNames[i] = text; });
+                    text = sourceName (source);
+                ui.processor.edit ([this, text] (Patch& p) { p.macroNames[(size_t) source] = text; });
             };
+            addChildComponent (nameEditor);
         }
+        refresh();
+    }
 
-        setUp (velocity, "vel_level", colours::wave, "How much velocity changes the level. Costs nothing: applied after the render");
-        setUp (release, "release", colours::wave, "Fade after note-off in Gate mode");
-        setUp (out, "out", colours::wave, "Output level, applied after the render");
-        setUpLabel (velocityLabel, "Vel > Level");
-        setUpLabel (releaseLabel, "Release");
-        setUpLabel (outLabel, "Output");
+    void SourceTile::refresh()
+    {
+        targets = 0;
+        const auto patch = ui.processor.getPatch();
+        const auto count = [this] (const Module& m)
+        {
+            for (auto& p : m.params)
+                targets += p.mod[(size_t) source] != 0.0f ? 1 : 0;
+        };
+        for (auto& l : patch->layers)
+        {
+            count (l.source);
+            for (auto& m : l.effects)
+                count (m);
+        }
+        for (auto& m : patch->sumEffects)
+            count (m);
+        repaint();
+    }
 
-        voices.attach (*state.getParameter ("voices"));
-        trigger.attach (*state.getParameter ("trigger"));
-        voices.setTooltip ("Mono: a new hit cuts the one before");
-        trigger.setTooltip ("One-shot plays to the end; Gate stops when the note does");
+    void SourceTile::resized()
+    {
+        auto r = getLocalBounds().reduced (4);
+        nameEditor.setBounds (r.removeFromTop (22));
+        r.removeFromBottom (20);
+        knob.setBounds (r);
+    }
+
+    void SourceTile::paint (juce::Graphics& g)
+    {
+        const auto& pal = palette();
+        const auto r = getLocalBounds().toFloat().reduced (0.5f);
+        g.setColour (pal.panel);
+        g.fillRoundedRectangle (r, 6.0f);
+        g.setColour (isMouseOver() ? colours::mod : pal.panelOutline);
+        g.drawRoundedRectangle (r, 6.0f, 1.0f);
+        g.setColour (targets > 0 ? colours::mod : pal.text);
+        g.setFont (klaud::font (13.5f, true));
+        if (! nameEditor.isVisible())
+            g.drawFittedText (ui.nameOf (source), getLocalBounds().reduced (5, 0).withTrimmedTop (4).withHeight (22), juce::Justification::centred, 1, 0.75f);
+        g.setColour (pal.textDim);
+        g.setFont (klaud::font (12.0f));
+        g.drawText (targets == 0 ? juce::String ("drag me") : juce::String (targets) + (targets == 1 ? " target" : " targets"),
+                    getLocalBounds().removeFromBottom (24), juce::Justification::centred, false);
+
+        if (source < numMacros)
+            return;
+        const auto box = r.withTrimmedTop (32.0f).withTrimmedBottom (32.0f).reduced (12.0f, 0.0f);
+        g.setColour (colours::mod.withAlpha (0.8f));
+        if (source == sourceVelocity)
+            for (int i = 0; i < 6; ++i)
+            {
+                const float h = box.getHeight() * (0.2f + 0.16f * (float) i), w = box.getWidth() / 6.0f;
+                g.fillRoundedRectangle (box.getX() + (float) i * w + 1.5f, box.getBottom() - h, w - 3.0f, h, 1.5f);
+            }
+        else
+            for (int i = 0; i < 5; ++i)
+            {
+                const float w = box.getWidth() / 5.0f;
+                g.drawRoundedRectangle (box.getX() + (float) i * w + 1.0f, box.getY() + 6.0f, w - 2.0f, box.getHeight() - 10.0f, 2.0f, 1.2f);
+                if (i == 0 || i == 1 || i == 3)
+                    g.fillRect (box.getX() + (float) (i + 1) * w - w * 0.28f, box.getY() + 6.0f, w * 0.56f, box.getHeight() * 0.45f);
+            }
+    }
+
+    void SourceTile::mouseDrag (const juce::MouseEvent& e)
+    {
+        auto* container = juce::DragAndDropContainer::findParentDragContainerFor (this);
+        if (container == nullptr || container->isDragAndDropActive() || e.getDistanceFromDragStart() < 5)
+            return;
+        juce::Image image (juce::Image::ARGB, 180, 48, true);
+        {
+            juce::Graphics g (image);
+            g.addTransform (juce::AffineTransform::scale (2.0f));
+            g.setColour (colours::mod);
+            g.fillRoundedRectangle (0.0f, 0.0f, 90.0f, 24.0f, 5.0f);
+            g.setColour (juce::Colour (0xff2a1c05));
+            g.setFont (klaud::font (13.0f, true));
+            g.drawFittedText (ui.nameOf (source), 4, 0, 82, 24, juce::Justification::centred, 1, 0.75f);
+        }
+        container->startDragging (dragOf (source), this, juce::ScaledImage (image, 2.0), true);
+    }
+
+    void SourceTile::mouseDoubleClick (const juce::MouseEvent& e)
+    {
+        if (source >= numMacros || e.y > 28)
+            return;
+        nameEditor.setText (ui.nameOf (source), juce::dontSendNotification);
+        nameEditor.setVisible (true);
+        nameEditor.showEditor();
+    }
+
+    //==============================================================================
+    PlaybackPanel::PlaybackPanel (HitStackProcessor& p)
+    {
+        voices.attach (*p.apvts.getParameter ("voices"));
+        trigger.attach (*p.apvts.getParameter ("trigger"));
         for (auto* c : { &voices, &trigger })
         {
             c->setColour (juce::TextButton::buttonOnColourId, colours::wave);
             addAndMakeVisible (c);
         }
-        refresh();
-    }
-
-    void MacroPanel::refresh()
-    {
-        const auto patch = ui.processor.getPatch();
-        for (size_t i = 0; i < names.size(); ++i)
-            if (! names[i].isBeingEdited())
-                names[i].setText (patch->macroNames[i], juce::dontSendNotification);
-        release.setEnabled (trigger.getSelected() == 1);
-        release.setAlpha (release.isEnabled() ? 1.0f : 0.4f);
-    }
-
-    void MacroPanel::paint (juce::Graphics& g)
-    {
-        const auto area = getLocalBounds().toFloat().reduced (0.5f);
-        g.setColour (palette().panel);
-        g.fillRoundedRectangle (area, 6.0f);
-        g.setColour (palette().panelOutline);
-        g.drawRoundedRectangle (area, 6.0f, 1.0f);
-        g.fillRect (getWidth() - 196, 12, 1, getHeight() - 24);
-    }
-
-    void MacroPanel::resized()
-    {
-        auto r = getLocalBounds().reduced (8, 7);
-        auto right = r.removeFromRight (180);
-        r.removeFromRight (16);
-
-        const int rowHeight = r.getHeight() / 2, cell = r.getWidth() / 4;
-        for (int i = 0; i < numMacros; ++i)
+        const std::pair<juce::Slider*, const char*> sliders[] { { &velocity, "vel_level" }, { &release, "release" } };
+        for (auto& [slider, id] : sliders)
         {
-            auto c = juce::Rectangle<int> (r.getX() + (i % 4) * cell, r.getY() + (i / 4) * rowHeight, cell, rowHeight).reduced (2, 1);
-            names[(size_t) i].setBounds (c.removeFromTop (13));
-            macros[(size_t) i].setBounds (c);
+            slider->setSliderStyle (juce::Slider::LinearHorizontal);
+            slider->setTextBoxStyle (juce::Slider::TextBoxRight, false, 62, 22);
+            slider->setColour (juce::Slider::trackColourId, colours::wave);
+            addAndMakeVisible (slider);
+            attachments.push_back (std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (p.apvts, id, *slider));
         }
+        setSize (330, 164);
+    }
 
-        auto knobs = right.removeFromTop (rowHeight + 2);
-        const int third = knobs.getWidth() / 3;
-        juce::Slider* sliders[] { &velocity, &release, &out };
-        juce::Label* labels[] { &velocityLabel, &releaseLabel, &outLabel };
-        for (int i = 0; i < 3; ++i)
-        {
-            auto c = knobs.removeFromLeft (third).reduced (1, 1);
-            labels[i]->setBounds (c.removeFromTop (13));
-            sliders[i]->setBounds (c);
-        }
-        right.removeFromTop (8);
-        voices.setBounds (right.removeFromTop (26));
-        right.removeFromTop (8);
-        trigger.setBounds (right.removeFromTop (26));
+    void PlaybackPanel::paint (juce::Graphics& g)
+    {
+        g.setColour (palette().text);
+        g.setFont (klaud::font (13.0f));
+        const char* names[] { "Voices", "Notes", "Gate release", "Velocity > level" };
+        for (int i = 0; i < 4; ++i)
+            g.drawText (names[i], 8, 8 + i * 38, 110, 28, juce::Justification::centredLeft, false);
+    }
+
+    void PlaybackPanel::resized()
+    {
+        juce::Component* rows[] { &voices, &trigger, &release, &velocity };
+        for (int i = 0; i < 4; ++i)
+            rows[i]->setBounds (120, 8 + i * 38, getWidth() - 128, 28);
     }
 }

@@ -8,6 +8,7 @@
 #include <thread>
 
 using namespace hs;
+using hs::ui::WaveEditor;
 
 namespace
 {
@@ -154,7 +155,8 @@ namespace
         p.addEffect (1, 99, ModuleType::eq).params[eqP::midGain].env.points = { { 0.0f, 0.2f }, { 90.0f, -0.2f } };
         p.addEffect (-1, 99, ModuleType::reverb).params[revP::decay].value = 0.4f;
         p.addEffect (-1, 99, ModuleType::distortion).params[distP::mix].value = 30.0f;
-        p.sumOutput.params[outP::pan].env.points = { { 0.0f, -0.2f }, { 200.0f, 0.2f } };
+        p.addEffect (-1, 99, ModuleType::control).params[ctrlP::pan].env.points = { { 0.0f, -0.2f }, { 200.0f, 0.2f } };
+        p.layers[1].volume = -3.0f;
     }
 
     //==============================================================================
@@ -250,8 +252,8 @@ namespace
             p->edit ([&] (Patch& patch)
             {
                 patch.addLayer (dc);
-                patch.layers[0].output.params[outP::volume].env.points = { { 0.0f, 0.0f }, { 50.0f, 0.0f }, { 50.0f, -1.0f } };
                 extra (patch);
+                patch.addEffect (0, 99, ModuleType::control).params[ctrlP::volume].env.points = { { 0.0f, 0.0f }, { 50.0f, 0.0f }, { 50.0f, -1.0f } };
             });
             const auto out = play (*p, 12000, { { 0, 60, 127 } });
             int at = -1;
@@ -451,6 +453,34 @@ namespace
                 p.addEffect (0, swap ? 0 : 1, ModuleType::distortion).params[distP::drive].value = 30.0f;
             });
         };
+        // Control, the layer level and fades.
+        const auto turned = run (sine (1000.0), [] (Patch& p)
+        {
+            auto& m = p.addEffect (0, 0, ModuleType::control);
+            m.params[ctrlP::pan].value = 100.0f;
+            m.choices[ctrlP::polarity] = 1;
+            p.layers[0].volume = -6.0f;
+        });
+        expect (turned.getMagnitude (0, 0, 24000) == 0.0f && std::abs (rmsDb (turned, 6000, 12000, 1) - rmsDb (dry, 6000, 12000, 1) + 6.0f) < 0.01f
+                    && turned.getSample (1, 6012) * dry.getSample (1, 6012) < 0.0f, "Control pans and inverts, the layer level turns down");
+        const auto idle = run (noise(), [] (Patch& p) { p.addEffect (0, 0, ModuleType::control); });
+        expect (difference (idle, run (noise(), [] (Patch&) {})) == 0.0f, "an untouched Control changes nothing");
+        const auto flatLine = makeSample (24000, [] (int, int) { return 0.5f; });
+        const auto faded = [&] (float shapeOfFade)
+        {
+            return run (flatLine, [shapeOfFade] (Patch& p)
+            {
+                auto& s = p.layers[0].source;
+                s.params[sampleP::fadeIn].value = 100.0f;
+                s.params[sampleP::fadeOut].value = 200.0f;
+                s.params[sampleP::fadeInCurve].value = shapeOfFade;
+            });
+        };
+        const auto straight = faded (0.0f), slow = faded (0.5f);
+        expect (std::abs (straight.getSample (0, 2400) - 0.25f) < 1.0e-3f && std::abs (straight.getSample (0, 24000 - 4800) - 0.25f) < 1.0e-3f,
+                "fades are half way in the middle");
+        expect (slow.getSample (0, 2400) < 0.1f && std::abs (slow.getSample (0, 4800) - 0.5f) < 1.0e-3f, "and can be bent");
+
         expect (difference (order (false), order (true)) > 0.05f, "the order of blocks matters");
         const auto twice = run (sine (100.0), [] (Patch& p)
         {
@@ -485,9 +515,10 @@ namespace
             p->edit ([] (Patch& patch)
             {
                 auto& l = patch.addLayer (sine (500.0));
-                l.output.params[outP::volume].value = -24.0f;
-                l.output.params[outP::volume].mod[sourceVelocity] = 24.0f / 72.0f;
-                l.output.params[outP::volume].mod[sourceMacro1 + 2] = -12.0f / 72.0f;
+                l.effects.push_back (Module::create (ModuleType::control, 50));
+                l.effects[0].params[ctrlP::volume].value = -24.0f;
+                l.effects[0].params[ctrlP::volume].mod[sourceVelocity] = 24.0f / 72.0f;
+                l.effects[0].params[ctrlP::volume].mod[sourceMacro1 + 2] = -12.0f / 72.0f;
             });
             const float loud = rmsDb (play (*p, 30000, { { 0, 60, 127 } }), 2000, 9600);
             const float quiet = rmsDb (play (*p, 30000, { { 0, 60, 1 } }), 2000, 9600);
@@ -531,13 +562,48 @@ namespace
         auto q = make();
         q->setStateInformation (state.getData(), (int) state.getSize());
         const auto a = p->getPatch(), b = q->getPatch();
-        bool same = b->layers.size() == a->layers.size() && b->sumEffects == a->sumEffects && b->sumOutput == a->sumOutput
+        bool same = b->layers.size() == a->layers.size() && b->sumEffects == a->sumEffects
                  && b->rootNote == 55 && b->macroNames[2] == "Punch" && b->layers[1].solo;
         for (size_t i = 0; same && i < a->layers.size(); ++i)
-            same = a->layers[i].source == b->layers[i].source && a->layers[i].output == b->layers[i].output && a->layers[i].effects == b->layers[i].effects;
+            same = a->layers[i].source == b->layers[i].source && a->layers[i].volume == b->layers[i].volume && a->layers[i].effects == b->layers[i].effects;
         expect (same, "a project brings back every block, envelope and assignment");
         expect (difference (play (*p, 48000, { { 0, 62, 90 } }), play (*q, 48000, { { 0, 62, 90 } })) == 0.0f,
                 "and the same sound, with the samples saved inside (" + juce::String (state.getSize() / 1024) + " KB)");
+
+        // A project from the first prototype: eight macros, numbered sources, a fixed Output block, "depth".
+        juce::ValueTree old ("HITSTACK"), oldPatch ("PATCH"), oldLayer ("LAYER"), oldOut ("MODULE"), oldParam ("PARAM"), oldEnv ("ENV"), oldPoint ("P"), oldFilter ("MODULE");
+        oldPatch.setProperty ("version", 1, nullptr);
+        oldLayer.setProperty ("file", kick()->fileBytes, nullptr);
+        oldOut.setProperty ("type", "output", nullptr);
+        oldOut.setProperty ("id", 3, nullptr);
+        oldParam.setProperty ("id", "volume", nullptr);
+        oldParam.setProperty ("value", -7.0f, nullptr);
+        oldParam.setProperty ("mod8", 0.4f, nullptr);
+        oldEnv.setProperty ("depth", 0.5f, nullptr);
+        oldPoint.setProperty ("ms", 20.0f, nullptr);
+        oldPoint.setProperty ("offset", -0.5f, nullptr);
+        oldFilter.setProperty ("type", "filter", nullptr);
+        oldFilter.setProperty ("id", 4, nullptr);
+        oldFilter.setProperty ("c_type", 1, nullptr);
+        oldEnv.appendChild (oldPoint, nullptr);
+        oldParam.appendChild (oldEnv, nullptr);
+        oldOut.appendChild (oldParam, nullptr);
+        oldLayer.appendChild (oldOut, nullptr);
+        oldLayer.appendChild (oldFilter, nullptr);
+        oldPatch.appendChild (oldLayer, nullptr);
+        old.appendChild (oldPatch, nullptr);
+        juce::MemoryBlock oldState;
+        {
+            juce::MemoryOutputStream stream (oldState, false);
+            old.writeToStream (stream);
+        }
+        auto r = make();
+        r->setStateInformation (oldState.getData(), (int) oldState.getSize());
+        const auto& oldEffects = r->getPatch()->layers.at (0).effects;
+        expect (oldEffects.size() == 2 && oldEffects[0].choices[filtP::shape] == 3 && oldEffects[1].type == ModuleType::control
+                    && oldEffects[1].params[ctrlP::volume].value == -7.0f && oldEffects[1].params[ctrlP::volume].mod[sourceVelocity] == 0.4f
+                    && oldEffects[1].params[ctrlP::volume].env.range == 0.5f, "projects of the first prototype still open");
+
         q->setStateInformation ("garbage", 7);
         expect (q->getPatch()->layers.size() == 2, "broken state is ignored");
 
@@ -564,7 +630,7 @@ namespace
         else
         {
             auto& m = ! list.empty() ? list[(size_t) r.nextInt ((int) list.size())]
-                    : layer < 0 ? patch.sumOutput : patch.layers[(size_t) layer].source;
+                    : patch.layers[(size_t) std::max (0, layer)].source;
             const auto k = (size_t) r.nextInt ((int) m.def().params.size());
             auto& param = m.params[k];
             param.value = m.def().params[k].fromNorm (r.nextFloat());
@@ -685,7 +751,7 @@ namespace
         settle();
         expect (view.state().layer == 0, "the first layer opens by itself");
 
-        // Click the drive knob's envelope into shape, then turn the knob: the points must not move.
+        // Click the drive knob's envelope into shape, then turn the knob: neither the points nor the picture move.
         const auto layer = [&] { return p->getPatch()->layers[0]; };
         const auto drive = [&] { return layer().effects[0].params[distP::drive]; };
         p->edit ([] (Patch& patch) { patch.layers[0].effects[0].params[distP::drive].env = {}; });
@@ -699,30 +765,79 @@ namespace
         wave.mouseUp (mouse (wave, to, at));
         const auto& def = defOf (ModuleType::distortion).params[distP::drive];
         const auto drawn = drive().env;
-        expect (drawn.points.size() == 3 && std::abs (drawn.points[1].ms - 120.0f) < 0.6f
-                    && std::abs (def.toNorm (drive().value) + drawn.points[1].offset - 0.6f) < 0.01f,
+        expect (drawn.points.size() == 3 && std::abs (drawn.points[1].ms - 120.0f) < 0.6f && std::abs (drawn.points[1].offset - 0.6f) < 0.01f,
                 "clicking the waveform draws a point where the mouse is (" + juce::String (drawn.points[1].ms, 2) + " ms)");
+        expect (std::abs (def.rangeToUnits (drawn.range) - 24.0f) < 0.01f, "a new envelope reaches 24 dB either way");
+        const auto before = wave.pointPosition (drawn.points[1].ms, drawn.points[1].offset);
         view.state().change ({ layer().effects[0].id, distP::drive }, [] (Param& q) { q.value = 48.0f; });
         settle();
-        expect (drive().env == drawn, "turning the knob to full leaves the drawing alone");
-        saveSnapshot (*editor, folder.getChildFile ("hitstack-limit.png"));
+        expect (drive().env == drawn && wave.pointPosition (drawn.points[1].ms, drawn.points[1].offset) == before,
+                "turning the knob to full leaves the drawing and its place on screen alone");
         p->undo();
         expect (drive().env == drawn && drive().value == def.def, "undo takes back the knob only");
         settle();
-        const auto point = wave.pointPosition (drawn.points[1].ms, def.toNorm (drive().value) + drawn.points[1].offset);
+        const auto point = wave.pointPosition (drawn.points[1].ms, drawn.points[1].offset);
         wave.mouseDown (mouse (wave, point, point, juce::ModifierKeys::rightButtonModifier));
         expect (drive().env.points.size() == 2, "right-click removes a point");
         p->undo();
 
+        // The strip: fades, trim. The second layer has a flat pitch, so its times are the file's own.
+        view.state().selectLayer (1);
+        settle();
+        using Handle = WaveEditor::Handle;
+        const auto second1 = [&] { return p->getPatch()->layers[1].source; };
+        const auto pull = [&] (Handle h, float dx, float dy, int button = juce::ModifierKeys::leftButtonModifier)
+        {
+            const auto from = wave.handlePosition (h), end = from + juce::Point<float> (dx, dy);
+            wave.mouseDown (mouse (wave, from, from, button));
+            wave.mouseDrag (mouse (wave, end, from, button));
+            wave.mouseUp (mouse (wave, end, from, button));
+            settle();
+        };
+        const float oneMs = wave.pointPosition (1.0, 0.0f).x - wave.pointPosition (0.0, 0.0f).x;
+        pull (Handle::fadeIn, oneMs * 30.0f, 0.0f);
+        expect (std::abs (second1().params[sampleP::fadeIn].value - 30.0f) < 7.0f, "the left square pulls out a fade in (" + juce::String (second1().params[sampleP::fadeIn].value, 1) + " ms)");
+        pull (Handle::fadeOut, oneMs * -50.0f, 0.0f);
+        expect (std::abs (second1().params[sampleP::fadeOut].value - 50.0f) < 7.0f, "the right one a fade out (" + juce::String (second1().params[sampleP::fadeOut].value, 1) + " ms)");
+        pull (Handle::fadeOut, 0.0f, 40.0f, juce::ModifierKeys::rightButtonModifier);
+        expect (second1().params[sampleP::fadeOutCurve].value > 0.3f, "right-dragging a square bends its fade");
+        const auto endBefore = wave.handlePosition (Handle::end);
+        pull (Handle::start, oneMs * 40.0f, 0.0f);
+        expect (std::abs (second1().params[sampleP::start].value - 20.0f) < 1.0f && std::abs (wave.handlePosition (Handle::end).x - endBefore.x) < 1.5f,
+                "the start bracket trims, and the file stays still under it (" + juce::String (second1().params[sampleP::start].value, 1) + " %)");
+        saveSnapshot (*editor, folder.getChildFile ("hitstack-trim.png"));
+        for (int i = 0; i < 4; ++i)
+            p->undo();
+        view.state().selectLayer (0);
+        settle();
+
+        // Draw...: the big display becomes the distortion's curve.
+        const auto shaper = layer().effects[2].id;
+        view.state().draw (shaper);
+        settle();
+        const auto pointsBefore = layer().effects[2].shape.size();
+        const auto curveAt = wave.curvePosition (0.6f, 0.2f);
+        wave.mouseDown (mouse (wave, curveAt, curveAt));
+        wave.mouseUp (mouse (wave, curveAt, curveAt));
+        const auto shape = layer().effects[2].shape;
+        expect (shape.size() == pointsBefore + 1 && std::any_of (shape.begin(), shape.end(), [] (auto& q) { return std::abs (q.x - 0.6f) < 0.01f && std::abs (q.y - 0.2f) < 0.01f; }),
+                "drawing the shaper's curve in the big display");
+        settle();
+        saveSnapshot (*editor, folder.getChildFile ("hitstack-draw.png"));
+        view.state().draw (0);
+
         p->edit ([] (Patch& patch)
         {
             auto& q = patch.layers[0].effects[0].params[distP::drive];
-            q.env.points = { { 0.0f, 0.05f, -0.5f }, { 45.0f, 0.45f, 0.4f }, { 140.0f, 0.15f }, { 260.0f, -0.2f } };
+            q.env.points = { { 0.0f, 0.05f, -0.5f }, { 45.0f, 0.7f, 0.4f }, { 140.0f, 0.15f }, { 260.0f, -0.5f } };
+            q.env.range = 0.5f;
             q.mod[sourceVelocity] = 0.2f;
             q.mod[0] = -0.1f;
             patch.macroNames[0] = "Punch";
             patch.layers[0].effects[0].params[distP::mix].mod[0] = 0.3f;
         });
+        view.state().select ({ p->getPatch()->layers[0].effects[0].id, distP::drive });
+        p->apvts.getParameter ("macro1")->setValueNotifyingHost (0.35f);
         settle();
         saveSnapshot (*editor, folder.getChildFile ("hitstack-layer1.png"));
         view.state().selectLayer (1);
@@ -747,7 +862,19 @@ namespace
         expect (layer().effects[0].id == second && layer().effects[1].id == first, "dragging a block's header changes the order");
         p->edit ([] (Patch& patch) { patch.layers.clear(); });
         settle();
+        saveSnapshot (*editor, folder.getChildFile ("hitstack-nolayers.png"));
         expect (view.state().layer == -1, "removing every layer leaves the editor usable");
+        p->undo();
+        settle();
+        p->edit ([] (Patch& patch)
+        {
+            for (int t : { 3, 4, 5, 6, 7, 1 })
+                patch.addEffect (0, 99, (ModuleType) t);
+            for (int i = 0; i < 4; ++i)
+                patch.addLayer (kick());
+        });
+        settle();
+        saveSnapshot (*editor, folder.getChildFile ("hitstack-full.png"));
         p->undo();
         settle();
         editor->setSize (HitStackMainView::baseWidth * 6 / 10, HitStackMainView::baseHeight * 6 / 10);

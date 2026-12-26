@@ -4,10 +4,10 @@
 #include "WaveEditor.h"
 
 // Everything is laid out at a fixed base size and scaled as a whole when the window resizes.
-class HitStackMainView : public juce::Component, private juce::Timer
+class HitStackMainView : public juce::Component, public juce::DragAndDropContainer, private juce::Timer
 {
 public:
-    static constexpr int baseWidth = 1360, baseHeight = 800;
+    static constexpr int baseWidth = 1360, baseHeight = 820;
 
     HitStackMainView (HitStackProcessor&, klaud::LookAndFeel&);
     ~HitStackMainView() override;
@@ -33,18 +33,19 @@ private:
     LookAndFeelSetter lookAndFeelSetter;
     HitStackProcessor& processor;
     hs::ui::UiState ui;
-    juce::TextButton play { "Play" }, undo { "Undo" }, redo { "Redo" };
+    juce::TextButton play { "Play" }, undo { "Undo" }, redo { "Redo" }, playback { "Playback" };
     juce::ComboBox root;
+    hs::ui::EditBar bar;
     hs::ui::WaveEditor wave;
-    hs::ui::EnvelopeBar bar;
     hs::ui::ChainView chain;
     std::vector<std::unique_ptr<hs::ui::LayerStrip>> strips;
-    hs::ui::MacroPanel macros;
+    std::vector<std::unique_ptr<hs::ui::SourceTile>> sources;
 
-    int seenPatch = -1, seenSelection = -1, seenLayer = -2, seenPreview = -1, seenLayers = 0;
+    int seenPatch = -1, seenSelection = -1, seenLayer = -2, seenPreview = -1, seenLayers = 0, seenRows = 1, laidOutLayers = 0;
+    float seenOut = 1000.0f;
     hs::HitKey seenHit;
     juce::String status;
-    juce::TooltipWindow tooltips { this, 700 };
+    juce::TooltipWindow tooltips { this, 800 };
 };
 
 class HitStackEditor : public juce::AudioProcessorEditor
@@ -57,6 +58,7 @@ public:
 
 private:
     HitStackProcessor& hitStack;
+    juce::SharedResourcePointer<hs::ui::InterLook> font;   // before anything that measures text
     klaud::LookAndFeel lookAndFeel { hs::ui::palette() };
     HitStackMainView view;
 
