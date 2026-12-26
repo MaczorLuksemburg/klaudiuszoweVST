@@ -304,6 +304,9 @@ AI-made VST plugins for testing and fun.
 - Files up to 12 MB are saved inside the project; bigger ones by path only. Samples are cut at 60 s, hits at 20 s.
 - `HitStack_Tests`: `--bench` (CPU live vs stored), `--gui-only` / `--snapshot <dir>` (editor tests and PNGs). Measured on
   a two-core cloud VM: a patch with every block takes about 5-6 % of a core live, under 0.02 % stored.
+- Prototyping: every push to `hitstack` runs `.github/workflows/hitstack-quick.yml` (Windows VST3 only, no LTO, compiled
+  JUCE cached) and puts the result in the draft release `hitstack-dev` (visible to the owner only; never publish it).
+  Run `HitStack_Tests` before pushing: the quick build has no tests. `build.yml` (all systems) only before a release.
 
 ## Targets
 - Systems: Windows, macOS, Linux. DAWs: Logic Pro, Cubase, FL Studio, Ableton Live, Reaper.

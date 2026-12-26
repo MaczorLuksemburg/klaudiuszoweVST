@@ -1,0 +1,80 @@
+name: HitStack quick build
+
+# Prototyping only: HitStack's VST3 for Windows and nothing else, in minutes instead of the whole pack on three
+# systems (build.yml does that before a release). Runs when HitStack changes on its own branch.
+on:
+  push:
+    branches: [hitstack]
+    paths:
+      - 'plugins/HitStack/**'
+      - 'shared/**'
+      - '.github/workflows/hitstack-quick.yml'
+  workflow_dispatch:
+
+# A newer push makes an unfinished build pointless.
+concurrency:
+  group: hitstack-quick
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      # Compiled JUCE files are kept between runs, so usually only HitStack's own sources are compiled.
+      - uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          variant: sccache
+          key: hitstack-windows
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure
+        shell: bash
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DKLAUD_ONLY=HitStack -DKLAUD_LTO=OFF -DKLAUD_BUILD_TESTS=OFF \
+            -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+
+      - name: Build
+        run: cmake --build build --target HitStack_VST3
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HitStack-Windows
+          path: build/plugins/HitStack/HitStack_artefacts/Release/VST3/
+          retention-days: 14
+
+  # Keeps the newest build as the only file of a draft release. Drafts are visible to the repo's owner only and never
+  # count as the latest release. A job of its own, so only GitHub's own tools run with write access.
+  deliver:
+    name: Draft release
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: HitStack-Windows
+          path: build
+
+      - name: Upload
+        run: |
+          cd build
+          echo "$GITHUB_SHA" > commit.txt
+          zip -qr HitStack-Windows.zip HitStack.vst3 commit.txt
+          gh release view hitstack-dev > /dev/null 2>&1 \
+            || gh release create hitstack-dev --draft --prerelease --title "HitStack prototype (not a release)" \
+                 --notes "Newest quick build of the hitstack branch, for testing. Don't publish."
+          gh release upload hitstack-dev HitStack-Windows.zip --clobber

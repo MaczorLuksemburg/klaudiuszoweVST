@@ -42,12 +42,20 @@ if(KLAUD_BUILD_TESTS)
     enable_testing()
 endif()
 
-add_subdirectory(plugins/StereoScale)
-add_subdirectory(plugins/MSC)
-add_subdirectory(plugins/DynMap)
-add_subdirectory(plugins/WaveRef)
-add_subdirectory(plugins/FloorMatch)
-add_subdirectory(plugins/HitStack)
+# Prototyping: -DKLAUD_ONLY=HitStack builds one plugin and skips the rest of the pack; -DKLAUD_LTO=OFF links faster.
+set(KLAUD_ONLY "" CACHE STRING "Build only this folder of plugins/")
+option(KLAUD_LTO "Link-time optimisation (HitStack; the other plugins always use it)" ON)
 
-# Standalone apps
-add_subdirectory(apps/LavAlign)
+if(KLAUD_ONLY)
+    add_subdirectory(plugins/${KLAUD_ONLY})
+else()
+    add_subdirectory(plugins/StereoScale)
+    add_subdirectory(plugins/MSC)
+    add_subdirectory(plugins/DynMap)
+    add_subdirectory(plugins/WaveRef)
+    add_subdirectory(plugins/FloorMatch)
+    add_subdirectory(plugins/HitStack)
+
+    # Standalone apps
+    add_subdirectory(apps/LavAlign)
+endif()
