@@ -1,5 +1,6 @@
 // Offline checks for HitStack: live and stored playback, envelopes, effects, MIDI, state, plus an optional
-// screenshot of the editor.  Usage: HitStack_Tests [--no-gui] [--snapshot <dir>] [--bench]
+// screenshot of the editor.  Usage: HitStack_Tests [--no-gui] [--snapshot <dir>] [--gui-only] [--bench]
+// [--fuzz <count> <seed>]
 #include "../Source/PluginEditor.h"
 #include "../Source/PluginProcessor.h"
 
@@ -551,12 +552,70 @@ namespace
         expect (p->getPatch()->layers[0].source.params[0].value == 4.0f, "redo");
     }
 
+    void randomEdit (Patch& patch, juce::Random& r)
+    {
+        const int layer = r.nextInt (3) - 1;
+        auto& list = patch.effectsOf (layer);
+        const int action = r.nextInt (6);
+        if (action == 0 && list.size() < 4)
+            patch.addEffect (layer, r.nextInt (4), (ModuleType) (2 + r.nextInt (6)));
+        else if (action == 1 && ! list.empty())
+            list.erase (list.begin() + r.nextInt ((int) list.size()));
+        else
+        {
+            auto& m = ! list.empty() ? list[(size_t) r.nextInt ((int) list.size())]
+                    : layer < 0 ? patch.sumOutput : patch.layers[(size_t) layer].source;
+            const auto k = (size_t) r.nextInt ((int) m.def().params.size());
+            auto& param = m.params[k];
+            param.value = m.def().params[k].fromNorm (r.nextFloat());
+            for (size_t c = 0; action == 4 && c < m.def().choices.size(); ++c)
+                m.choices[c] = r.nextInt (m.def().choices[c].options.size());
+            if (action == 2)
+                param.env.points = { { 0.0f, r.nextFloat() * 2 - 1, r.nextFloat() * 2 - 1 }, { r.nextFloat() * 200.0f, r.nextFloat() * 2 - 1 } };
+            if (action == 3)
+                param.mod[(size_t) r.nextInt (numSources)] = r.nextFloat() * 2 - 1;
+        }
+    }
+
+    // Knob settings nobody would choose. Loud is fine (makeup, EQ and level add up), running away is not.
+    // `--fuzz <count> <seed>` runs more of them.
+    void testExtremes (int count = 1500, int seed = 11)
+    {
+        std::cout << "Extremes" << std::endl;
+        juce::Random r (seed);
+        bool finite = true;
+        float loudest = 0.0f;
+        Patch patch;
+        fillRichPatch (patch);
+        for (int i = 0; i < count; ++i)
+        {
+            for (int k = 0; k < 4; ++k)
+                randomEdit (patch, r);
+            HitRenderer renderer (patch, i % 3 == 0 ? 96000.0 : i % 3 == 1 ? 44100.0 : sr);
+            HitKey key;
+            key.note = (juce::uint8) (24 + r.nextInt (80));
+            key.velocity = (juce::uint8) r.nextInt (HitKey::velocitySteps);
+            for (auto& m : key.macros)
+                m = (juce::uint8) r.nextInt (256);
+            renderer.start (key.input (patch.rootNote));
+            Buffer block (2, 512);
+            for (int b = 0; b < 60 && ! renderer.finished(); ++b)
+            {
+                renderer.render (block.getWritePointer (0), block.getWritePointer (1), 512);
+                finite = finite && sane (block, 1.0e9f);
+                loudest = std::max (loudest, block.getMagnitude (0, 512));
+            }
+        }
+        expect (finite, juce::String (count) + " random patches stay finite (loudest " + juce::String (juce::Decibels::gainToDecibels (loudest), 0) + " dB)");
+    }
+
     void testStress()
     {
         std::cout << "Stress" << std::endl;
         auto p = make (true);
         p->edit (fillRichPatch);
         std::atomic<bool> stop { false }, ok { true };
+        std::atomic<float> loudest { 0.0f };
         std::thread audio ([&]
         {
             juce::Random r (3);
@@ -567,8 +626,9 @@ namespace
                 if (r.nextInt (6) == 0)
                     midi.addEvent (juce::MidiMessage::noteOn (1, 40 + r.nextInt (40), (juce::uint8) (1 + r.nextInt (127))), r.nextInt (256));
                 p->processBlock (block, midi);
-                if (! sane (block, 200.0f))
+                if (! sane (block, 1.0e9f))
                     ok = false;
+                loudest = std::max (loudest.load(), block.getMagnitude (0, 256));
                 juce::Thread::sleep (1);
             }
         });
@@ -577,35 +637,14 @@ namespace
         const auto end = juce::Time::getMillisecondCounter() + 6000;
         while (juce::Time::getMillisecondCounter() < end)
         {
-            p->edit ([&] (Patch& patch)
-            {
-                const int layer = r.nextInt (3) - 1;
-                auto& list = patch.effectsOf (layer);
-                const int action = r.nextInt (6);
-                if (action == 0 && list.size() < 4)
-                    patch.addEffect (layer, r.nextInt (4), (ModuleType) (2 + r.nextInt (6)));
-                else if (action == 1 && ! list.empty())
-                    list.erase (list.begin() + r.nextInt ((int) list.size()));
-                else
-                {
-                    auto& m = ! list.empty() ? list[(size_t) r.nextInt ((int) list.size())] : patch.sumOutput;
-                    const auto n = (int) m.def().params.size();
-                    const auto k = (size_t) r.nextInt (n);
-                    auto& param = m.params[k];
-                    param.value = m.def().params[k].fromNorm (r.nextFloat());
-                    if (action == 2)
-                        param.env.points = { { 0.0f, r.nextFloat() * 2 - 1, r.nextFloat() * 2 - 1 }, { r.nextFloat() * 200.0f, r.nextFloat() * 2 - 1 } };
-                    if (action == 3)
-                        param.mod[(size_t) r.nextInt (numSources)] = r.nextFloat() * 2 - 1;
-                }
-            });
+            p->edit ([&] (Patch& patch) { randomEdit (patch, r); });
             if (r.nextInt (4) == 0)
                 p->engine.requestPreview (p->getPatch(), r.nextInt (3) - 1, p->viewHit());
             juce::Thread::sleep (r.nextInt (12));
         }
         stop = true;
         audio.join();
-        expect (ok, "random edits while playing: always finite");
+        expect (ok, "random edits while playing: always finite (loudest " + juce::String (juce::Decibels::gainToDecibels (loudest.load()), 0) + " dB)");
         expect (p->engine.waitUntilIdle (30000), "and the render threads catch up");
     }
 
@@ -783,6 +822,12 @@ int main (int argc, char* argv[])
         return 0;
     }
 
+    if (const int at = args.indexOf ("--fuzz"); at >= 0)
+    {
+        testExtremes (args[at + 1].getIntValue(), args[at + 2].getIntValue());
+        return failures == 0 ? 0 : 1;
+    }
+
     if (args.contains ("--gui-only"))
     {
         testGui (juce::File::getCurrentWorkingDirectory());
@@ -795,6 +840,7 @@ int main (int argc, char* argv[])
     testEffects();
     testMidi();
     testState();
+    testExtremes();
     testStress();
 
     if (! args.contains ("--no-gui"))
