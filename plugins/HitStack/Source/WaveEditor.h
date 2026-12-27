@@ -18,6 +18,9 @@ namespace hs::ui
         void setView (int v) { view = v; repaint(); }
         void fitSoon() { fitPending = true; }
         void fit();
+        bool deleteSelected();             // false = nothing was selected
+        int numSelected() const { return (int) std::count (chosen.begin(), chosen.end(), true); }
+        double viewStartMs() const { return viewStart; }
 
         void paint (juce::Graphics&) override;
         void mouseDown (const juce::MouseEvent&) override;
@@ -40,7 +43,7 @@ namespace hs::ui
         juce::Point<float> curvePosition (float x, float y) const { return { curveX (x), curveY (y) }; }
 
     private:
-        enum class Drag { none, point, bend, delay, handle, handleBend, curvePoint };
+        enum class Drag { none, point, bend, delay, handle, handleBend, curvePoint, pan, marquee, group };
         static constexpr float inset = 10.0f, stripHeight = 18.0f, axisHeight = 17.0f;
 
         juce::Rectangle<float> whole() const { return getLocalBounds().toFloat().withTrimmedTop (stripHeight).withTrimmedBottom (axisHeight); }
@@ -83,6 +86,16 @@ namespace hs::ui
         void drawEnvelope (juce::Graphics&);
         void drawCurve (juce::Graphics&);
 
+        // Points of the envelope, or of the curve while drawing one, in the same terms: right-dragging a frame around
+        // some of them selects them, and from then on they move together.
+        std::vector<juce::Point<float>> pointsOnScreen() const;
+        std::vector<juce::Point<float>> pointValues() const;      // ms and offset, or x and y
+        void setPointValues (const std::vector<juce::Point<float>>&);
+        void removePoints (const std::vector<bool>&);
+        bool isChosen (int i) const { return i >= 0 && i < (int) chosen.size() && chosen[(size_t) i]; }
+        void dragGroup (const juce::MouseEvent&);
+        void drawMarquee (juce::Graphics&);
+
         void editCurve (const std::function<void (std::vector<ShapePoint>&)>&, const juce::String& gesture);
 
         UiState& ui;
@@ -99,5 +112,11 @@ namespace hs::ui
         float dragStartValue = 0.0f;
         double dragViewStart = 0.0;
         bool moved = false;
+
+        std::vector<bool> chosen;              // selected points, by index
+        ParamRef chosenOf;
+        juce::uint32 chosenDrawing = 0;
+        std::vector<juce::Point<float>> groupStart;
+        juce::Point<float> marqueeFrom, marqueeTo;
     };
 }

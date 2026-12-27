@@ -61,6 +61,9 @@ namespace hs::ui
         void setPreview (PreviewPtr);
         int selectionSerial() const { return serial; }
 
+        // The control a tile is being held over. One for the whole editor: a fast mouse can skip a control's exit message.
+        const void* dropTarget = nullptr;
+
         const Module* module (juce::uint32 id) const { return processor.getPatch()->find (id); }
         void change (ParamRef, const std::function<void (Param&)>&, const juce::String& gesture = {});
         void setChoice (juce::uint32 module, int choice, int value);
@@ -101,12 +104,13 @@ namespace hs::ui
         void mouseExit (const juce::MouseEvent&) override  { repaint(); }
 
         bool isInterestedInDragSource (const SourceDetails& d) override { return sourceOf (d.description) >= 0; }
-        void itemDragEnter (const SourceDetails&) override { dropping = true; repaint(); }
-        void itemDragExit (const SourceDetails&) override  { dropping = false; repaint(); }
+        void itemDragEnter (const SourceDetails&) override { ui.dropTarget = this; repaint(); }
+        void itemDragExit (const SourceDetails&) override  { if (isDropTarget()) ui.dropTarget = nullptr; repaint(); }
         void itemDropped (const SourceDetails&) override;
 
     protected:
         bool isSelected() const { return ui.selected == ref && ui.drawing == 0; }
+        bool isDropTarget() const { return ui.dropTarget == this; }
         float modulation() const;              // sum of all amounts, in knob travel
         void typeValue();
         void showMenu();
@@ -115,7 +119,7 @@ namespace hs::ui
         ParamRef ref;
         const ParamDef& def;
         Param param;
-        bool dragging = false, dropping = false;
+        bool dragging = false;
         float dragNorm = 0.0f;
         juce::Point<float> lastDrag;
         std::unique_ptr<juce::TextEditor> editor;

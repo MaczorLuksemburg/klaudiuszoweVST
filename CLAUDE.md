@@ -290,6 +290,8 @@ AI-made VST plugins for testing and fun.
 - `HitKey` = what a hit depends on (note, velocity in 32 steps, 4 macros in 256, tempo). `PatchUsage::reduce` drops what
   the patch doesn't use, so hits share renders. Velocity > Level, output, Gate
   release and Mono are applied after the render and cost nothing.
+- Where the note or the velocity changes the sound (Notes = Follow counts), a hit is rendered only once it has come back
+  a second time (`timesHeard` / `repeatsNeeded`): loops get cheap, humanised or melodic one-offs just play live.
 - Moving macros (automation or a hand): while a used macro moves, and 0.4 s after, new hits play live and nothing is
   looked up or rendered ahead; sounding hits follow it (10 ms glide, `Voice::moved`, never stored). A hit playing from its
   render gets a live renderer first: a render thread runs one up to a bit past the voice (`Handover`), and the voice
@@ -323,6 +325,11 @@ AI-made VST plugins for testing and fun.
   sits between the waveform and the blocks, near what it edits. Drawn curves take the left part of the big display, with the
   waveform still following next to them (`UiState::drawing`),
   opened by "Draw..." in the block's menu; reuse that for any control that needs a curve.
+- Waveform mouse: left click/drag = points, right click removes, right-drag frames a selection that then moves as a group
+  (also on drawn curves; Delete removes it), middle-drag pans, wheel zooms, Ctrl-drag = start delay, Alt-drag bends.
+- `HitStack_Tests --window <seconds>` opens the real editor with sound running and prints every patch change: drive it with
+  xdotool (needs Xvfb and a window manager such as openbox) to test what synthetic mouse events miss. That is how dropping
+  modulation tiles was found to work for Macro 1 only.
 - Font: Inter (OFL, `Fonts/`), set as the default look's typeface by `InterLook`. JUCE's default on Windows is Verdana.
 - Hosts need a fixed parameter list, so automation goes through the 4 macros; velocity and pitch (the
   played note) are assigned the same way: drag a tile onto a control, or right-click it.

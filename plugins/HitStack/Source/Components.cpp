@@ -44,12 +44,15 @@ namespace hs::ui
         return juce::LookAndFeel_V4::getTypefaceForFont (f);
     }
 
-    juce::var dragOf (int source) { return "hitstack-source-" + juce::String (source); }
+    // No minus sign before the number: getTrailingIntValue() would read it as negative.
+    static const juce::String dragPrefix ("hitstack source ");
+    juce::var dragOf (int source) { return dragPrefix + juce::String (source); }
 
     int sourceOf (const juce::var& dragged)
     {
         const auto s = dragged.toString();
-        return s.startsWith ("hitstack-source-") ? s.getTrailingIntValue() : -1;
+        const int source = s.startsWith (dragPrefix) ? s.substring (dragPrefix.length()).getIntValue() : -1;
+        return source < numSources ? source : -1;
     }
 
     //==============================================================================
@@ -271,7 +274,7 @@ namespace hs::ui
 
     void ParamControl::itemDropped (const SourceDetails& d)
     {
-        dropping = false;
+        ui.dropTarget = nullptr;
         ui.assign (ref, sourceOf (d.description));
         repaint();
     }
@@ -355,9 +358,9 @@ namespace hs::ui
     {
         const auto r = getLocalBounds().toFloat();
         const bool lit = isMouseOver() || dragging;
-        if (isSelected() || dropping)
+        if (isSelected() || isDropTarget())
         {
-            g.setColour ((dropping ? colours::mod : colours::edit).withAlpha (0.18f));
+            g.setColour ((isDropTarget() ? colours::mod : colours::edit).withAlpha (0.18f));
             g.fillRoundedRectangle (r, 6.0f);
         }
 
@@ -398,7 +401,7 @@ namespace hs::ui
     {
         const auto r = getLocalBounds().toFloat();
         paintField (g, r, def.name, def.text (param.value),
-                    dropping ? colours::mod : isSelected() ? colours::edit : juce::Colour(), isMouseOver() || dragging);
+                    isDropTarget() ? colours::mod : isSelected() ? colours::edit : juce::Colour(), isMouseOver() || dragging);
         if (! param.env.points.empty())
         {
             g.setColour (colours::edit.withAlpha (param.env.on ? 1.0f : 0.4f));
@@ -878,7 +881,7 @@ namespace hs::ui
 
     SourceTile::SourceTile (UiState& s, int src) : ui (s), source (src)
     {
-        setTooltip (juce::String (source < numMacros ? "Automate the knob from the DAW; it is read at the start of each hit. "
+        setTooltip (juce::String (source < numMacros ? "Automate the knob from the DAW; hits follow it while they sound. "
                                  : source == sourceVelocity ? "How hard the note is played. " : "The played note, up to two octaves either side of the root. ")
                     + "Drag the title onto a control to assign it" + (source < numMacros ? ", double-click it to rename" : ""));
         setMouseCursor (juce::MouseCursor::DraggingHandCursor);
@@ -986,7 +989,7 @@ namespace hs::ui
             g.setFont (klaud::font (13.0f, true));
             g.drawFittedText (ui.nameOf (source), 4, 0, 82, 24, juce::Justification::centred, 1, 0.75f);
         }
-        container->startDragging (dragOf (source), this, juce::ScaledImage (image, 2.0), true);
+        container->startDragging (dragOf (source), this, juce::ScaledImage (image, 2.0), false);   // inside the editor, whatever the host does with windows
     }
 
     void SourceTile::mouseDoubleClick (const juce::MouseEvent& e)

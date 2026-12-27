@@ -22,6 +22,11 @@ public:
     hs::ui::ChainView& chainView() { return chain; }
 
 private:
+    void dragOperationEnded (const juce::DragAndDropTarget::SourceDetails&) override
+    {
+        ui.dropTarget = nullptr;
+        chain.repaint();
+    }
     void timerCallback() override { update(); }
 
     // Declared first so the look and feel is in place before any child component is built.

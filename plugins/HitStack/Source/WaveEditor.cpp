@@ -28,8 +28,18 @@ namespace hs::ui
         patch = ui.processor.getPatch();
         delayMs = ui.layerDelayMs();
         measureSpeed();
-        setTooltip (drawn() != nullptr ? "Click: add a point. Drag: move it. Right-click: remove it"
-                                       : "Click: add a point. Drag: move it (Shift snaps). Right-click: remove it. Alt-drag: bend the line. Ctrl-drag: start delay");
+        setTooltip (drawn() != nullptr ? "Click: add a point. Drag: move it. Right-click: remove it. Right-drag: select several to move together"
+                                       : "Click: add a point. Drag: move it (Shift snaps). Right-click: remove it. Right-drag: select several to move together. "
+                                         "Alt-drag: bend the line. Ctrl-drag: start delay. Middle-drag: move the view");
+        // A selection belongs to the points it was made on.
+        if (! (chosenOf == ui.selected) || chosenDrawing != ui.drawing || chosen.size() != pointValues().size())
+        {
+            chosenOf = ui.selected;
+            chosenDrawing = ui.drawing;
+            chosen.assign (pointValues().size(), false);
+            if (drag == Drag::group || drag == Drag::marquee)
+                drag = Drag::none;
+        }
         repaint();
     }
 
@@ -314,6 +324,8 @@ namespace hs::ui
 
         if (drawn() == nullptr)
             drawStrip (g);
+        if (drag == Drag::marquee)
+            drawMarquee (g);
         if (dropping)
         {
             g.setColour (colours::wave);
@@ -493,8 +505,13 @@ namespace hs::ui
         {
             const auto& q = env.points[(size_t) i];
             const auto centre = juce::Point<float> (xOf (delayMs + q.ms), yOf (q.offset));
-            const bool lit = i == hover || (drag == Drag::point && i == dragIndex);
+            const bool lit = i == hover || ((drag == Drag::point || drag == Drag::group) && i == dragIndex);
             const float size = lit ? 13.0f : 10.0f;
+            if (isChosen (i))
+            {
+                g.setColour (palette().text);
+                g.fillEllipse (juce::Rectangle<float> (size + 7.0f, size + 7.0f).withCentre (centre));
+            }
             g.setColour (colours::plot);
             g.fillEllipse (juce::Rectangle<float> (size + 3.0f, size + 3.0f).withCentre (centre));
             g.setColour (colours::edit.withAlpha (alpha));
@@ -547,7 +564,16 @@ namespace hs::ui
         for (int i = 0; i < (int) shape.size(); ++i)
         {
             const float size = i == hover || i == dragIndex ? 13.0f : 10.0f;
-            g.fillEllipse (juce::Rectangle<float> (size, size).withCentre ({ curveX (shape[(size_t) i].x), curveY (shape[(size_t) i].y) }));
+            const juce::Point<float> centre { curveX (shape[(size_t) i].x), curveY (shape[(size_t) i].y) };
+            if (isChosen (i))
+            {
+                g.setColour (palette().text);
+                g.fillEllipse (juce::Rectangle<float> (size + 7.0f, size + 7.0f).withCentre (centre));
+                g.setColour (colours::plot);
+                g.fillEllipse (juce::Rectangle<float> (size + 3.0f, size + 3.0f).withCentre (centre));
+            }
+            g.setColour (colours::edit);
+            g.fillEllipse (juce::Rectangle<float> (size, size).withCentre (centre));
         }
         g.setColour (palette().textDim);
         g.setFont (klaud::font (12.0f));
@@ -592,6 +618,135 @@ namespace hs::ui
         refresh();
     }
 
+    //==============================================================================
+    std::vector<juce::Point<float>> WaveEditor::pointValues() const
+    {
+        std::vector<juce::Point<float>> v;
+        if (const auto* m = drawn())
+            for (auto& q : m->shape)
+                v.emplace_back (q.x, q.y);
+        else if (const auto* p = param(); p != nullptr && def() != nullptr && def()->envelope)
+            for (auto& q : p->env.points)
+                v.emplace_back (q.ms, q.offset);
+        return v;
+    }
+
+    std::vector<juce::Point<float>> WaveEditor::pointsOnScreen() const
+    {
+        auto v = pointValues();
+        for (auto& q : v)
+            q = drawn() != nullptr ? juce::Point<float> (curveX (q.x), curveY (q.y)) : juce::Point<float> (xOf (delayMs + q.x), yOf (q.y));
+        return v;
+    }
+
+    void WaveEditor::setPointValues (const std::vector<juce::Point<float>>& v)
+    {
+        if (drawn() != nullptr)
+            editCurve ([&] (auto& s)
+            {
+                for (size_t i = 0; i < std::min (s.size(), v.size()); ++i)
+                    s[i] = { v[i].x, v[i].y };
+            }, "points");
+        else
+            ui.change (ui.selected, [&] (Param& q)
+            {
+                for (size_t i = 0; i < std::min (q.env.points.size(), v.size()); ++i)
+                {
+                    q.env.points[i].ms = v[i].x;
+                    q.env.points[i].offset = v[i].y;
+                }
+            }, "points");
+        refresh();
+    }
+
+    void WaveEditor::removePoints (const std::vector<bool>& which)
+    {
+        const auto removeFrom = [&] (auto& list)
+        {
+            for (size_t i = list.size(); i-- > 0;)
+                if (i < which.size() && which[i])
+                    list.erase (list.begin() + (int) i);
+        };
+        if (const auto* m = drawn())
+        {
+            if ((int) m->shape.size() - (int) std::count (which.begin(), which.end(), true) >= 2)   // a curve needs two
+                editCurve (removeFrom, {});
+        }
+        else
+            ui.change (ui.selected, [&] (Param& q)
+            {
+                removeFrom (q.env.points);
+                if (q.env.points.empty())
+                    q.env = {};
+            });
+        hover = -1;
+        refresh();
+    }
+
+    bool WaveEditor::deleteSelected()
+    {
+        if (numSelected() == 0)
+            return false;
+        removePoints (chosen);
+        return true;
+    }
+
+    // Every selected point moves by the same amount, as far as the edges and the points left out allow.
+    void WaveEditor::dragGroup (const juce::MouseEvent& e)
+    {
+        if (dragIndex < 0 || dragIndex >= (int) groupStart.size() || chosen.size() != groupStart.size())
+            return;
+        const bool curve = drawn() != nullptr;
+        const auto grabbed = groupStart[(size_t) dragIndex];
+        const float unbounded = std::numeric_limits<float>::max(), bottom = curve ? 0.0f : -1.0f;
+        float dx, dy;
+        if (curve)
+        {
+            const auto r = curvePlot().reduced (inset, 12.0f);
+            dx = (float) e.getDistanceFromDragStartX() / r.getWidth();
+            dy = (float) -e.getDistanceFromDragStartY() / r.getHeight();
+        }
+        else
+        {
+            dx = (float) (msAt (e.position.x) - msAt (e.position.x - (float) e.getDistanceFromDragStartX()));
+            const float to = grabbed.y + offsetAt (yOf (0.0f) + (float) e.getDistanceFromDragStartY());
+            dy = snapped (juce::jlimit (-1.0f, 1.0f, to), e.mods.isShiftDown()) - grabbed.y;
+        }
+
+        float left = -unbounded, right = unbounded, down = -unbounded, up = unbounded;
+        const int n = (int) groupStart.size();
+        for (int i = 0; i < n; ++i)
+        {
+            if (! isChosen (i))
+                continue;
+            const auto q = groupStart[(size_t) i];
+            const float low = i > 0 ? (isChosen (i - 1) ? -unbounded : groupStart[(size_t) i - 1].x) : 0.0f;
+            const float high = i + 1 < n ? (isChosen (i + 1) ? unbounded : groupStart[(size_t) i + 1].x) : curve ? 1.0f : unbounded;
+            left = std::max (left, low == -unbounded ? low : low - q.x);
+            right = std::min (right, high == unbounded ? high : high - q.x);
+            down = std::max (down, bottom - q.y);
+            up = std::min (up, 1.0f - q.y);
+        }
+        dx = juce::jlimit (left, std::max (left, right), dx);
+        dy = juce::jlimit (down, std::max (down, up), dy);
+        auto next = groupStart;
+        for (int i = 0; i < n; ++i)
+            if (isChosen (i))
+                next[(size_t) i] += { dx, dy };
+        setPointValues (next);
+    }
+
+    void WaveEditor::drawMarquee (juce::Graphics& g)
+    {
+        if (! moved)
+            return;
+        const auto box = juce::Rectangle<float> (marqueeFrom, marqueeTo).getIntersection (drawn() != nullptr ? curvePlot() : plot());
+        g.setColour (colours::edit.withAlpha (0.16f));
+        g.fillRect (box);
+        g.setColour (colours::edit);
+        g.drawRect (box, 1.0f);
+    }
+
     void WaveEditor::mouseMove (const juce::MouseEvent& e)
     {
         const int now = drawn() != nullptr ? curvePointAt (e.position) : pointAt (e.position);
@@ -623,6 +778,40 @@ namespace hs::ui
         moved = false;
         ui.processor.endGesture();
 
+        if (e.mods.isMiddleButtonDown())
+        {
+            if (! patch->layers.empty() && e.position.x >= plot().getX())
+            {
+                drag = Drag::pan;
+                dragViewStart = viewStart;
+                setMouseCursor (juce::MouseCursor::DraggingHandCursor);
+            }
+            return;
+        }
+        // Right button: a click removes a point, a drag frames several. Which one it is shows when it is let go.
+        const auto startMarquee = [&] (int hit)
+        {
+            drag = Drag::marquee;
+            dragIndex = hit;
+            marqueeFrom = marqueeTo = e.position;
+        };
+        // Left button with a selection: on one of its points it moves them all, anywhere else it lets go of them.
+        const auto usesSelection = [&] (int hit)
+        {
+            if (numSelected() == 0)
+                return false;
+            if (isChosen (hit))
+            {
+                drag = Drag::group;
+                dragIndex = hit;
+                groupStart = pointValues();
+                return true;
+            }
+            std::fill (chosen.begin(), chosen.end(), false);
+            repaint();
+            return hit < 0;
+        };
+
         if (drawn() != nullptr)
         {
             if (! curvePlot().contains (e.position))
@@ -630,11 +819,11 @@ namespace hs::ui
             const int hit = curvePointAt (e.position);
             if (e.mods.isPopupMenu())
             {
-                if (hit >= 0 && drawn()->shape.size() > 2)
-                    editCurve ([hit] (auto& s) { s.erase (s.begin() + hit); }, {});
-                hover = -1;
+                startMarquee (hit);
                 return;
             }
+            if (usesSelection (hit))
+                return;
             drag = Drag::curvePoint;
             dragIndex = hit;
             if (hit < 0)
@@ -686,15 +875,7 @@ namespace hs::ui
 
         if (e.mods.isPopupMenu())
         {
-            if (hit >= 0)
-                ui.change (ui.selected, [hit] (Param& q)
-                {
-                    q.env.points.erase (q.env.points.begin() + hit);
-                    if (q.env.points.empty())
-                        q.env = {};
-                });
-            hover = -1;
-            refresh();
+            startMarquee (hit);
             return;
         }
 
@@ -710,6 +891,9 @@ namespace hs::ui
                 }
             return;
         }
+
+        if (usesSelection (hit))
+            return;
 
         drag = Drag::point;
         if (hit >= 0)
@@ -745,6 +929,35 @@ namespace hs::ui
         switch (drag)
         {
             case Drag::none:
+                return;
+
+            case Drag::pan:
+            {
+                const double span = viewEnd - viewStart;
+                viewStart = dragViewStart - e.getDistanceFromDragStartX() * perPixel;
+                viewEnd = viewStart + span;
+                limitView();
+                repaint();
+                return;
+            }
+
+            case Drag::marquee:
+            {
+                marqueeTo = e.position;
+                if (moved)
+                {
+                    const auto box = juce::Rectangle<float> (marqueeFrom, marqueeTo).expanded (1.0f);
+                    const auto at = pointsOnScreen();
+                    chosen.assign (at.size(), false);
+                    for (size_t i = 0; i < at.size(); ++i)
+                        chosen[i] = box.contains (at[i]);
+                }
+                repaint();
+                return;
+            }
+
+            case Drag::group:
+                dragGroup (e);
                 return;
 
             case Drag::curvePoint:
@@ -829,6 +1042,21 @@ namespace hs::ui
     void WaveEditor::mouseUp (const juce::MouseEvent&)
     {
         ui.processor.endGesture();
+        if (drag == Drag::pan)
+            setMouseCursor (juce::MouseCursor::CrosshairCursor);
+        if (drag == Drag::marquee && ! moved)
+        {
+            if (dragIndex >= 0)
+            {
+                // On a selected point: all of them. On another one: that one.
+                auto which = std::vector<bool> (pointValues().size(), false);
+                if (dragIndex < (int) which.size())
+                    which[(size_t) dragIndex] = true;
+                removePoints (isChosen (dragIndex) ? chosen : which);
+            }
+            else
+                std::fill (chosen.begin(), chosen.end(), false);
+        }
         if (drag == Drag::handleBend && ! moved)
         {
             const int p = handle == Handle::fadeIn ? sampleP::fadeInCurve : sampleP::fadeOutCurve;

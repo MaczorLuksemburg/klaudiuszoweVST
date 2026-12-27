@@ -1,6 +1,6 @@
 // Offline checks for HitStack: live and stored playback, envelopes, effects, MIDI, state, plus an optional
 // screenshot of the editor.  Usage: HitStack_Tests [--no-gui] [--snapshot <dir>] [--gui-only] [--bench]
-// [--fuzz <count> <seed>]
+// [--fuzz <count> <seed>] [--window <seconds>]
 #include "../Source/PluginEditor.h"
 #include "../Source/PluginProcessor.h"
 
@@ -92,6 +92,7 @@ namespace
     {
         auto p = std::make_unique<HitStackProcessor>();
         p->engine.setBackgroundRendering (background);
+        p->engine.setRepeatsNeeded (1);
         p->prepareToPlay (sr, 512);
         return p;
     }
@@ -809,6 +810,32 @@ namespace
                                                      + juce::String (p->engine.stats().stored) + ")");
         }
         {
+            auto p = make (true);
+            p->engine.setRepeatsNeeded (2);   // as it ships
+            p->edit ([] (Patch& patch)
+            {
+                auto& l = patch.addLayer (kick());
+                l.source.choices[sampleP::keytrack] = 0;
+                l.source.params[sampleP::gain].mod[sourceVelocity] = 0.3f;
+            });
+            const auto stored = [&] { p->engine.waitUntilIdle (10000); return p->engine.stats().stored; };
+            for (int v = 4; v <= 124; v += 8)
+                play (*p, 2400, { { 0, 60, v } });
+            const int once = stored();
+            for (int i = 0; i < 2; ++i)
+                play (*p, 4800, { { 0, 60, 100 }, { 2400, 60, 60 } });
+            const int twice = stored();
+            p->edit ([] (Patch& patch) { patch.layers[0].source.params[sampleP::gain].value = -3.0f; });
+            const int edited = stored();
+            p->edit ([] (Patch& patch) { patch.layers[0].source.params[sampleP::gain].mod[sourceVelocity] = 0.0f; });
+            expect (once == 0 && twice == 2 && edited == 2 && stored() == 1,
+                    "with velocity assigned only hits that repeat are rendered (" + juce::String (once) + ", " + juce::String (twice) + ", " + juce::String (edited) + ")");
+            p->edit ([] (Patch& patch) { patch.addLayer (noise()).source.choices[sampleP::keytrack] = 0; });
+            play (*p, 24000, {});
+            play (*p, 480, { { 0, 60, 90 } });
+            expect (stored() == 1, "without, the first one is");
+        }
+        {
             auto p = make();
             p->apvts.getParameter ("vel_level")->setValueNotifyingHost (0.0f);
             p->edit ([] (Patch& patch)
@@ -1079,8 +1106,58 @@ namespace
         settle();
         const auto point = wave.pointPosition (drawn.points[1].ms, drawn.points[1].offset);
         wave.mouseDown (mouse (wave, point, point, juce::ModifierKeys::rightButtonModifier));
+        wave.mouseUp (mouse (wave, point, point, juce::ModifierKeys::rightButtonModifier));
         expect (drive().env.points.size() == 2, "right-click removes a point");
         p->undo();
+
+        // Right-drag a frame around points, then move them together.
+        const auto original = drive().env;
+        view.state().change ({ layer().effects[0].id, distP::drive }, [] (Param& q) { q.env.points = { { 0.0f, 0.1f }, { 50.0f, 0.2f, 0.3f }, { 100.0f, 0.5f }, { 150.0f, -0.2f }, { 300.0f, 0.0f } }; });
+        settle();
+        const auto gesture = [&] (juce::Point<float> from, juce::Point<float> end, int button)
+        {
+            wave.mouseDown (mouse (wave, from, from, button));
+            wave.mouseDrag (mouse (wave, (from + end) * 0.5f, from, button));
+            wave.mouseDrag (mouse (wave, end, from, button));
+            wave.mouseUp (mouse (wave, end, from, button));
+            settle();
+        };
+        gesture (wave.pointPosition (30.0, 0.9f), wave.pointPosition (170.0, -0.6f), juce::ModifierKeys::rightButtonModifier);
+        expect (wave.numSelected() == 3 && drive().env.points.size() == 5, "right-dragging a frame selects the points in it");
+        saveSnapshot (*editor, folder.getChildFile ("hitstack-selection.png"));
+        gesture (wave.pointPosition (100.0, 0.5f), wave.pointPosition (120.0, 0.3f), juce::ModifierKeys::leftButtonModifier);
+        const auto near = [] (const EnvPoint& q, float ms, float offset) { return std::abs (q.ms - ms) < 0.6f && std::abs (q.offset - offset) < 0.01f; };
+        auto e = drive().env.points;
+        expect (near (e[0], 0.0f, 0.1f) && near (e[1], 70.0f, 0.0f) && near (e[2], 120.0f, 0.3f) && near (e[3], 170.0f, -0.4f) && near (e[4], 300.0f, 0.0f)
+                && e[1].curve == 0.3f, "and dragging one moves them all by the same amount");
+        gesture (wave.pointPosition (120.0, 0.3f), wave.pointPosition (380.0, 1.0f), juce::ModifierKeys::leftButtonModifier);
+        e = drive().env.points;
+        expect (near (e[3], 300.0f, 0.3f) && near (e[2], 250.0f, 1.0f) && near (e[1], 200.0f, 0.7f), "as a group they stop at the next point and at the top, keeping their shape");
+        p->undo();
+        settle();
+        expect (near (drive().env.points[2], 120.0f, 0.3f) && wave.numSelected() == 3, "which is one undo step");
+        const auto nothing = wave.pointPosition (230.0, 0.8f);
+        gesture (nothing, nothing, juce::ModifierKeys::leftButtonModifier);
+        expect (wave.numSelected() == 0 && drive().env.points.size() == 5, "a click elsewhere lets go of them and adds nothing");
+        gesture (wave.pointPosition (30.0, 0.9f), wave.pointPosition (180.0, -0.8f), juce::ModifierKeys::rightButtonModifier);
+        expect (wave.deleteSelected() && drive().env.points.size() == 2 && ! wave.deleteSelected(), "Delete removes the selected ones");
+        view.state().change ({ layer().effects[0].id, distP::drive }, [&] (Param& q) { q.env = original; });
+        settle();
+
+        const auto zoomAt = wave.pointPosition (100.0, 0.0f);
+        juce::MouseWheelDetails wheel { 0.0f, 1.0f, false, false, false };
+        wave.mouseWheelMove (mouse (wave, zoomAt, zoomAt), wheel);
+        const auto held = wave.pointPosition (100.0, 0.0f);
+        const auto pointsNow = drive().env;
+        gesture (held, held + juce::Point<float> (-150.0f, 20.0f), juce::ModifierKeys::middleButtonModifier);
+        expect (std::abs (wave.pointPosition (100.0, 0.0f).x - (held.x - 150.0f)) < 0.5f && drive().env == pointsNow, "the middle button moves the view with the mouse and nothing else");
+        wave.fit();
+
+        // Every source tile lands on what it is dropped on (only Macro 1 did, once).
+        bool all = true;
+        for (int s = 0; s < numSources; ++s)
+            all = all && hs::ui::sourceOf (hs::ui::dragOf (s)) == s;
+        expect (all && hs::ui::sourceOf ("something else") == -1, "all six modulation tiles can be dropped");
 
         // The strip: fades, trim. The second layer has a flat pitch, so its times are the file's own.
         view.state().selectLayer (1);
@@ -1124,6 +1201,15 @@ namespace
         expect (shape.size() == pointsBefore + 1 && std::any_of (shape.begin(), shape.end(), [] (auto& q) { return std::abs (q.x - 0.6f) < 0.01f && std::abs (q.y - 0.2f) < 0.01f; }),
                 "drawing the shaper's curve in the big display");
         settle();
+        gesture (wave.curvePosition (0.25f, 0.95f), wave.curvePosition (0.75f, 0.05f), juce::ModifierKeys::rightButtonModifier);
+        const int inFrame = wave.numSelected();
+        gesture (wave.curvePosition (0.6f, 0.2f), wave.curvePosition (0.65f, 0.25f), juce::ModifierKeys::leftButtonModifier);
+        const auto shifted = layer().effects[2].shape;
+        bool together = inFrame > 0 && shifted.size() == shape.size();
+        for (size_t i = 0; together && i < shape.size(); ++i)
+            if (shape[i].x > 0.25f && shape[i].x < 0.75f)
+                together = std::abs (shifted[i].x - shape[i].x - 0.05f) < 0.01f && std::abs (shifted[i].y - shape[i].y - 0.05f) < 0.01f;
+        expect (together, "a drawn curve's points can be moved together too");
         saveSnapshot (*editor, folder.getChildFile ("hitstack-draw.png"));
         view.state().draw (0);
 
@@ -1188,6 +1274,61 @@ namespace
         editor->setSize (HitStackMainView::baseWidth * 6 / 10, HitStackMainView::baseHeight * 6 / 10);
         settle();
         saveSnapshot (*editor, folder.getChildFile ("hitstack-small.png"));
+    }
+
+    // `--window <seconds>`: the real editor in a real window with sound running, to be used by hand or by xdotool.
+    // Prints every change of the patch, so a script can see what a real mouse does.
+    void showWindow (double seconds)
+    {
+        struct Watcher : juce::Timer
+        {
+            HitStackProcessor& p;
+            HitStackEditor& e;
+            juce::uint32 end;
+            PatchPtr last;
+            Watcher (HitStackProcessor& a, HitStackEditor& b, juce::uint32 ms) : p (a), e (b), end (juce::Time::getMillisecondCounter() + ms) { startTimer (15); }
+            void timerCallback() override
+            {
+                if (juce::Time::getMillisecondCounter() > end)
+                    juce::MessageManager::getInstance()->stopDispatchLoop();
+                const auto now = p.getPatch();
+                if (now == last)
+                    return;
+                last = now;
+                const auto ref = e.mainView().state().selected;
+                if (const auto* m = now->find (ref.module))
+                {
+                    const auto& q = m->params[(size_t) ref.param];
+                    std::cout << m->def().name << "/" << m->def().params[(size_t) ref.param].name << " = " << q.value << "  points " << q.env.points.size() << "  mods";
+                    for (float a : q.mod)
+                        std::cout << " " << a;
+                    std::cout << std::endl;
+                }
+            }
+        };
+        auto p = make (true);
+        p->edit (fillRichPatch);
+        std::unique_ptr<juce::AudioProcessorEditor> editor (p->createEditor());
+        editor->setTopLeftPosition (0, 0);
+        editor->addToDesktop (0);
+        editor->setVisible (true);
+        std::atomic<bool> stop { false };
+        std::thread audio ([&]
+        {
+            Buffer block (2, 480);
+            for (int i = 0; ! stop; ++i)
+            {
+                juce::MidiBuffer midi;
+                if (i % 50 == 0)
+                    midi.addEvent (juce::MidiMessage::noteOn (1, 60, (juce::uint8) 100), 0);
+                p->processBlock (block, midi);
+                juce::Thread::sleep (10);
+            }
+        });
+        Watcher watcher (*p, static_cast<HitStackEditor&> (*editor), (juce::uint32) (seconds * 1000.0));
+        juce::MessageManager::getInstance()->runDispatchLoop();
+        stop = true;
+        audio.join();
     }
 
     void benchmark()
@@ -1266,6 +1407,12 @@ int main (int argc, char* argv[])
     if (args.contains ("--bench"))
     {
         benchmark();
+        return 0;
+    }
+
+    if (const int at = args.indexOf ("--window"); at >= 0)
+    {
+        showWindow (args[at + 1].getDoubleValue());
         return 0;
     }
 

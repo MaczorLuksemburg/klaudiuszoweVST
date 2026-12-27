@@ -32,6 +32,7 @@ namespace hs
     {
         bool note = false, velocity = false, tempo = false;
         std::array<bool, numMacros> macros {};
+        bool everyHitDiffers() const { return note || velocity; }
         static PatchUsage of (const Patch&);
         HitKey reduce (HitKey key, juce::uint64 revision, int rootNote) const;
     };
@@ -106,6 +107,7 @@ namespace hs
         int previewCount() const { return previewSerial.load(); }
         Stats stats() const;
         void setBackgroundRendering (bool shouldRun) { backgroundOn = shouldRun; }   // tests and benchmarks
+        void setRepeatsNeeded (int n) { repeatsNeeded = n; }                         // tests
         bool waitUntilIdle (int timeoutMs);                                          // tests
         bool macrosMoving() const { return moving.load(); }
 
@@ -113,7 +115,7 @@ namespace hs
         void process (juce::AudioBuffer<float>&, const juce::MidiBuffer&, const Settings&, double bpm, bool offline);
 
     private:
-        static constexpr int numVoices = 24, liveRenderers = 8, numHandovers = 8, maxStored = 384, maxRecent = 24;
+        static constexpr int numVoices = 24, liveRenderers = 8, numHandovers = 8, maxStored = 384, maxRecent = 128, maxAgain = 24;
         static constexpr size_t maxBytes = (size_t) 256 * 1024 * 1024;
 
         struct Stored
@@ -231,7 +233,13 @@ namespace hs
         PatchUsage latestUsage;
         std::atomic<juce::uint64> latestRevision { 0 };
         std::deque<HitKey> wanted;                     // reduced keys
-        std::vector<HitKey> recent;                    // as played, newest first
+        // Hits as they were played, newest first, and how often each came. Where the note or the velocity changes the
+        // sound, a hit is only worth rendering once it has come back: one that never repeats stays live and costs nothing more.
+        struct Heard { HitKey played; int times = 0; };
+        std::vector<Heard> recent;
+        std::atomic<int> repeatsNeeded { 2 };
+        int timesHeard (const HitKey& reduced) const;
+        int timesNeeded() const { return latestUsage.everyHitDiffers() ? repeatsNeeded.load() : 1; }
         std::vector<HitKey> running;
         struct PreviewJob { PatchPtr patch; int layer; HitKey hit; };
         std::unique_ptr<PreviewJob> previewJob;

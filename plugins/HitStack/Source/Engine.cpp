@@ -194,10 +194,10 @@ namespace hs
         lastEdit = now - lastPatch < restMs ? now : now - restMs;   // a single edit renders at once
         lastPatch = now;
         wanted.clear();
-        for (auto& played : recent)
+        for (auto& h : recent)
         {
-            const auto key = latestUsage.reduce (played, revision, latest->rootNote);
-            if (std::find (wanted.begin(), wanted.end(), key) == wanted.end())
+            const auto key = latestUsage.reduce (h.played, revision, latest->rootNote);
+            if ((int) wanted.size() < maxAgain && std::find (wanted.begin(), wanted.end(), key) == wanted.end() && timesHeard (key) >= timesNeeded())
                 wanted.push_back (key);
         }
 
@@ -208,6 +208,16 @@ namespace hs
         compiledPatches.push_back (std::move (next));
         collectGarbage();
         pool->wake();
+    }
+
+    // Called with `jobs` held. How often a hit that sounds like this one was played.
+    int Engine::timesHeard (const HitKey& key) const
+    {
+        int times = 0;
+        for (auto& h : recent)
+            if (latestUsage.reduce (h.played, key.revision, latest->rootNote) == key)
+                times += h.times;
+        return times;
     }
 
     // Called with `jobs` held.
@@ -360,13 +370,21 @@ namespace hs
             scope.forEach ([this] (int index)
             {
                 const auto played = requests[(size_t) index];
-                std::erase (recent, played);
-                recent.insert (recent.begin(), played);
-                if ((int) recent.size() > maxRecent)
-                    recent.pop_back();
                 if (latest == nullptr)
                     return;
                 const auto key = latestUsage.reduce (played, latestRevision.load(), latest->rootNote);
+                Heard heard { played, 1 };
+                const auto before = std::find_if (recent.begin(), recent.end(), [&] (auto& h) { return h.played == played; });
+                if (before != recent.end())
+                {
+                    heard.times = std::min (before->times + 1, 1000);
+                    recent.erase (before);
+                }
+                recent.insert (recent.begin(), heard);
+                if ((int) recent.size() > maxRecent)
+                    recent.pop_back();
+                if (timesHeard (key) < timesNeeded())
+                    return;
                 bool known = std::find (wanted.begin(), wanted.end(), key) != wanted.end()
                           || std::find (running.begin(), running.end(), key) != running.end();
                 if (! known)

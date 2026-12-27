@@ -143,6 +143,8 @@ bool HitStackMainView::keyPressed (const juce::KeyPress& key)
     const auto command = juce::ModifierKeys::commandModifier;
     if (key == juce::KeyPress (juce::KeyPress::escapeKey) && ui.drawing != 0)
         ui.draw (0);
+    else if ((key == juce::KeyPress (juce::KeyPress::deleteKey) || key == juce::KeyPress (juce::KeyPress::backspaceKey)) && wave.deleteSelected())
+        return true;
     else if (key == juce::KeyPress ('z', command, 0))
         processor.undo();
     else if (key == juce::KeyPress ('y', command, 0) || key == juce::KeyPress ('z', command | juce::ModifierKeys::shiftModifier, 0))
