@@ -1,5 +1,5 @@
 // Offline checks for HitStack: live and stored playback, envelopes, effects, MIDI, state, plus an optional
-// screenshot of the editor.  Usage: HitStack_Tests [--no-gui] [--snapshot <dir>] [--gui-only] [--bench] [--bench-heavy]
+// screenshot of the editor.  Usage: HitStack_Tests [--no-gui] [--snapshot <dir>] [--gui-only] [--bench] [--bench-heavy] [--stress]
 // [--fuzz <count> <seed>] [--window <seconds>]
 #include "../Source/PluginEditor.h"
 #include "../Source/PluginProcessor.h"
@@ -1563,6 +1563,13 @@ int main (int argc, char* argv[])
 {
     const juce::ScopedJuceInitialiser_GUI juceInit;
     const juce::StringArray args (argv + 1, argc - 1);
+
+    if (args.contains ("--stress"))   // the threading test alone, for a thread-sanitizer build
+    {
+        testLoadLimit();
+        testStress();
+        return failures == 0 ? 0 : 1;
+    }
 
     if (args.contains ("--bench-heavy"))
     {
