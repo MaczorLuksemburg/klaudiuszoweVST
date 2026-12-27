@@ -77,7 +77,7 @@ namespace hs
         std::vector<float> left, right;
         double sampleRate = 48000.0;
         int layer = -1;
-        double renderMs = 0.0;
+        bool complete = true;   // false: the front is new, the rest still that of the picture before
         Traces traces;      // of this layer's (or the sum's) blocks
     };
 
@@ -102,12 +102,14 @@ namespace hs
         // Message thread.
         void prepare (double sampleRate);               // audio stopped
         void setPatch (PatchPtr);
-        void requestPreview (PatchPtr, int layer, const HitKey& hit);
+        // What is on screen comes first and is shown at once; the rest follows if nothing newer is asked for meanwhile.
+        void requestPreview (PatchPtr, int layer, const HitKey& hit, double visibleMs = 1.0e9);
         PreviewPtr getPreview() const;
         int previewCount() const { return previewSerial.load(); }
         Stats stats() const;
         void setBackgroundRendering (bool shouldRun) { backgroundOn = shouldRun; }   // tests and benchmarks
         void setRepeatsNeeded (int n) { repeatsNeeded = n; }                         // tests
+        void setLoadLimit (float share) { loadLimit = share; }                       // tests; 0 = none
         bool waitUntilIdle (int timeoutMs);                                          // tests
         bool macrosMoving() const { return moving.load(); }
 
@@ -134,8 +136,10 @@ namespace hs
             juce::uint64 revision = 0;
             PatchUsage usage;
             std::array<std::unique_ptr<HitRenderer>, liveRenderers> renderers;
+            std::atomic<int> ready { 0 };              // how many renderers there are; a patch that stays gets the rest later
             std::array<bool, liveRenderers> busy {};   // audio thread only
-            std::atomic<int> users { 0 };
+            void addRenderer (double sampleRate);
+            std::atomic<int> users { 1 };              // voices, plus one while it is pending or active
         };
 
         // A stored hit whose macros start to move has to go on live. A render thread runs a fresh renderer up to a bit
@@ -169,6 +173,7 @@ namespace hs
             HitKey played;
             size_t position = 0;
             float gain = 1.0f, fade = 1.0f, fadeStep = 0.0f;
+            float level = 1.0f;          // recent peak
             juce::uint32 age = 0;
 
             HitRenderer* live() const
@@ -178,7 +183,9 @@ namespace hs
             }
         };
 
+        struct PreviewJob { PatchPtr patch; int layer; HitKey hit; double visibleMs; };
         bool renderSomething() override;
+        void renderPreview (const PreviewJob&, double sampleRate);
         std::unique_ptr<Stored> renderHit (const Patch&, const HitKey&, double sampleRate, bool abortWhenStale);
         void store (std::unique_ptr<Stored>);
         void collectGarbage();
@@ -191,11 +198,12 @@ namespace hs
         void followMacros (const Settings&, int numSamples, bool offline);
         void goLive (Voice&, bool offline);
         void leave (Handover&);
+        void limitLoad (double seconds, int numSamples);
         void ask (Voice&);
         bool serveHandovers();
         void release (Voice&);
         void fadeOut (Voice&, float ms);
-        void adoptPatch (bool wait);
+        void adoptPatch();
 
         juce::SharedResourcePointer<RenderPool> pool;
         std::atomic<bool> backgroundOn { true };
@@ -212,11 +220,12 @@ namespace hs
         bool macrosKnown = false;
         int samplesSinceMove = 1 << 30;
         std::atomic<bool> moving { false };
+        double load = 0.0;                             // share of real time that live playback takes, smoothed
+        std::atomic<float> loadLimit { 0.5f };
         std::array<Handover, numHandovers> handovers;
 
         // Shared under short spin locks; the audio thread only ever tries them.
-        juce::SpinLock patchLock;
-        Compiled* pending = nullptr;
+        std::atomic<Compiled*> pending { nullptr };    // no lock: a note right after an edit must never miss it
         juce::SpinLock storeLock;
         std::array<Stored*, maxStored> stored {};
         int numStored = 0;
@@ -241,10 +250,10 @@ namespace hs
         int timesHeard (const HitKey& reduced) const;
         int timesNeeded() const { return latestUsage.everyHitDiffers() ? repeatsNeeded.load() : 1; }
         std::vector<HitKey> running;
-        struct PreviewJob { PatchPtr patch; int layer; HitKey hit; };
         std::unique_ptr<PreviewJob> previewJob;
         static constexpr juce::uint32 restMs = 200;
         juce::uint32 lastEdit = 0, lastPatch = 0;
+        double renderMs = 20.0;                        // what one hit takes, smoothed
         bool previewRunning = false;
         PreviewPtr preview;
         std::atomic<int> previewSerial { 0 };

@@ -91,6 +91,37 @@ namespace hs
     }
 
     //==============================================================================
+    void ChainEnd::prepare (const std::vector<std::unique_ptr<Effect>>& effects, double sampleRate)
+    {
+        needed.clear();
+        for (auto& e : effects)
+            needed.push_back (e->latency() + e->tailSamples() + juce::roundToInt (0.02 * sampleRate));
+    }
+
+    void ChainEnd::start()
+    {
+        over = 0;
+        quiet = 0;
+    }
+
+    void ChainEnd::check (const Effect& e, size_t i, float* left, float* right, int count)
+    {
+        constexpr float nothing = 1.0e-7f;   // -140 dB: still nothing after any drive or makeup that follows
+        if (i != over)
+            return;
+        float peak = 0.0f;
+        for (int n = 0; n < count; ++n)
+            peak = std::max (peak, std::max (std::abs (left[n]), std::abs (right[n])));
+        quiet = peak < nothing ? quiet + count : 0;
+        if (quiet < needed[i] || e.ringing (nothing))
+            return;
+        ++over;
+        quiet = 0;
+        std::fill (left, left + count, 0.0f);
+        std::fill (right, right + count, 0.0f);
+    }
+
+    //==============================================================================
     Effect::Effect (const Module& m, double rate) : module (m), sampleRate ((float) rate)
     {
         const auto& d = m.def();
@@ -755,7 +786,7 @@ namespace hs
                 level = 0.0f;
             }
 
-            bool ringing() const override { return level > silence; }
+            bool ringing (float above) const override { return level > above; }
 
             void process (float* left, float* right, int count, int64 time) override
             {
@@ -826,27 +857,32 @@ namespace hs
                 // y[n] = the signal after n stages
                 const std::array<float, maxStages + 4>& run (float x, int stages)
                 {
-                    const auto n = (size_t) stages;
+                    // Local pointers that can't overlap: MSVC doesn't vectorise the loops without them.
+                    const int n = stages;
                     const Coefs c = *this;
-                    for (size_t i = 0; i < n; ++i)
-                        own[i] = c.own1 * s1[i] + c.own2 * s2[i];
-                    y[0] = x;
-                    size_t i = 0;
-                    for (const float b = c.a * c.a, d = b * b; i + 4 <= n; i += 4)
+                    float* __restrict p1 = s1.data();
+                    float* __restrict p2 = s2.data();
+                    float* __restrict o = own.data();
+                    float* __restrict out = y.data();
+                    for (int i = 0; i < n; ++i)
+                        o[i] = c.own1 * p1[i] + c.own2 * p2[i];
+                    out[0] = x;
+                    int i = 0;
+                    for (const float b = c.a * c.a, d = b * b, e = b * c.a; i + 4 <= n; i += 4)
                     {
-                        const float t1 = own[i], t2 = c.a * t1 + own[i + 1], t3 = c.a * t2 + own[i + 2], t4 = c.a * t3 + own[i + 3];
-                        y[i + 1] = c.a * x + t1;
-                        y[i + 2] = b * x + t2;
-                        y[i + 3] = b * c.a * x + t3;
-                        x = y[i + 4] = d * x + t4;
+                        const float t1 = o[i], t2 = c.a * t1 + o[i + 1], t3 = c.a * t2 + o[i + 2], t4 = c.a * t3 + o[i + 3];
+                        out[i + 1] = c.a * x + t1;
+                        out[i + 2] = b * x + t2;
+                        out[i + 3] = e * x + t3;
+                        x = out[i + 4] = d * x + t4;
                     }
                     for (; i < n; ++i)
-                        x = y[i + 1] = c.a * x + own[i];
+                        x = out[i + 1] = c.a * x + o[i];
                     for (i = 0; i < n; ++i)
                     {
-                        const float p = s1[i], q = s2[i];
-                        s1[i] = c.s11 * p - c.s12 * q + c.in1 * y[i];
-                        s2[i] = c.s12 * p + c.s22 * q + c.in2 * y[i];
+                        const float p = p1[i], q = p2[i], v = out[i];
+                        p1[i] = c.s11 * p - c.s12 * q + c.in1 * v;
+                        p2[i] = c.s12 * p + c.s22 * q + c.in2 * v;
                     }
                     return y;
                 }
@@ -1019,6 +1055,7 @@ namespace hs
                 silenceNeeded += effects.back()->tailSamples();
             }
         silenceNeeded += latency + juce::roundToInt (0.02 * rate);
+        chainEnd.prepare (effects, rate);
         volume = l.volume <= -59.95f ? 0.0f : l.volume == 0.0f ? 1.0f : dsp::dbToGain (l.volume);
         layer.effects.clear();
         dsp::SincTable::touch();
@@ -1055,6 +1092,7 @@ namespace hs
         position = 0.0;
         clock = 0;
         silent = 0;
+        chainEnd.start();
         sourceEnded = last - first < 1.0;
         done = sourceEnded;
 
@@ -1142,12 +1180,19 @@ namespace hs
     {
         read (left, right, count);
         int64 time = clock;
-        for (auto& e : effects)
+        for (size_t i = 0; i < effects.size(); ++i)
         {
-            e->process (left, right, count, time);
-            time -= e->latency();
+            auto& e = *effects[i];
+            const bool over = chainEnd.isOver (i);
+            if (! over)
+            {
+                e.process (left, right, count, time);
+                if (sourceEnded)
+                    chainEnd.check (e, i, left, right, count);
+            }
+            time -= e.latency();
             if (traces != nullptr && time >= 0)
-                traces->values[e->id()].push_back (e->meter());
+                traces->values[e.id()].push_back (over ? 0.0f : e.meter());
         }
         if (volume != 1.0f)
         {
@@ -1162,7 +1207,7 @@ namespace hs
         for (int i = 0; i < count; ++i)
             peak = std::max (peak, std::max (std::abs (left[i]), std::abs (right[i])));
         silent = peak < silence ? silent + count : 0;
-        done = silent >= silenceNeeded && std::none_of (effects.begin(), effects.end(), [] (auto& e) { return e->ringing(); });
+        done = silent >= silenceNeeded && std::none_of (effects.begin(), effects.end(), [] (auto& e) { return e->ringing (silence); });
     }
 
     bool LayerRenderer::add (float* left, float* right, int count, int64 time)
@@ -1202,6 +1247,7 @@ namespace hs
                 }
         }
         silenceNeeded += latency;
+        chainEnd.prepare (sumEffects, rate);
     }
 
     void HitRenderer::collect (Traces* t)
@@ -1220,6 +1266,7 @@ namespace hs
 
         clock = 0;
         silent = 0;
+        chainEnd.start();
         ended = layers.empty();
         fifoRead = fifoSize = 0;
 
@@ -1249,12 +1296,19 @@ namespace hs
             running = l->add (bufferL.data(), bufferR.data(), block, clock) || running;
 
         int64 time = clock;
-        for (auto& e : sumEffects)
+        for (size_t i = 0; i < sumEffects.size(); ++i)
         {
-            e->process (bufferL.data(), bufferR.data(), block, time);
-            time -= e->latency();
+            auto& e = *sumEffects[i];
+            const bool over = chainEnd.isOver (i);
+            if (! over)
+            {
+                e.process (bufferL.data(), bufferR.data(), block, time);
+                if (! running)
+                    chainEnd.check (e, i, bufferL.data(), bufferR.data(), block);
+            }
+            time -= e.latency();
             if (traces != nullptr && time >= 0)
-                traces->values[e->id()].push_back (e->meter());
+                traces->values[e.id()].push_back (over ? 0.0f : e.meter());
         }
         clock += block;
         fifoRead = 0;
@@ -1266,7 +1320,7 @@ namespace hs
             for (int i = 0; i < block; ++i)
                 peak = std::max (peak, std::max (std::abs (bufferL[(size_t) i]), std::abs (bufferR[(size_t) i])));
             silent = peak < silence ? silent + block : 0;
-            ended = silent > silenceNeeded && std::none_of (sumEffects.begin(), sumEffects.end(), [] (auto& e) { return e->ringing(); });
+            ended = silent > silenceNeeded && std::none_of (sumEffects.begin(), sumEffects.end(), [] (auto& e) { return e->ringing (silence); });
         }
 
         // Very long sounds end in a short fade.

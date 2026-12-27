@@ -169,6 +169,13 @@ namespace hs
             setPatch (patch);   // a new revision: renders at the old rate are dropped
     }
 
+    void Engine::Compiled::addRenderer (double rate)
+    {
+        const int i = ready.load();
+        renderers[(size_t) i] = std::make_unique<HitRenderer> (*patch, rate);
+        ready = i + 1;
+    }
+
     void Engine::setPatch (PatchPtr patch)
     {
         auto next = std::make_unique<Compiled>();
@@ -179,8 +186,11 @@ namespace hs
         }
         next->patch = patch;
         next->usage = PatchUsage::of (*patch);
-        for (auto& r : next->renderers)
-            r = std::make_unique<HitRenderer> (*patch, rate);
+        // While a knob is being turned the next patch is only a moment away, and one note at most will play this one.
+        const auto now = juce::Time::getMillisecondCounter();
+        const bool turning = now - lastPatch < restMs && backgroundOn.load();
+        for (int i = 0; i < (turning ? 2 : liveRenderers); ++i)
+            next->addRenderer (rate);
 
         const std::lock_guard lock (jobs);
         const auto revision = latestRevision.load() + 1;
@@ -190,22 +200,22 @@ namespace hs
         latestRevision = revision;
 
         // Have what was played last ready again before it is needed.
-        const auto now = juce::Time::getMillisecondCounter();
         lastEdit = now - lastPatch < restMs ? now : now - restMs;   // a single edit renders at once
         lastPatch = now;
         wanted.clear();
+        const int again = juce::jlimit (2, maxAgain, (int) (1200.0 / renderMs));   // long sounds: only the newest few
         for (auto& h : recent)
         {
             const auto key = latestUsage.reduce (h.played, revision, latest->rootNote);
-            if ((int) wanted.size() < maxAgain && std::find (wanted.begin(), wanted.end(), key) == wanted.end() && timesHeard (key) >= timesNeeded())
+            if ((int) wanted.size() < again && std::find (wanted.begin(), wanted.end(), key) == wanted.end() && timesHeard (key) >= timesNeeded())
                 wanted.push_back (key);
         }
 
-        {
-            const juce::SpinLock::ScopedLockType hold (patchLock);
-            pending = next.get();
-        }
+        // Whoever takes a patch out of `pending` takes over its first user: here when no block came in between.
+        auto* fresh = next.get();
         compiledPatches.push_back (std::move (next));
+        if (auto* skipped = pending.exchange (fresh))
+            --skipped->users;
         collectGarbage();
         pool->wake();
     }
@@ -225,9 +235,8 @@ namespace hs
     {
         std::vector<std::unique_ptr<Compiled>> unused;
         {
-            const juce::SpinLock::ScopedLockType hold (patchLock);
             for (auto& c : compiledPatches)
-                if (c.get() != pending && c->users.load() == 0)
+                if (c->users.load() == 0)
                     unused.push_back (std::move (c));
         }
         std::erase_if (compiledPatches, [] (auto& c) { return c == nullptr; });
@@ -260,11 +269,11 @@ namespace hs
         }
     }
 
-    void Engine::requestPreview (PatchPtr patch, int layer, const HitKey& hit)
+    void Engine::requestPreview (PatchPtr patch, int layer, const HitKey& hit, double visibleMs)
     {
         {
             const std::lock_guard lock (jobs);
-            previewJob = std::make_unique<PreviewJob> (PreviewJob { std::move (patch), layer, hit });
+            previewJob = std::make_unique<PreviewJob> (PreviewJob { std::move (patch), layer, hit, visibleMs });
         }
         pool->wake();
     }
@@ -354,6 +363,67 @@ namespace hs
         return nullptr;
     }
 
+    void Engine::renderPreview (const PreviewJob& job, double rate)
+    {
+        const auto old = getPreview();
+        const bool follows = old != nullptr && old->layer == job.layer && old->sampleRate == rate;
+        Preview view;
+        view.sampleRate = rate;
+        view.layer = job.layer;
+        HitRenderer renderer (*job.patch, rate, job.layer);
+        renderer.collect (&view.traces);
+        renderer.start (job.hit.input (job.patch->rootNote));
+
+        const auto publish = [&] (std::shared_ptr<Preview> p)
+        {
+            const std::lock_guard lock (jobs);
+            preview = std::move (p);
+            ++previewSerial;
+        };
+        const auto splice = [] (std::vector<float>& front, const std::vector<float>& whole)
+        {
+            if (whole.size() > front.size())
+                front.insert (front.end(), whole.begin() + (std::ptrdiff_t) front.size(), whole.end());
+        };
+
+        auto last = juce::Time::getMillisecondCounterHiRes();
+        const double visible = job.visibleMs * 0.001 * rate;
+        bool shown = false;
+        while (! renderer.finished())
+        {
+            constexpr size_t chunk = 1024;
+            const auto size = view.left.size();
+            view.left.resize (size + chunk);
+            view.right.resize (size + chunk);
+            renderer.render (view.left.data() + size, view.right.data() + size, (int) chunk);
+
+            const auto now = juce::Time::getMillisecondCounterHiRes();
+            if (now - last > 50.0 || (! shown && (double) view.left.size() >= visible))
+            {
+                auto part = std::make_shared<Preview> (view);
+                part->complete = false;
+                if (follows)
+                {
+                    splice (part->left, old->left);
+                    splice (part->right, old->right);
+                    for (auto& [id, values] : part->traces.values)
+                        if (const auto before = old->traces.values.find (id); before != old->traces.values.end())
+                            splice (values, before->second);
+                }
+                publish (std::move (part));
+                shown = true;
+                last = juce::Time::getMillisecondCounterHiRes();
+            }
+            if (shown)
+            {
+                const std::lock_guard lock (jobs);
+                if (previewJob != nullptr)
+                    return;   // something newer: its front matters more than this one's tail
+            }
+        }
+        publish (std::make_shared<Preview> (std::move (view)));
+    }
+
     bool Engine::renderSomething()
     {
         std::unique_lock lock (jobs);
@@ -405,31 +475,22 @@ namespace hs
             const double rate = sampleRate;
             lock.unlock();
 
-            const auto began = juce::Time::getMillisecondCounterHiRes();
-            auto view = std::make_shared<Preview>();
-            view->sampleRate = rate;
-            view->layer = job->layer;
-            HitRenderer renderer (*job->patch, rate, job->layer);
-            renderer.collect (&view->traces);
-            renderer.start (job->hit.input (job->patch->rootNote));
-            while (! renderer.finished())
-            {
-                const auto size = view->left.size();
-                view->left.resize (size + 4096);
-                view->right.resize (size + 4096);
-                renderer.render (view->left.data() + size, view->right.data() + size, 4096);
-            }
-            view->renderMs = juce::Time::getMillisecondCounterHiRes() - began;
-
+            renderPreview (*job, rate);
             lock.lock();
-            preview = std::move (view);
             previewRunning = false;
-            ++previewSerial;
             return true;
         }
 
+        const bool rested = juce::Time::getMillisecondCounter() - lastEdit >= restMs;
+        if (rested && ! compiledPatches.empty())
+            if (auto& c = *compiledPatches.back(); c.revision == latestRevision.load() && c.ready.load() < liveRenderers)
+            {
+                c.addRenderer (sampleRate);
+                return true;
+            }
+
         // While a control is being turned every render is out of date before it is done: wait until it rests.
-        if (wanted.empty() || latest == nullptr || juce::Time::getMillisecondCounter() - lastEdit < restMs)
+        if (wanted.empty() || latest == nullptr || ! rested)
         {
             collectGarbage();
             return false;
@@ -446,8 +507,11 @@ namespace hs
         const auto patch = latest;
         const double rate = sampleRate;
         lock.unlock();
+        const auto began = juce::Time::getMillisecondCounterHiRes();
         auto hit = renderHit (*patch, key, rate, true);
         lock.lock();
+        if (hit != nullptr)
+            renderMs += 0.3 * (std::max (1.0, juce::Time::getMillisecondCounterHiRes() - began) - renderMs);
         std::erase (running, key);
         if (hit != nullptr && key.revision == latestRevision.load())
             store (std::move (hit));
@@ -457,29 +521,14 @@ namespace hs
 
     //==============================================================================
     // Audio thread from here on.
-    void Engine::adoptPatch (bool wait)
+    void Engine::adoptPatch()
     {
-        // The other side only holds this lock for a moment, so a few tries are enough: giving up at once could make a
-        // note in this very block play the previous patch, or nothing at all when it is the first one.
-        bool locked = patchLock.tryEnter();
-        for (int i = 0; ! locked && i < 200; ++i)
-            locked = patchLock.tryEnter();
-        if (! locked && wait)
+        if (auto* next = pending.exchange (nullptr))
         {
-            patchLock.enter();
-            locked = true;
-        }
-        if (! locked)
-            return;
-        if (pending != nullptr && pending != active)
-        {
-            ++pending->users;
             if (active != nullptr)
                 --active->users;
-            active = pending;
-            pending = nullptr;
+            active = next;
         }
-        patchLock.exit();
     }
 
     void Engine::leave (Handover& h)
@@ -582,7 +631,7 @@ namespace hs
         else if (! ready)
         {
             int free = -1;
-            for (int i = 0; i < liveRenderers; ++i)
+            for (int i = 0; i < active->ready.load(); ++i)
                 if (! active->busy[(size_t) i])
                     free = i;
             if (free < 0)
@@ -881,6 +930,13 @@ namespace hs
             last = r.finished();
         }
 
+        if (v.stored == nullptr)
+        {
+            const auto l = juce::FloatVectorOperations::findMinAndMax (sourceL, available), r = juce::FloatVectorOperations::findMinAndMax (sourceR, available);
+            const float peak = v.gain * std::max ({ -l.getStart(), l.getEnd(), -r.getStart(), r.getEnd() });
+            v.level = std::max (peak, v.level * std::exp (-(float) count / (0.05f * (float) sampleRate)));
+        }
+
         if (v.fadeStep == 0.0f)
         {
             juce::FloatVectorOperations::addWithMultiply (left, sourceL, v.gain, available);
@@ -899,10 +955,46 @@ namespace hs
             release (v);
     }
 
+    // Long sounds that overlap can add up to more than the computer has. Then the quietest live voices, which are old tails
+    // nearly always, fade out early instead of the whole project crackling. The newest one always stays.
+    void Engine::limitLoad (double seconds, int numSamples)
+    {
+        const double block = numSamples / sampleRate;
+        if (block <= 0.0)
+            return;
+        load += (seconds / block - load) * std::min (1.0, block / 0.03);
+        const double limit = loadLimit.load();
+        if (limit <= 0.0 || load <= limit)
+            return;
+
+        int count = 0;
+        juce::uint32 newest = 0;
+        for (auto& v : voices)
+            if (v.active && v.live() != nullptr && v.fadeStep == 0.0f)
+            {
+                ++count;
+                newest = std::max (newest, v.age);
+            }
+        const int keep = std::max (1, (int) (count * limit / load));
+        for (int left = count; left > keep; --left)
+        {
+            Voice* quietest = nullptr;
+            for (auto& v : voices)
+                if (v.active && v.live() != nullptr && v.fadeStep == 0.0f && v.age != newest && (quietest == nullptr || v.level < quietest->level))
+                    quietest = &v;
+            if (quietest == nullptr)
+                break;
+            fadeOut (*quietest, 15.0f);
+        }
+        if (count > keep)
+            load *= (double) keep / count;
+    }
+
     void Engine::process (juce::AudioBuffer<float>& buffer, const juce::MidiBuffer& midi, const Settings& settings,
                           double bpm, bool offline)
     {
-        adoptPatch (offline);
+        const auto began = juce::Time::getHighResolutionTicks();
+        adoptPatch();
         followMacros (settings, buffer.getNumSamples(), offline);
         buffer.clear();
         if (buffer.getNumChannels() < 2)
@@ -937,5 +1029,7 @@ namespace hs
         playingCount = playing;
         if (settings.outputGain != 1.0f)
             buffer.applyGain (settings.outputGain);
+        if (! offline)
+            limitLoad (juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - began), buffer.getNumSamples());
     }
 }

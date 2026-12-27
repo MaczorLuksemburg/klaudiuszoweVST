@@ -103,7 +103,7 @@ void HitStackMainView::update()
         && ! (processor.isPlaying() && processor.engine.macrosMoving() && hit.revision == seenHit.revision))
     {
         seenHit = hit;
-        processor.engine.requestPreview (processor.getPatch(), ui.layer, hit);
+        processor.engine.requestPreview (processor.getPatch(), ui.layer, hit, wave.visibleMs());
         wave.refresh();
     }
     if (const int now = processor.engine.previewCount(); now != seenPreview)

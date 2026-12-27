@@ -55,7 +55,7 @@ namespace hs
         void moveTo (const SourceValues&);
         virtual int latency() const { return 0; }
         virtual int tailSamples() const { return 0; }                    // longest silent gap inside its tail
-        virtual bool ringing() const { return false; }                   // still has sound inside, though none comes out
+        virtual bool ringing (float /*above*/) const { return false; }                   // still has sound inside, though none comes out
         juce::uint32 id() const { return module.id; }
         float meter() const { return meterValue; }                       // what the block's picture shows, see Traces
         virtual void process (float* left, float* right, int count, juce::int64 time) = 0;
@@ -76,6 +76,23 @@ namespace hs
         std::array<std::array<float, maxBlock>, maxParams> buffers {};
         std::array<bool, maxParams> filled {};                            // buffer holds more than the constant
         float semitones = 0.0f;
+    };
+
+    // How many blocks at the front of a chain are over. Once nothing comes in any more they fall silent one after the
+    // other, and from then on they are skipped: in the long tail of a last block only that one still costs anything.
+    class ChainEnd
+    {
+    public:
+        void prepare (const std::vector<std::unique_ptr<Effect>>&, double sampleRate);
+        void start();
+        bool isOver (size_t i) const { return i < over; }
+        // After block i ran on a chain whose input has ended.
+        void check (const Effect&, size_t i, float* left, float* right, int count);
+
+    private:
+        std::vector<int> needed;
+        size_t over = 0;
+        int quiet = 0;
     };
 
     // What blocks really did to a hit, one value per 64 samples, for the pictures behind their knobs: gain in dB for
@@ -104,6 +121,7 @@ namespace hs
         double sampleRate;
         ParamPlayer pitch, gain;
         std::vector<std::unique_ptr<Effect>> effects;
+        ChainEnd chainEnd;
         Traces* traces = nullptr;
         float volume = 1.0f;
         int latency = 0, silenceNeeded = 0;
@@ -138,6 +156,7 @@ namespace hs
         bool solo;
         std::vector<std::unique_ptr<LayerRenderer>> layers;
         std::vector<std::unique_ptr<Effect>> sumEffects;
+        ChainEnd chainEnd;
         Traces* traces = nullptr;
         int latency = 0, silenceNeeded = 0, silent = 0;
         juce::int64 clock = 0, maxLength;

@@ -45,7 +45,7 @@ namespace hs::ui
 
     void WaveEditor::previewChanged()
     {
-        if (fitPending && ui.preview != nullptr)
+        if (fitPending && ui.preview != nullptr && ui.preview->complete)
             fit();
         repaint();
     }

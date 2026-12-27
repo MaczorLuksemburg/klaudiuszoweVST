@@ -20,7 +20,7 @@ namespace hs::ui
         void fit();
         bool deleteSelected();             // false = nothing was selected
         int numSelected() const { return (int) std::count (chosen.begin(), chosen.end(), true); }
-        double viewStartMs() const { return viewStart; }
+        double visibleMs() const { return fitPending ? 1000.0 : viewEnd - delayMs; }   // of the sound, from its start
 
         void paint (juce::Graphics&) override;
         void mouseDown (const juce::MouseEvent&) override;

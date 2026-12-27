@@ -292,6 +292,16 @@ AI-made VST plugins for testing and fun.
   release and Mono are applied after the render and cost nothing.
 - Where the note or the velocity changes the sound (Notes = Follow counts), a hit is rendered only once it has come back
   a second time (`timesHeard` / `repeatsNeeded`): loops get cheap, humanised or melodic one-offs just play live.
+- CPU under load (measure with `--bench-heavy`: long allpass + reverb, overlapping notes, a knob being turned):
+  - `ChainEnd`: once the sample is over, blocks that have fallen silent are skipped, front to back; deterministic, so
+    live and stored stay identical. A long tail costs only the block that makes it.
+  - `Engine::limitLoad`: when live playback takes over half of real time, the quietest live voices (old tails) fade out;
+    never the newest, never in an export. Tests switch it off (`setLoadLimit (0)`).
+  - While a knob turns a patch gets 2 live renderers instead of 8; the rest is added when it rests.
+  - The picture: the part on screen is rendered and shown first with the old tail behind it (`Preview::complete`), the
+    rest follows unless something newer was asked for.
+  - Patches reach the audio thread through one atomic pointer (`pending`), no lock: a low-priority thread stopped by the
+    system while it held the lock made notes miss their patch.
 - Moving macros (automation or a hand): while a used macro moves, and 0.4 s after, new hits play live and nothing is
   looked up or rendered ahead; sounding hits follow it (10 ms glide, `Voice::moved`, never stored). A hit playing from its
   render gets a live renderer first: a render thread runs one up to a bit past the voice (`Handover`), and the voice
@@ -302,8 +312,8 @@ AI-made VST plugins for testing and fun.
   working out all stages' own part side by side, about 5 % of a cloud core at 200), Erode (like Ableton's Erosion: noise or
   a sine moves a very short delay; the Add modes mix noise in). Noise is the same on every hit (seeded by Take).
 - Patches are immutable once shared: `HitStackProcessor::edit` copies, changes, publishes; undo is a list of pointers.
-  Edits with the same gesture name are one step (`endGesture()` closes it). After an edit the last 24 played hits are
-  rendered again first.
+  Edits with the same gesture name are one step (`endGesture()` closes it). After an edit the last played hits are
+  rendered again first (24, fewer when they are slow to render).
 - Envelopes are offsets from the knob in the knob's own travel (`ParamDef::toNorm`: semitones, dB, octaves), times
   `Envelope::range`, which the UI shows in real units. The user's rules: turning a knob never changes or loses drawn
   points, and the drawing never moves on screen either (its middle line is the knob); only the waveform behind it changes.

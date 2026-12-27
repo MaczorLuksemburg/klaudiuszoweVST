@@ -1,5 +1,5 @@
 // Offline checks for HitStack: live and stored playback, envelopes, effects, MIDI, state, plus an optional
-// screenshot of the editor.  Usage: HitStack_Tests [--no-gui] [--snapshot <dir>] [--gui-only] [--bench]
+// screenshot of the editor.  Usage: HitStack_Tests [--no-gui] [--snapshot <dir>] [--gui-only] [--bench] [--bench-heavy]
 // [--fuzz <count> <seed>] [--window <seconds>]
 #include "../Source/PluginEditor.h"
 #include "../Source/PluginProcessor.h"
@@ -93,6 +93,7 @@ namespace
         auto p = std::make_unique<HitStackProcessor>();
         p->engine.setBackgroundRendering (background);
         p->engine.setRepeatsNeeded (1);
+        p->engine.setLoadLimit (0.0f);   // tests run at any speed
         p->prepareToPlay (sr, 512);
         return p;
     }
@@ -598,6 +599,21 @@ namespace
         const auto s = noise();
         const auto plain = run (s, [] (Patch&) {}, 96000);
         expect (difference (plain, run (s, chain (0.0f), 96000)) == 0.0f, "no stages change nothing");
+        {
+            // Blocks that are over are skipped. One that is waiting for a pre-delay or a slow chain in front must not be.
+            const auto late = run (kick(), [] (Patch& p)
+            {
+                p.addEffect (0, 99, ModuleType::distortion);
+                auto& r = p.addEffect (0, 99, ModuleType::reverb);
+                r.params[revP::preDelay].value = 200.0f;
+                r.params[revP::decay].value = 3.0f;
+                r.params[revP::mix].value = 100.0f;
+                p.addEffect (0, 99, ModuleType::compressor);
+                p.addEffect (0, 99, ModuleType::control).params[ctrlP::volume].value = 12.0f;
+            }, 192000);
+            expect (rmsDb (late, 28800, 4800) > -40.0f && rmsDb (late, 96000, 4800) > -60.0f && rmsDb (late, 168000, 4800) > -100.0f && rmsDb (late, 168000, 4800) < rmsDb (late, 96000, 4800) - 20.0f,
+                    "a reverb's tail comes through the blocks after it to the end");
+        }
         for (float stages : { 1.0f, 37.0f, 200.0f })
         {
             const auto smeared = run (s, chain (stages), 96000);
@@ -1001,6 +1017,34 @@ namespace
         expect (finite, juce::String (count) + " random patches stay finite (loudest " + juce::String (juce::Decibels::gainToDecibels (loudest), 0) + " dB)");
     }
 
+    // More overlapping live tails than fit: the quietest go first, the new note never does, nothing clicks.
+    void testLoadLimit()
+    {
+        std::cout << "Load limit" << std::endl;
+        auto p = make (false);
+        p->edit ([] (Patch& patch)
+        {
+            auto& l = patch.addLayer (sine (200.0, 96000));
+            l.source.choices[sampleP::keytrack] = 0;
+            l.effects.push_back (Module::create (ModuleType::control, 60));
+            l.effects[0].params[ctrlP::volume].env = { { { 0.0f, 0.0f }, { 1500.0f, -1.0f } }, 1.0f, true };
+        });
+        std::vector<Note> notes;
+        for (int i = 0; i < 6; ++i)
+            notes.push_back ({ i * 4800, 60 + i, 127 });
+        play (*p, 28800, notes, 480);
+        const int before = p->engine.stats().liveVoices;
+        p->engine.setLoadLimit (1.0e-6f);   // nothing is fast enough for this
+        const auto after = play (*p, 4800, {}, 480);
+        const int left = p->engine.stats().liveVoices;
+        float jump = 0.0f;
+        for (int i = 1; i < 4800; ++i)
+            jump = std::max (jump, std::abs (after.getSample (0, i) - after.getSample (0, i - 1)));
+        const auto next = play (*p, 4800, { { 0, 70, 127 } }, 480);
+        expect (before == 6 && left == 1 && jump < 0.1f, "old tails fade out, the newest hit stays (" + juce::String (before) + " to " + juce::String (left) + " voices, steepest step " + juce::String (jump, 3) + ")");
+        expect (rmsDb (next, 960, 960) > -11.0f, "and a new note plays in full");
+    }
+
     void testStress()
     {
         std::cout << "Stress" << std::endl;
@@ -1331,6 +1375,122 @@ namespace
         audio.join();
     }
 
+    // The patch of a real session that pushed the CPU to 100 %: a long allpass chain and a reverb, notes that overlap,
+    // and a knob being turned all the time.
+    void fillHeavyPatch (Patch& p)
+    {
+        for (int l = 0; l < 2; ++l)
+        {
+            p.addLayer (l == 0 ? makeSample (19200, [r = std::make_shared<juce::Random> (3)] (int, int i) { return (r->nextFloat() - 0.5f) * std::exp (-(float) i / 5000.0f); }) : noise (24000));
+            if (l == 1)
+                continue;
+            p.addEffect (0, 99, ModuleType::compressor);
+            p.addEffect (0, 99, ModuleType::distortion).params[distP::drive].value = 24.0f;
+            p.addEffect (0, 99, ModuleType::eq).params[eqP::lowGain].value = -18.0f;
+            p.addEffect (0, 99, ModuleType::control).params[ctrlP::volume].env.points = { { 0.0f, 0.0f }, { 66.0f, 0.05f }, { 317.0f, -1.0f } };
+            auto& a = p.addEffect (0, 99, ModuleType::allpass);
+            a.params[apP::stages].value = 200.0f;
+            a.params[apP::pinch].value = 10.0f;
+            a.params[apP::freq].env.points = { { 0.0f, 0.1f }, { 200.0f, 0.0f } };
+            p.addEffect (0, 99, ModuleType::reverb);
+        }
+    }
+
+    void benchmarkHeavy()
+    {
+        std::cout << "Heavy patch, notes every 176 ms" << std::endl;
+        {
+            Patch patch;
+            fillHeavyPatch (patch);
+            const juce::ScopedNoDenormals none;
+            for (int only = -1; only < (int) patch.layers[0].effects.size(); ++only)
+            {
+                auto part = patch;
+                part.layers.pop_back();
+                for (int i = 0; i < (int) part.layers[0].effects.size(); ++i)
+                    part.layers[0].effects[(size_t) i].on = only < 0 || i == only;
+                HitRenderer r (part, sr);
+                HitKey key;
+                key.note = 60;
+                r.start (key.input (60));
+                std::vector<float> a (4096), b (4096);
+                const auto t0 = juce::Time::getMillisecondCounterHiRes();
+                int length = 0;
+                while (! r.finished())
+                {
+                    r.render (a.data(), b.data(), 4096);
+                    length += 4096;
+                }
+                const double ms = juce::Time::getMillisecondCounterHiRes() - t0;
+                std::cout << "  " << (only < 0 ? "whole layer" : part.layers[0].effects[(size_t) only].def().name) << ": " << juce::String (length / sr, 2) << " s of sound in "
+                          << juce::String (ms, 1) << " ms (" << juce::String (ms / (length / sr) / 10.0, 2) << " % of a core)" << std::endl;
+            }
+        }
+        for (int mode = 0; mode < 4; ++mode)
+        {
+            auto p = make (true);
+            p->engine.setRepeatsNeeded (2);
+            p->engine.setLoadLimit (0.5f);
+            p->edit (fillHeavyPatch);
+            std::atomic<bool> stop { false };
+            std::vector<double> times;
+            std::atomic<int> live { 0 };
+            std::thread audio ([&]
+            {
+                Buffer block (2, 480);
+                auto next = std::chrono::steady_clock::now();
+                for (int i = 0; ! stop; ++i)
+                {
+                    juce::MidiBuffer midi;
+                    if (i * 480 % 8448 < 480)
+                        midi.addEvent (juce::MidiMessage::noteOn (1, mode == 1 ? 48 + i / 17 % 24 : 60, (juce::uint8) 100), 0);
+                    if (mode == 3)
+                        p->apvts.getParameter ("macro1")->setValueNotifyingHost ((float) (i % 100) / 100.0f);
+                    const auto t0 = juce::Time::getHighResolutionTicks();
+                    p->processBlock (block, midi);
+                    times.push_back (juce::Time::highResolutionTicksToSeconds (juce::Time::getHighResolutionTicks() - t0) / 0.01 * 100.0);
+                    live = std::max (live.load(), p->engine.stats().liveVoices);
+                    next += std::chrono::milliseconds (10);
+                    std::this_thread::sleep_until (next);
+                }
+            });
+            if (mode == 3)
+                p->edit ([] (Patch& patch) { patch.layers[0].effects[1].params[distP::drive].mod[0] = 0.2f; });
+            const auto end = juce::Time::getMillisecondCounter() + 8000;
+            int previews = p->engine.previewCount(), steps = 0;
+            double editing = 0.0;
+            for (int i = 0; juce::Time::getMillisecondCounter() < end; ++i)
+            {
+                if (mode == 2)
+                {
+                    const auto t0 = juce::Time::getMillisecondCounterHiRes();
+                    p->edit ([i] (Patch& patch) { patch.layers[0].effects[3].params[ctrlP::volume].value = -6.0f + (float) (i % 100) * 0.05f; }, "drag");
+                    p->engine.requestPreview (p->getPatch(), 0, p->viewHit(), 400.0);
+                    editing += juce::Time::getMillisecondCounterHiRes() - t0;
+                    ++steps;
+                }
+                juce::Thread::sleep (16);
+            }
+            stop = true;
+            audio.join();
+            auto sorted = times;
+            std::sort (sorted.begin(), sorted.end());
+            double sum = 0.0;
+            int late = 0;
+            for (double t : times)
+            {
+                sum += t;
+                late += t > 100.0 ? 1 : 0;
+            }
+            const char* names[] { "same note          ", "24 different notes ", "turning a knob     ", "moving a macro     " };
+            std::cout << "  " << names[mode] << ": audio thread " << juce::String (sum / (double) times.size(), 1) << " %, 99 % of blocks under " << juce::String (sorted[sorted.size() * 99 / 100], 0)
+                      << " %, worst " << juce::String (sorted.back(), 0) << " %, " << late << " of " << times.size() << " too late, up to " << live.load() << " live voices";
+            if (mode == 2)
+                std::cout << ", picture " << juce::String ((p->engine.previewCount() - previews) / 8.0, 1) << " per second, one step " << juce::String (editing / steps, 2) << " ms";
+            std::cout << std::endl;
+        }
+    }
+
     void benchmark()
     {
         std::cout << "CPU (one core, 48 kHz, 256-sample blocks)" << std::endl;
@@ -1404,6 +1564,12 @@ int main (int argc, char* argv[])
     const juce::ScopedJuceInitialiser_GUI juceInit;
     const juce::StringArray args (argv + 1, argc - 1);
 
+    if (args.contains ("--bench-heavy"))
+    {
+        benchmarkHeavy();
+        return 0;
+    }
+
     if (args.contains ("--bench"))
     {
         benchmark();
@@ -1437,6 +1603,7 @@ int main (int argc, char* argv[])
     testMidi();
     testState();
     testExtremes();
+    testLoadLimit();
     testStress();
 
     if (! args.contains ("--no-gui"))
