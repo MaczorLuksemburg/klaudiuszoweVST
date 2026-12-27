@@ -222,6 +222,29 @@ namespace
                     "a sounding hit moves from live to stored without a trace");
         }
         {
+            // A note in the first block after an edit, while the render threads are busy with the same patch.
+            auto p = make (true);
+            const auto a = noise(), b = kick();
+            p->edit ([&] (Patch& patch) { patch.addLayer (a); });
+            int lost = 0;
+            for (int i = 0; i < 3000; ++i)
+            {
+                p->edit ([&] (Patch& patch) { patch.layers[0].sample = i % 2 == 0 ? b : a; });
+                const auto out = play (*p, 64, { { 0, 60, 127 } }, 64);
+                const auto& expected = i % 2 == 0 ? b : a;
+                lost += out.getSample (0, 40) == expected->audio.getSample (0, 40) ? 0 : 1;
+                Buffer rest (2, 64);
+                juce::MidiBuffer off;
+                off.addEvent (juce::MidiMessage::allSoundOff (1), 0);
+                for (int k = 0; k < 10; ++k)
+                {
+                    p->processBlock (rest, off);
+                    off.clear();
+                }
+            }
+            expect (lost == 0, "a note right after an edit always plays the new patch (" + juce::String (lost) + " of 3000 missed)");
+        }
+        {
             auto p = make (false);
             p->edit (fillRichPatch);
             p->setNonRealtime (true);

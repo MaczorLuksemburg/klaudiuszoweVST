@@ -428,16 +428,29 @@ namespace hs
 
     //==============================================================================
     // Audio thread from here on.
-    void Engine::adoptPatch()
+    void Engine::adoptPatch (bool wait)
     {
-        const juce::SpinLock::ScopedTryLockType hold (patchLock);
-        if (! hold.isLocked() || pending == nullptr || pending == active)
+        // The other side only holds this lock for a moment, so a few tries are enough: giving up at once could make a
+        // note in this very block play the previous patch, or nothing at all when it is the first one.
+        bool locked = patchLock.tryEnter();
+        for (int i = 0; ! locked && i < 200; ++i)
+            locked = patchLock.tryEnter();
+        if (! locked && wait)
+        {
+            patchLock.enter();
+            locked = true;
+        }
+        if (! locked)
             return;
-        ++pending->users;
-        if (active != nullptr)
-            --active->users;
-        active = pending;
-        pending = nullptr;
+        if (pending != nullptr && pending != active)
+        {
+            ++pending->users;
+            if (active != nullptr)
+                --active->users;
+            active = pending;
+            pending = nullptr;
+        }
+        patchLock.exit();
     }
 
     void Engine::release (Voice& v)
@@ -659,7 +672,7 @@ namespace hs
     void Engine::process (juce::AudioBuffer<float>& buffer, const juce::MidiBuffer& midi, const Settings& settings,
                           double bpm, bool offline)
     {
-        adoptPatch();
+        adoptPatch (offline);
         buffer.clear();
         if (buffer.getNumChannels() < 2)
             return;

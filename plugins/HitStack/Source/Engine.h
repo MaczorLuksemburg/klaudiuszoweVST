@@ -159,7 +159,7 @@ namespace hs
         void renderVoices (float* left, float* right, int count);
         void release (Voice&);
         void fadeOut (Voice&, float ms);
-        void adoptPatch();
+        void adoptPatch (bool wait);
 
         juce::SharedResourcePointer<RenderPool> pool;
         std::atomic<bool> backgroundOn { true };
