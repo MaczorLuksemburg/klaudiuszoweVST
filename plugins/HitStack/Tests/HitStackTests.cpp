@@ -153,6 +153,10 @@ namespace
         p.addEffect (1, 99, ModuleType::filter).params[filtP::cutoff].env.points = { { 0.0f, 0.3f }, { 80.0f, -0.4f, 0.3f } };
         p.addEffect (1, 99, ModuleType::transient).params[transP::attack].value = 60.0f;
         p.addEffect (1, 99, ModuleType::eq).params[eqP::midGain].env.points = { { 0.0f, 0.2f }, { 90.0f, -0.2f } };
+        p.addEffect (1, 99, ModuleType::ringMod).params[ringP::mix].value = 40.0f;
+        p.layers[1].effects[3].params[ringP::freq].env.points = { { 0.0f, 0.2f }, { 120.0f, -0.2f } };
+        p.addEffect (1, 99, ModuleType::allpass).params[apP::stages].env.points = { { 0.0f, 0.1f }, { 150.0f, -0.1f } };
+        p.addEffect (1, 99, ModuleType::erode).params[erodeP::width].value = 30.0f;
         p.addEffect (-1, 99, ModuleType::reverb).params[revP::decay].value = 0.4f;
         p.addEffect (-1, 99, ModuleType::distortion).params[distP::mix].value = 30.0f;
         p.addEffect (-1, 99, ModuleType::control).params[ctrlP::pan].env.points = { { 0.0f, -0.2f }, { 200.0f, 0.2f } };
@@ -517,6 +521,278 @@ namespace
         expect (std::abs (still.getSample (0, 40000)) < 1.0e-5f, "bias leaves no offset behind");
     }
 
+    // Level of one frequency in dB (a full-scale sine is 0), over a Hann window.
+    double toneDb (const Buffer& b, double hz, int from, int count, int ch = 0)
+    {
+        double re = 0.0, im = 0.0;
+        for (int i = 0; i < count; ++i)
+        {
+            const double w = 0.5 - 0.5 * std::cos (juce::MathConstants<double>::twoPi * i / count), a = juce::MathConstants<double>::twoPi * hz * i / sr;
+            re += w * b.getSample (ch, from + i) * std::cos (a);
+            im += w * b.getSample (ch, from + i) * std::sin (a);
+        }
+        return juce::Decibels::gainToDecibels (std::sqrt (re * re + im * im) * 4.0 / count, -200.0);
+    }
+
+    double energy (const Buffer& b)
+    {
+        double e = 0.0;
+        for (int ch = 0; ch < 2; ++ch)
+            for (int i = 0; i < b.getNumSamples(); ++i)
+                e += (double) b.getSample (ch, i) * b.getSample (ch, i);
+        return e;
+    }
+
+    void testCreative()
+    {
+        std::cout << "Ring Mod, Allpass, Erode" << std::endl;
+        const auto run = [] (SamplePtr s, const std::function<void (Patch&)>& set, int length = 48000, int note = 60)
+        {
+            auto p = make();
+            p->edit ([&] (Patch& patch) { patch.addLayer (s).source.choices[sampleP::keytrack] = 0; set (patch); });
+            return play (*p, length, { { 0, note, 127 } });
+        };
+
+        // sine 1 kHz (-6 dB) x 300 Hz = 700 and 1300 Hz, 6 dB lower each
+        const auto ring = [] (std::vector<std::pair<int, float>> v, int shape = 0, int notes = 0)
+        {
+            return [=] (Patch& p)
+            {
+                auto& m = p.addEffect (0, 0, ModuleType::ringMod);
+                m.params[ringP::freq].value = 300.0f;
+                m.choices[ringP::shape] = shape;
+                m.choices[ringP::notes] = notes;
+                for (auto& [i, x] : v)
+                    m.params[(size_t) i].value = x;
+            };
+        };
+        const auto a = run (sine (1000.0), ring ({}));
+        expect (std::abs (toneDb (a, 700.0, 4800, 9600) + 12.04) < 0.05 && std::abs (toneDb (a, 1300.0, 4800, 9600) + 12.04) < 0.05
+                && toneDb (a, 1000.0, 4800, 9600) < -90.0, "ring modulation leaves only the sum and the difference");
+        const auto am = run (sine (1000.0), ring ({ { ringP::carrier, 100.0f } }));
+        expect (std::abs (toneDb (am, 1000.0, 4800, 9600) + 12.04) < 0.05 && std::abs (toneDb (am, 700.0, 4800, 9600) + 18.06) < 0.05,
+                "Carrier brings the original pitch back in");
+        const auto octave = run (sine (1000.0), ring ({}, 0, 1), 48000, 72);
+        expect (toneDb (octave, 400.0, 4800, 9600) > -12.2 && toneDb (octave, 700.0, 4800, 9600) < -90.0, "Follow takes the frequency along with the note");
+        const auto wide = run (sine (1000.0), ring ({ { ringP::spread, 100.0f } }));
+        expect (toneDb (wide, 850.0, 4800, 9600, 0) > -12.2 && toneDb (wide, 400.0, 4800, 9600, 1) > -12.2, "Spread moves left down and right up");
+        const auto square = run (sine (1000.0), ring ({ { ringP::freq, 5300.0f } }, 2));
+        // 7 x 5300 = 37100 Hz, which would fold to 9.9 and 11.9 kHz
+        expect (toneDb (square, 9900.0, 4800, 9600) < -70.0 && toneDb (square, 11900.0, 4800, 9600) < -70.0,
+                "a square wave doesn't alias (" + juce::String (std::max (toneDb (square, 9900.0, 4800, 9600), toneDb (square, 11900.0, 4800, 9600)), 1) + " dB)");
+        const auto loud = run (makeSample (4800, [] (int, int) { return 0.5f; }), ring ({ { ringP::phase, 90.0f }, { ringP::freq, 1000.0f } }));
+        expect (std::abs (loud.getSample (0, 48) - 0.5f) < 0.01f && std::abs (loud.getSample (0, 24) + 0.5f) < 0.01f, "Phase is exact from the first sample on");
+
+        const auto chain = [] (float stages, float mix = 100.0f, float freq = 150.0f, float pinch = 0.7f)
+        {
+            return [=] (Patch& p)
+            {
+                auto& m = p.addEffect (0, 0, ModuleType::allpass);
+                m.params[apP::freq].value = freq;
+                m.params[apP::stages].value = stages;
+                m.params[apP::pinch].value = pinch;
+                m.params[apP::mix].value = mix;
+            };
+        };
+        const auto s = noise();
+        const auto plain = run (s, [] (Patch&) {}, 96000);
+        expect (difference (plain, run (s, chain (0.0f), 96000)) == 0.0f, "no stages change nothing");
+        for (float stages : { 1.0f, 37.0f, 200.0f })
+        {
+            const auto smeared = run (s, chain (stages), 96000);
+            const double change = 10.0 * std::log10 (energy (smeared) / energy (plain));
+            expect (std::abs (change) < 0.02 && difference (plain, smeared) > 0.1f, juce::String (stages, 0) + " stages only move things in time (level " + juce::String (change, 4) + " dB)");
+        }
+        // A click through 200 stages: 1 kHz comes out when theory says, 200 x 4 Q / w0 later.
+        const auto click = run (makeSample (64, [] (int, int i) { return i == 0 ? 1.0f : 0.0f; }), chain (200.0f, 100.0f, 1000.0f, 1.0f), 48000);
+        int last = 0;
+        double top = -200.0;
+        for (int i = 0; i < 24000; i += 48)
+            if (const double now = toneDb (click, 1000.0, i, 960); now > top)
+            {
+                top = now;
+                last = i + 480;
+            }
+        const double theory = 200.0 * 4.0 / (juce::MathConstants<double>::twoPi * 1000.0) * sr;
+        expect (std::abs (last - theory) < theory * 0.1, "a click becomes a chirp: 1 kHz comes out after " + juce::String (last / 48.0, 1) + " ms, in theory " + juce::String (theory / 48.0, 1));
+        const auto glide = run (sine (150.0, 24000), [] (Patch& p)
+        {
+            auto& m = p.addEffect (0, 0, ModuleType::allpass);
+            m.params[apP::stages].value = 0.0f;
+            m.params[apP::stages].env = { { { 0.0f, 0.0f }, { 400.0f, 1.0f } }, 1.0f, true };
+        });
+        float jump = 0.0f;
+        for (int i = 1; i < 20000; ++i)
+            jump = std::max (jump, std::abs (glide.getSample (0, i) - glide.getSample (0, i - 1)));
+        expect (jump < 0.06f, "an envelope can sweep the number of stages without clicks (" + juce::String (jump, 3) + ")");
+
+        const auto erode = [] (int mode, std::vector<std::pair<int, float>> v)
+        {
+            return [=] (Patch& p)
+            {
+                auto& m = p.addEffect (0, 0, ModuleType::erode);
+                m.choices[erodeP::mode] = mode;
+                for (auto& [i, x] : v)
+                    m.params[(size_t) i].value = x;
+            };
+        };
+        expect (difference (plain, run (s, erode (0, { { erodeP::amount, 0.0f } }), 96000)) == 0.0f, "Erode at zero changes nothing, and is on time");
+        const auto grit = run (sine (1000.0), erode (0, {})), again = run (sine (1000.0), erode (0, {})), other = run (sine (1000.0), erode (0, { { erodeP::take, 2.0f } }));
+        expect (difference (grit, again) == 0.0f && difference (grit, other) > 0.01f, "the noise is the same on every hit, Take picks another");
+        const auto wideGrit = run (sine (1000.0), erode (1, {}));
+        const auto sides = [] (const Buffer& x)
+        {
+            float d = 0.0f;
+            for (int i = 0; i < x.getNumSamples(); ++i)
+                d = std::max (d, std::abs (x.getSample (0, i) - x.getSample (1, i)));
+            return d;
+        };
+        expect (sides (grit) == 0.0f && sides (wideGrit) > 0.02f, "Noise is mono, Wide noise is stereo");
+        const auto fm = run (sine (1000.0), erode (2, { { erodeP::amount, 40.0f }, { erodeP::freq, 3000.0f } }));
+        expect (toneDb (fm, 4000.0, 4800, 9600) > -30.0 && toneDb (fm, 2500.0, 4800, 9600) < -80.0, "Sine puts clean tones either side (" + juce::String (toneDb (fm, 4000.0, 4800, 9600), 1) + " dB)");
+        const auto noisy = run (sine (1000.0), erode (3, { { erodeP::freq, 8000.0f }, { erodeP::width, 20.0f }, { erodeP::amount, 60.0f } }), 96000);
+        double near = 0.0, away = 0.0;
+        for (int k = 0; k < 20; ++k)
+        {
+            near += std::pow (10.0, toneDb (noisy, 7600.0 + k * 40.0, 4800, 14400) / 10.0);
+            away += std::pow (10.0, toneDb (noisy, 14600.0 + k * 40.0, 4800, 14400) / 10.0);
+        }
+        expect (near > away * 100.0 && std::abs (toneDb (noisy, 1000.0, 4800, 14400) + 6.02) < 0.5 && noisy.getMagnitude (0, 60000, 30000) < 1.0e-4f,
+                "Add noise sits at its frequency, leaves the sound and ends with it");
+        float levels[2] {};
+        for (int w = 0; w < 2; ++w)
+        {
+            auto n = run (sine (1000.0), erode (3, { { erodeP::width, w == 0 ? 10.0f : 100.0f }, { erodeP::amount, 60.0f } }));
+            const auto d = run (sine (1000.0), [] (Patch&) {});
+            for (int ch = 0; ch < 2; ++ch)
+                n.addFrom (ch, 0, d, ch, 0, 48000, -1.0f);
+            levels[w] = rmsDb (n, 2400, 19200);
+        }
+        expect (std::abs (levels[0] - levels[1]) < 3.0f, "Width keeps the noise at one level (" + juce::String (levels[0], 1) + ", " + juce::String (levels[1], 1) + " dB)");
+    }
+
+    // Macros that move while things sound: everything plays live and follows, nothing is rendered ahead.
+    void testMovingMacros()
+    {
+        std::cout << "Moving macros" << std::endl;
+        const auto set = [] (Patch& patch)
+        {
+            patch.addLayer (sine (1000.0, 48000));
+            patch.addEffect (0, 0, ModuleType::control).params[ctrlP::volume].mod[0] = -24.0f / 72.0f;   // macro 1 at full: -24 dB
+        };
+        const auto steepest = [] (const Buffer& b, int from, int to)
+        {
+            float d = 0.0f;
+            for (int i = from + 1; i < to; ++i)
+                d = std::max (d, std::abs (b.getSample (0, i) - b.getSample (0, i - 1)));
+            return d;
+        };
+        const float sineSlope = 0.5f * juce::MathConstants<float>::twoPi * 1000.0f / (float) sr;
+        for (bool stored : { false, true })
+        {
+            auto p = make (true);
+            auto* macro = p->apvts.getParameter ("macro1");
+            p->edit (set);
+            if (stored)
+            {
+                play (*p, 512, { { 0, 60, 127 } });
+                p->engine.waitUntilIdle (10000);
+                play (*p, 60000, {});
+            }
+            else
+                p->engine.setBackgroundRendering (false);
+            const int before = p->engine.stats().stored;
+            Buffer out (2, 48000);
+            int storedWhileMoving = before;
+            for (int start = 0; start < 48000; start += 480)
+            {
+                Buffer block (out.getArrayOfWritePointers(), 2, start, 480);
+                juce::MidiBuffer midi;
+                if (start == 0)
+                    midi.addEvent (juce::MidiMessage::noteOn (1, 60, (juce::uint8) 127), 0);
+                if (start >= 9600 && start < 19200)
+                    macro->setValueNotifyingHost ((float) (start - 9600 + 480) / 9600.0f);
+                p->processBlock (block, midi);
+                if (stored)
+                    p->engine.waitUntilIdle (10000);
+                if (start == 24000)
+                    storedWhileMoving = p->engine.stats().stored;
+            }
+            const float first = rmsDb (out, 1000, 7000), end = rmsDb (out, 24000, 20000), middle = rmsDb (out, 14160, 480);
+            expect (std::abs (end - first + 24.0f) < 0.02f && std::abs (middle - first + 12.0f) < 1.5f && steepest (out, 0, 47000) < sineSlope * 1.02f,
+                    juce::String (stored ? "a stored" : "a live") + " hit follows the macro while it sounds, without a click ("
+                        + juce::String (middle - first, 1) + " dB half way, " + juce::String (end - first, 2) + " at the end)");
+            expect (storedWhileMoving == before, "and nothing is rendered ahead meanwhile");
+        }
+        {
+            // The hand-over itself must not be heard: a macro that ends up where it was.
+            auto p = make (true), q = make (false);
+            for (auto* x : { p.get(), q.get() })
+                x->edit ([] (Patch& patch) { fillRichPatch (patch); patch.addEffect (-1, 99, ModuleType::control).params[ctrlP::volume].mod[1] = 0.001f; });
+            play (*p, 512, { { 0, 60, 100 } });
+            p->engine.waitUntilIdle (20000);
+            play (*p, 200000, {});
+            const auto reference = play (*q, 48000, { { 0, 60, 100 } });
+            Buffer out (2, 48000);
+            int live = 0;
+            for (int start = 0; start < 48000; start += 256)
+            {
+                const int n = std::min (256, 48000 - start);
+                Buffer block (out.getArrayOfWritePointers(), 2, start, n);
+                juce::MidiBuffer midi;
+                if (start == 0)
+                    midi.addEvent (juce::MidiMessage::noteOn (1, 60, (juce::uint8) 100), 0);
+                p->apvts.getParameter ("macro2")->setValueNotifyingHost (start >= 4096 && start < 4608 ? 0.02f : 0.0f);
+                p->processBlock (block, midi);
+                p->engine.waitUntilIdle (20000);
+                live += p->engine.stats().liveVoices;
+            }
+            expect (live > 50 && difference (reference, out) < 2.0e-4f, "changing over from stored to live can't be heard (" + juce::String (juce::Decibels::gainToDecibels (difference (reference, out)), 0) + " dB)");
+        }
+        {
+            auto p = make (true);
+            auto* macro = p->apvts.getParameter ("macro1");
+            p->edit (set);
+            // Automation under a run of hits, then rest.
+            int most = 0;
+            for (int b = 0; b < 200; ++b)
+            {
+                macro->setValueNotifyingHost ((float) (b % 100) / 100.0f);
+                play (*p, 480, b % 20 == 5 ? std::vector<Note> { { 0, 60, 127 } } : std::vector<Note> {});
+                p->engine.waitUntilIdle (10000);
+                most = std::max (most, p->engine.stats().stored);
+            }
+            expect (most == 0, "hits under automation leave nothing to render");
+            play (*p, 24000, {});
+            play (*p, 480, { { 0, 60, 127 } });
+            p->engine.waitUntilIdle (10000);
+            expect (p->engine.stats().stored == 1 && ! p->engine.macrosMoving(), "once it rests, hits are rendered again");
+            p->apvts.getParameter ("macro3")->setValueNotifyingHost (0.7f);
+            play (*p, 480, {});
+            expect (! p->engine.macrosMoving(), "a macro the sound doesn't use changes nothing");
+        }
+        {
+            const auto bounce = [&] (bool offline)
+            {
+                auto p = make (false);
+                p->edit (set);
+                p->setNonRealtime (offline);
+                Buffer out (2, 48000);
+                for (int start = 0; start < 48000; start += 480)
+                {
+                    Buffer block (out.getArrayOfWritePointers(), 2, start, 480);
+                    juce::MidiBuffer midi;
+                    if (start == 0)
+                        midi.addEvent (juce::MidiMessage::noteOn (1, 60, (juce::uint8) 127), 0);
+                    p->apvts.getParameter ("macro1")->setValueNotifyingHost (juce::jlimit (0.0f, 1.0f, (float) (start - 9600) / 9600.0f));
+                    p->processBlock (block, midi);
+                }
+                return out;
+            };
+            expect (difference (bounce (true), bounce (false)) < 1.0e-6f, "an export follows automation exactly like playback");
+        }
+    }
+
     void testMidi()
     {
         std::cout << "MIDI" << std::endl;
@@ -647,7 +923,7 @@ namespace
         auto& list = patch.effectsOf (layer);
         const int action = r.nextInt (6);
         if (action == 0 && list.size() < 4)
-            patch.addEffect (layer, r.nextInt (4), (ModuleType) (2 + r.nextInt (6)));
+            patch.addEffect (layer, r.nextInt (4), (ModuleType) (2 + r.nextInt (9)));
         else if (action == 1 && ! list.empty())
             list.erase (list.begin() + r.nextInt ((int) list.size()));
         else
@@ -726,7 +1002,9 @@ namespace
         const auto end = juce::Time::getMillisecondCounter() + 6000;
         while (juce::Time::getMillisecondCounter() < end)
         {
-            p->edit ([&] (Patch& patch) { randomEdit (patch, r); });
+            if (r.nextInt (3) == 0)
+                p->edit ([&] (Patch& patch) { randomEdit (patch, r); });
+            p->apvts.getParameter ("macro" + juce::String (1 + r.nextInt (4)))->setValueNotifyingHost (r.nextFloat());
             if (r.nextInt (4) == 0)
                 p->engine.requestPreview (p->getPatch(), r.nextInt (3) - 1, p->viewHit());
             juce::Thread::sleep (r.nextInt (12));
@@ -891,13 +1169,20 @@ namespace
         settle();
         p->edit ([] (Patch& patch)
         {
-            for (int t : { 3, 4, 5, 6, 7, 1 })
+            for (int t : { 3, 4, 5, 6, 7, 1, 8, 9, 10 })
                 patch.addEffect (0, 99, (ModuleType) t);
             for (int i = 0; i < 4; ++i)
                 patch.addLayer (kick());
         });
         settle();
+        auto& chain = view.chainView();
+        auto* lastBlock = chain.block (layer().effects.back().id);
+        expect (chain.scrollRange() > 0.0 && lastBlock->getX() > chain.getWidth(), "a long chain scrolls");
+        chain.scrollTo (300.0);
+        settle();
         saveSnapshot (*editor, folder.getChildFile ("hitstack-full.png"));
+        chain.scrollTo (1.0e6);
+        expect (lastBlock->getRight() <= chain.getWidth(), "to its last block");
         p->undo();
         settle();
         editor->setSize (HitStackMainView::baseWidth * 6 / 10, HitStackMainView::baseHeight * 6 / 10);
@@ -932,6 +1217,18 @@ namespace
             auto p = make (false);
             p->edit (fillRichPatch);
             measure (*p, "rich patch, always live   ", 1);
+        }
+        for (float stages : { 30.0f, 200.0f })
+        {
+            auto p = make (false);
+            p->edit ([=] (Patch& patch) { patch.addLayer (kick()); patch.addEffect (0, 0, ModuleType::allpass).params[apP::stages].value = stages; });
+            measure (*p, stages > 100.0f ? "Allpass, 200 stages       " : "Allpass, 30 stages        ", 1);
+        }
+        for (auto t : { ModuleType::ringMod, ModuleType::erode })
+        {
+            auto p = make (false);
+            p->edit ([=] (Patch& patch) { patch.addLayer (kick()); patch.addEffect (0, 0, t); });
+            measure (*p, t == ModuleType::erode ? "Erode                     " : "Ring Mod                  ", 1);
         }
         {
             auto p = make (true);
@@ -988,6 +1285,8 @@ int main (int argc, char* argv[])
     testEnvelopes();
     testSamplePart();
     testEffects();
+    testCreative();
+    testMovingMacros();
     testMidi();
     testState();
     testExtremes();

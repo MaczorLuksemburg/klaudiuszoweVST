@@ -168,12 +168,12 @@ namespace hs::ui
         return juce::jlimit (-1.0f, 1.0f, (r.getCentreY() - y) / (r.getHeight() * 0.5f));
     }
 
-    float WaveEditor::curveX (float x) const { const auto r = plot().reduced (inset, 12.0f); return r.getX() + x * r.getWidth(); }
-    float WaveEditor::curveY (float y) const { const auto r = plot().reduced (inset, 12.0f); return r.getBottom() - y * r.getHeight(); }
+    float WaveEditor::curveX (float x) const { const auto r = curvePlot().reduced (inset, 12.0f); return r.getX() + x * r.getWidth(); }
+    float WaveEditor::curveY (float y) const { const auto r = curvePlot().reduced (inset, 12.0f); return r.getBottom() - y * r.getHeight(); }
 
     ShapePoint WaveEditor::curveAt (juce::Point<float> p) const
     {
-        const auto r = plot().reduced (inset, 12.0f);
+        const auto r = curvePlot().reduced (inset, 12.0f);
         return { juce::jlimit (0.0f, 1.0f, (p.x - r.getX()) / r.getWidth()), juce::jlimit (0.0f, 1.0f, (r.getBottom() - p.y) / r.getHeight()) };
     }
 
@@ -255,8 +255,8 @@ namespace hs::ui
 
         if (drawn() != nullptr)
         {
+            g.fillRoundedRectangle (curvePlot(), 5.0f);
             drawCurve (g);
-            return;
         }
 
         const double step = gridStep();
@@ -297,7 +297,7 @@ namespace hs::ui
                 g.setFont (klaud::font (20.0f));
                 g.drawText ("Drop a sample to start", r, juce::Justification::centred, false);
             }
-            else
+            else if (drawn() == nullptr)
                 drawEnvelope (g);
         }
 
@@ -312,7 +312,8 @@ namespace hs::ui
                             x - 30.0f < r.getX() + 2.0f ? juce::Justification::centredLeft : juce::Justification::centred, false);
         }
 
-        drawStrip (g);
+        if (drawn() == nullptr)
+            drawStrip (g);
         if (dropping)
         {
             g.setColour (colours::wave);
@@ -550,7 +551,7 @@ namespace hs::ui
         }
         g.setColour (palette().textDim);
         g.setFont (klaud::font (12.0f));
-        const auto r = plot();
+        const auto r = curvePlot();
         g.drawText ("quiet in", juce::Rectangle<float> (r.getX() + inset, r.getBottom() + 2.0f, 80.0f, 14.0f), juce::Justification::centredLeft, false);
         g.drawText ("loud in", juce::Rectangle<float> (r.getRight() - inset - 80.0f, r.getBottom() + 2.0f, 80.0f, 14.0f), juce::Justification::centredRight, false);
     }
@@ -602,7 +603,7 @@ namespace hs::ui
             repaint();
         }
         setMouseCursor (h != Handle::none ? juce::MouseCursor::LeftRightResizeCursor
-                      : ! plot().contains (e.position) ? juce::MouseCursor::NormalCursor
+                      : ! (drawn() != nullptr ? curvePlot() : plot()).contains (e.position) ? juce::MouseCursor::NormalCursor
                       : now >= 0 ? juce::MouseCursor::DraggingHandCursor
                       : drawn() == nullptr && e.mods.isCtrlDown() && ui.layer >= 0 ? juce::MouseCursor::LeftRightResizeCursor
                       : drawn() == nullptr && e.mods.isAltDown() ? juce::MouseCursor::UpDownResizeCursor : juce::MouseCursor::CrosshairCursor);
@@ -624,6 +625,8 @@ namespace hs::ui
 
         if (drawn() != nullptr)
         {
+            if (! curvePlot().contains (e.position))
+                return;
             const int hit = curvePointAt (e.position);
             if (e.mods.isPopupMenu())
             {
@@ -854,7 +857,7 @@ namespace hs::ui
 
     void WaveEditor::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel)
     {
-        if (drawn() != nullptr)
+        if (! plot().expanded (0.0f, stripHeight).contains (e.position))
             return;
         const double span = viewEnd - viewStart;
         if (e.mods.isShiftDown() || std::abs (wheel.deltaX) > std::abs (wheel.deltaY))

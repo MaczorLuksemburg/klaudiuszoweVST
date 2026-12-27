@@ -20,7 +20,7 @@
 namespace hs
 {
     constexpr int maxLayers  = 8;
-    constexpr int maxModules = 15;   // effects per layer: with Sample that fills two rows of eight blocks
+    constexpr int maxModules = 24;   // effects per layer
     constexpr int maxParams  = 9;
     constexpr int numMacros  = 4;
 
@@ -30,7 +30,7 @@ namespace hs
     using SourceValues = std::array<float, numSources>;
 
     enum class Scale { linear, log, cubic };
-    enum class Unit { plain, semitones, dB, percent, ms, seconds, hz, ratio, pan };
+    enum class Unit { plain, count, semitones, dB, percent, ms, seconds, hz, ratio, pan, degrees };
 
     struct ParamDef
     {
@@ -63,7 +63,7 @@ namespace hs
         int def;
     };
 
-    enum class ModuleType { sample, control, distortion, compressor, filter, eq, transient, reverb, numTypes };
+    enum class ModuleType { sample, control, distortion, compressor, filter, eq, transient, reverb, ringMod, allpass, erode, numTypes };
 
     struct ModuleDef
     {
@@ -92,6 +92,9 @@ namespace hs
     namespace eqP     { enum { lowFreq, lowGain, midFreq, midGain, midQ, highFreq, highGain }; }
     namespace transP  { enum { attack, sustain, speed, mix }; }
     namespace revP    { enum { size, decay, preDelay, damp, lowCut, mix }; }
+    namespace ringP   { enum { freq, mix, spread, carrier, phase };               enum { shape, notes }; }
+    namespace apP     { enum { freq, stages, pinch, spread, mix }; }
+    namespace erodeP  { enum { amount, freq, width, follow, take, mix };          enum { mode }; }
 
     // Straight at 0, bent either way towards -1 and 1.
     float bend (float x, float curve);

@@ -7,6 +7,7 @@ namespace hs
     {
         HitInput in;
         in.note = note;
+        in.semitones = (float) (note - rootNote);
         in.bpm = bpm;
         for (size_t i = 0; i < numMacros; ++i)
             in.sources[i] = (float) macros[i] / 255.0f;
@@ -30,6 +31,7 @@ namespace hs
                 u.velocity = u.velocity || mod[sourceVelocity] != 0.0f;
                 u.note = u.note || mod[sourceKey] != 0.0f;
             }
+            u.note = u.note || (m.type == ModuleType::ringMod && m.choices[ringP::notes] == 1);
         };
 
         for (int i = 0; i < (int) patch.layers.size(); ++i)
@@ -188,6 +190,9 @@ namespace hs
         latestRevision = revision;
 
         // Have what was played last ready again before it is needed.
+        const auto now = juce::Time::getMillisecondCounter();
+        lastEdit = now - lastPatch < restMs ? now : now - restMs;   // a single edit renders at once
+        lastPatch = now;
         wanted.clear();
         for (auto& played : recent)
         {
@@ -283,7 +288,8 @@ namespace hs
             {
                 const std::lock_guard lock (jobs);
                 if (wanted.empty() && running.empty() && previewJob == nullptr && ! previewRunning
-                    && requestFifo.getNumReady() == 0)
+                    && requestFifo.getNumReady() == 0
+                    && std::none_of (handovers.begin(), handovers.end(), [] (auto& h) { const int st = h.state.load(); return st == Handover::wanted || st == Handover::working; }))
                     return true;
             }
             juce::Thread::sleep (1);
@@ -343,6 +349,10 @@ namespace hs
         std::unique_lock lock (jobs);
         if (! backgroundOn.load())
             return false;
+        lock.unlock();
+        if (serveHandovers())
+            return true;
+        lock.lock();
 
         // Hits the audio thread has played.
         {
@@ -400,7 +410,8 @@ namespace hs
             return true;
         }
 
-        if (wanted.empty() || latest == nullptr)
+        // While a control is being turned every render is out of date before it is done: wait until it rests.
+        if (wanted.empty() || latest == nullptr || juce::Time::getMillisecondCounter() - lastEdit < restMs)
         {
             collectGarbage();
             return false;
@@ -453,6 +464,17 @@ namespace hs
         patchLock.exit();
     }
 
+    void Engine::leave (Handover& h)
+    {
+        h.abandoned = true;   // first, so a render thread that finishes meanwhile sees it and throws the renderer away
+        for (int from : { (int) Handover::wanted, (int) Handover::ready, (int) Handover::failed })
+        {
+            int expected = from;
+            if (h.state.compare_exchange_strong (expected, from == Handover::wanted ? Handover::idle : Handover::finished))
+                return;
+        }
+    }
+
     void Engine::release (Voice& v)
     {
         if (v.stored != nullptr)
@@ -462,6 +484,8 @@ namespace hs
             v.compiled->busy[(size_t) v.renderer] = false;
             --v.compiled->users;
         }
+        if (v.handover != nullptr)
+            leave (*v.handover);
         v = {};
     }
 
@@ -489,6 +513,7 @@ namespace hs
         for (size_t i = 0; i < numMacros; ++i)
             played.macros[i] = (juce::uint8) juce::roundToInt (juce::jlimit (0.0f, 1.0f, settings.macros[i]) * 255.0f);
         const auto key = active->usage.reduce (played, active->revision, active->patch->rootNote);
+        const auto input = key.input (active->patch->rootNote);
 
         Voice* voice = nullptr;
         for (auto& v : voices)
@@ -522,14 +547,21 @@ namespace hs
             return found != nullptr;
         };
 
-        bool ready = take (offline);
-        if (! ready && offline)
+        // While a macro moves, every hit is different: nothing is looked up or rendered ahead, it just plays.
+        const bool onTheMove = moving.load();
+        bool ready = ! onTheMove && take (offline);
+        if (! ready && offline && ! onTheMove)
         {
             // Exporting: time doesn't matter, the result does.
             store (renderHit (*active->patch, key, sampleRate, false));
             ready = take (true);
         }
-        if (! ready)
+        if (! ready && offline)
+        {
+            voice->own = std::make_unique<HitRenderer> (*active->patch, sampleRate);
+            voice->own->start (input);
+        }
+        else if (! ready)
         {
             int free = -1;
             for (int i = 0; i < liveRenderers; ++i)
@@ -559,21 +591,156 @@ namespace hs
             ++active->users;
             voice->compiled = active;
             voice->renderer = free;
-            active->renderers[(size_t) free]->start (key.input (active->patch->rootNote));
+            active->renderers[(size_t) free]->start (input);
         }
 
         voice->active = voice->held = true;
         voice->note = note;
         voice->key = key;
-        voice->position = 0;
+        voice->played = played;
+        voice->sources = input.sources;
+        voice->uses = active->usage.macros;
         voice->gain = 1.0f - settings.velocityToLevel * (1.0f - (float) velocity / 127.0f);
-        voice->fade = 1.0f;
-        voice->fadeStep = 0.0f;
         voice->age = ++ageCounter;
+        if (! onTheMove)
+            ask (*voice);
+    }
 
+    // Tells the render threads about a hit, so it is ready next time.
+    void Engine::ask (Voice& v)
+    {
+        v.asked = true;
         const auto scope = requestFifo.write (1);
         if (scope.blockSize1 > 0)
-            requests[(size_t) scope.startIndex1] = played;
+            requests[(size_t) scope.startIndex1] = v.played;
+    }
+
+    //==============================================================================
+    // Automation and hands on macros. Works out whether one is moving, and takes sounding hits along.
+    void Engine::followMacros (const Settings& settings, int numSamples, bool offline)
+    {
+        if (! macrosKnown)
+        {
+            lastMacros = settings.macros;
+            macrosKnown = true;
+        }
+        for (size_t i = 0; i < numMacros; ++i)
+            if (settings.macros[i] != lastMacros[i])
+            {
+                lastMacros[i] = settings.macros[i];
+                if (active != nullptr && active->usage.macros[i])
+                    samplesSinceMove = 0;
+            }
+        moving = samplesSinceMove < (int) (0.4 * sampleRate);
+        samplesSinceMove = std::min (samplesSinceMove + numSamples, 1 << 30);
+
+        for (auto& v : voices)
+        {
+            if (! v.active)
+                continue;
+            bool different = false;
+            for (size_t i = 0; i < numMacros; ++i)
+                // The first change has to be more than the rounding of the key, the next ones count exactly.
+                if (v.uses[i] && std::abs (settings.macros[i] - v.sources[i]) > (v.moved ? 0.0f : 0.6f / 255.0f))
+                    different = true;
+            if (different)
+            {
+                if (v.live() == nullptr)
+                    goLive (v, offline);
+                if (auto* renderer = v.live())
+                {
+                    for (size_t i = 0; i < numMacros; ++i)
+                        if (v.uses[i])
+                            v.sources[i] = settings.macros[i];
+                    renderer->moveTo (v.sources);
+                    v.moved = true;
+                }
+            }
+            else if (! moving.load() && ! v.moved && ! v.asked)
+                ask (v);   // started just after a move that is over now
+        }
+    }
+
+    void Engine::goLive (Voice& v, bool offline)
+    {
+        if (active == nullptr || v.key.revision != active->revision)
+            return;   // an older patch: let it finish as it is
+        if (offline)
+        {
+            auto renderer = std::make_unique<HitRenderer> (*active->patch, sampleRate);
+            renderer->start (v.key.input (active->patch->rootNote));
+            for (size_t left = v.position; left > 0;)
+            {
+                const auto n = std::min (left, tempL.size());
+                renderer->render (tempL.data(), tempR.data(), (int) n);
+                left -= n;
+            }
+            v.own = std::move (renderer);
+            --v.stored->users;
+            v.stored = nullptr;
+            return;
+        }
+        if (v.handover != nullptr)
+            return;
+        for (auto& h : handovers)
+            if (h.state.load() == Handover::idle)
+            {
+                h.key = v.key;
+                h.voicePosition = v.position;
+                h.abandoned = false;
+                h.state = Handover::wanted;
+                v.handover = &h;
+                return;
+            }
+    }
+
+    // Render threads.
+    bool Engine::serveHandovers()
+    {
+        for (auto& h : handovers)
+        {
+            int expected = Handover::finished;
+            if (h.state.compare_exchange_strong (expected, Handover::working))
+            {
+                h.renderer = nullptr;
+                h.state = Handover::idle;
+                return true;
+            }
+            expected = Handover::wanted;
+            if (! h.state.compare_exchange_strong (expected, Handover::working))
+                continue;
+
+            PatchPtr patch;
+            double rate = 0.0;
+            {
+                const std::lock_guard lock (jobs);
+                if (latest != nullptr && h.key.revision == latestRevision.load())
+                    patch = latest;
+                rate = sampleRate;
+            }
+            bool ok = patch != nullptr;
+            if (ok)
+            {
+                h.renderer = std::make_unique<HitRenderer> (*patch, rate);
+                h.renderer->start (h.key.input (patch->rootNote));
+                h.position = 0;
+                std::array<float, 256> l, r;
+                const auto margin = (size_t) (0.012 * rate);
+                while (ok && h.position < h.voicePosition.load() + margin)
+                {
+                    h.renderer->render (l.data(), r.data(), (int) l.size());
+                    h.position += l.size();
+                    ok = ! h.renderer->finished() && ! h.abandoned.load();
+                }
+            }
+            h.state = ok ? Handover::ready : Handover::failed;
+            // The voice may have ended meanwhile without seeing either.
+            expected = ok ? Handover::ready : Handover::failed;
+            if (h.abandoned.load())
+                h.state.compare_exchange_strong (expected, Handover::finished);
+            return true;
+        }
+        return false;
     }
 
     void Engine::handle (const juce::MidiMessage& m, const Settings& settings, double bpm, bool offline)
@@ -608,71 +775,117 @@ namespace hs
 
         for (auto& v : voices)
         {
-            if (! v.active)
-                continue;
-
-            // Live until the background render of the same hit arrives: the samples are the same, so it just carries on.
-            if (v.stored == nullptr && storeLock.tryEnter())
+            for (int done = 0; v.active && done < count;)
             {
-                if (auto* found = findStored (v.key))
+                int n = count - done;
+                if (auto* h = v.handover; h != nullptr && ! v.handedOver)
                 {
-                    ++found->users;
-                    found->lastUse = ++useCounter;
-                    v.stored = found;
+                    h->voicePosition = v.position;
+                    const int state = h->state.load();
+                    if (state == Handover::failed)
+                    {
+                        v.handover = nullptr;
+                        h->state = Handover::finished;
+                    }
+                    else if (state == Handover::ready)
+                    {
+                        // Late: the renderer catches up here, which is a few milliseconds of sound at most.
+                        while (h->position < v.position && v.position - h->position < 4096)
+                        {
+                            const auto step = std::min (v.position - h->position, tempL.size());
+                            h->renderer->render (tempL.data(), tempR.data(), (int) step);
+                            h->position += step;
+                        }
+                        if (h->position < v.position)
+                        {
+                            v.handover = nullptr;   // much too late: ask again
+                            leave (*h);
+                        }
+                        else if (h->position == v.position)
+                        {
+                            v.handedOver = v.moved = true;
+                            if (v.stored != nullptr)
+                                --v.stored->users;
+                            v.stored = nullptr;
+                            for (size_t i = 0; i < numMacros; ++i)
+                                if (v.uses[i])
+                                    v.sources[i] = lastMacros[i];
+                            h->renderer->moveTo (v.sources);
+                        }
+                        else
+                            n = (int) std::min ((size_t) n, h->position - v.position);
+                    }
                 }
-                storeLock.exit();
-                if (v.stored != nullptr)
-                {
-                    v.compiled->busy[(size_t) v.renderer] = false;
-                    --v.compiled->users;
-                    v.compiled = nullptr;
-                    v.renderer = -1;
-                }
+                renderVoice (v, left + done, right + done, n);
+                done += n;
             }
+        }
+    }
 
-            const float* sourceL = tempL.data();
-            const float* sourceR = tempR.data();
-            int available = count;
-            bool last = false;
+    void Engine::renderVoice (Voice& v, float* left, float* right, int count)
+    {
+        // Live until the background render of the same hit arrives: the samples are the same, so it just carries on.
+        if (v.stored == nullptr && ! v.moved && v.compiled != nullptr && storeLock.tryEnter())
+        {
+            if (auto* found = findStored (v.key))
+            {
+                ++found->users;
+                found->lastUse = ++useCounter;
+                v.stored = found;
+            }
+            storeLock.exit();
             if (v.stored != nullptr)
             {
-                const auto size = v.stored->left.size();
-                const auto from = std::min (v.position, size);
-                available = (int) std::min ((size_t) count, size - from);
-                sourceL = v.stored->left.data() + from;
-                sourceR = v.stored->right.data() + from;
-                last = from + (size_t) available >= size;
+                v.compiled->busy[(size_t) v.renderer] = false;
+                --v.compiled->users;
+                v.compiled = nullptr;
+                v.renderer = -1;
             }
-            else
-            {
-                auto& r = *v.compiled->renderers[(size_t) v.renderer];
-                r.render (tempL.data(), tempR.data(), count);
-                last = r.finished();
-            }
-
-            if (v.fadeStep == 0.0f)
-            {
-                juce::FloatVectorOperations::addWithMultiply (left, sourceL, v.gain, available);
-                juce::FloatVectorOperations::addWithMultiply (right, sourceR, v.gain, available);
-            }
-            else
-                for (int i = 0; i < available; ++i)
-                {
-                    v.fade = std::max (0.0f, v.fade - v.fadeStep);
-                    left[i] += sourceL[i] * v.gain * v.fade;
-                    right[i] += sourceR[i] * v.gain * v.fade;
-                }
-
-            v.position += (size_t) count;
-            if (last || v.fade <= 0.0f)
-                release (v);
         }
+
+        const float* sourceL = tempL.data();
+        const float* sourceR = tempR.data();
+        int available = count;
+        bool last = false;
+        if (v.stored != nullptr)
+        {
+            const auto size = v.stored->left.size();
+            const auto from = std::min (v.position, size);
+            available = (int) std::min ((size_t) count, size - from);
+            sourceL = v.stored->left.data() + from;
+            sourceR = v.stored->right.data() + from;
+            last = from + (size_t) available >= size;
+        }
+        else
+        {
+            auto& r = *v.live();
+            r.render (tempL.data(), tempR.data(), count);
+            last = r.finished();
+        }
+
+        if (v.fadeStep == 0.0f)
+        {
+            juce::FloatVectorOperations::addWithMultiply (left, sourceL, v.gain, available);
+            juce::FloatVectorOperations::addWithMultiply (right, sourceR, v.gain, available);
+        }
+        else
+            for (int i = 0; i < available; ++i)
+            {
+                v.fade = std::max (0.0f, v.fade - v.fadeStep);
+                left[i] += sourceL[i] * v.gain * v.fade;
+                right[i] += sourceR[i] * v.gain * v.fade;
+            }
+
+        v.position += (size_t) count;
+        if (last || v.fade <= 0.0f)
+            release (v);
     }
 
     void Engine::process (juce::AudioBuffer<float>& buffer, const juce::MidiBuffer& midi, const Settings& settings,
                           double bpm, bool offline)
     {
         adoptPatch (offline);
+        followMacros (settings, buffer.getNumSamples(), offline);
         buffer.clear();
         if (buffer.getNumChannels() < 2)
             return;
@@ -700,7 +913,7 @@ namespace hs
         for (auto& v : voices)
         {
             playing += v.active ? 1 : 0;
-            live += v.active && v.compiled != nullptr ? 1 : 0;
+            live += v.active && v.live() != nullptr ? 1 : 0;
         }
         liveCount = live;
         playingCount = playing;

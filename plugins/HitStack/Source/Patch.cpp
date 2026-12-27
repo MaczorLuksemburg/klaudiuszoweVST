@@ -50,6 +50,8 @@ namespace hs
             case Unit::ratio:     return juce::String (v, 1) + ":1";
             case Unit::pan:       return std::abs (v) < 0.5f ? juce::String ("C")
                                                              : juce::String (std::abs (v), 0) + (v < 0.0f ? " L" : " R");
+            case Unit::count:     return juce::String (juce::roundToInt (v));
+            case Unit::degrees:   return juce::String (juce::roundToInt (v)) + juce::String (juce::CharPointer_UTF8 ("\xc2\xb0"));
             case Unit::plain:     break;
         }
         return juce::String (v, 2);
@@ -72,6 +74,7 @@ namespace hs
     {
         if (unit == Unit::semitones || unit == Unit::dB) return range * (max - min);
         if (unit == Unit::hz)                            return range * std::log2 (max / min);
+        if (unit == Unit::count)                         return range * (max - min);
         return range * 100.0f;
     }
 
@@ -85,7 +88,7 @@ namespace hs
         const float v = rangeToUnits (range);
         const auto number = std::abs (v - std::round (v)) < 0.05f ? juce::String (juce::roundToInt (v)) : juce::String (v, 1);
         return juce::String (juce::CharPointer_UTF8 ("\xc2\xb1")) + number
-             + (unit == Unit::semitones ? " st" : unit == Unit::dB ? " dB" : unit == Unit::hz ? " oct" : " %");
+             + (unit == Unit::semitones ? " st" : unit == Unit::dB ? " dB" : unit == Unit::hz ? " oct" : unit == Unit::count ? "" : " %");
     }
 
     float ParamDef::defaultRange() const
@@ -100,6 +103,7 @@ namespace hs
         if (unit == Unit::semitones) return { 1.0f, 2.0f, 5.0f, 7.0f, 12.0f, 24.0f, 36.0f, 48.0f };
         if (unit == Unit::dB)        return { 3.0f, 6.0f, 12.0f, 24.0f, 48.0f };
         if (unit == Unit::hz)        return { 0.5f, 1.0f, 2.0f, 4.0f, 6.0f };
+        if (unit == Unit::count)     return { 10.0f, 25.0f, 50.0f, 100.0f, 200.0f };
         return { 10.0f, 25.0f, 50.0f, 100.0f };
     }
 
@@ -185,7 +189,35 @@ namespace hs
                 { "mix",     "Mix",        0.0f, 100.0f,  25.0f,  S::linear, U::percent,   true,  "At 50 % dry and reverb are both at full level" } },
               {},
               -1, { revP::decay, revP::mix },
-              { { false, revP::size }, { false, revP::preDelay }, { false, revP::damp }, { false, revP::lowCut } } }
+              { { false, revP::size }, { false, revP::preDelay }, { false, revP::damp }, { false, revP::lowCut } } },
+            { "ringmod", "Ring Mod", "Multiplies the sound by a wave: bells, metal, robots, and tremolo when it is slow. 4x oversampled",
+              { { "freq",    "Frequency",  1.0f, 12000.0f, 220.0f, S::log,   U::hz,        true,  "Frequency of the wave" },
+                { "mix",     "Mix",        0.0f, 100.0f,  100.0f, S::linear, U::percent,   true,  "Dry / modulated" },
+                { "spread",  "Spread",  -100.0f, 100.0f,  0.0f,   S::linear, U::percent,   true,  "Moves the left and right frequency apart, up to an octave each way" },
+                { "carrier", "Carrier",    0.0f, 100.0f,  0.0f,   S::linear, U::percent,   true,  "0 % is ring modulation; towards 100 % the original pitch stays in (amplitude modulation)" },
+                { "phase",   "Phase",      0.0f, 360.0f,  0.0f,   S::linear, U::degrees,   false, "Where the wave starts: 90 degrees keeps the attack of a drum" } },
+              { { "shape", "Shape", { "Sine", "Triangle", "Square" }, 0 },
+                { "notes", "Notes", { "Fixed", "Follow" }, 0 } },
+              ringP::shape, { ringP::freq, ringP::mix },
+              { { false, ringP::spread }, { false, ringP::carrier }, { false, ringP::phase }, { true, ringP::notes } } },
+            { "allpass", "Allpass", "Up to 200 allpass filters in a row: smears the sound around one frequency into zaps and laser kicks. Mix below 100 % makes notches",
+              { { "freq",    "Frequency", 20.0f, 20000.0f, 150.0f, S::log,   U::hz,        true,  "Frequencies around this one come out latest" },
+                { "stages",  "Stages",     0.0f, 200.0f,  30.0f,  S::linear, U::count,     true,  "How many filters: more is a longer smear" },
+                { "pinch",   "Pinch",      0.1f, 10.0f,   0.7f,   S::log,    U::plain,     true,  "Higher smears a narrower range, for longer" },
+                { "spread",  "Spread",  -100.0f, 100.0f,  0.0f,   S::linear, U::percent,   true,  "Moves the left and right frequency apart, up to an octave each way" },
+                { "mix",     "Mix",        0.0f, 100.0f,  100.0f, S::linear, U::percent,   true,  "100 % only smears; in between, notches appear" } },
+              {},
+              -1, { apP::freq, apP::stages }, { { false, apP::pinch }, { false, apP::spread }, { false, apP::mix } } },
+            { "erode", "Erode", "Digital grit from noise. The first three modes shake a tiny delay with noise or a sine; Add puts noise on top instead",
+              { { "amount",  "Amount",     0.0f, 100.0f,  35.0f,  S::linear, U::percent,   true,  "How rough it gets" },
+                { "freq",    "Frequency", 20.0f, 20000.0f, 5000.0f, S::log,  U::hz,        true,  "Where the noise (or the sine) sits" },
+                { "width",   "Width",      0.0f, 100.0f,  50.0f,  S::linear, U::percent,   true,  "Narrow whistle to wide hiss" },
+                { "follow",  "Follow",     0.0f, 100.0f,  0.0f,   S::linear, U::percent,   true,  "How closely the effect follows the level of the sound" },
+                { "take",    "Take",       1.0f, 64.0f,   1.0f,   S::linear, U::count,     false, "Another roll of the same noise. Assign Velocity for hits that differ" },
+                { "mix",     "Mix",        0.0f, 100.0f,  100.0f, S::linear, U::percent,   true,  "Dry / eroded" } },
+              { { "mode", "Mode", { "Noise", "Wide noise", "Sine", "Add noise", "Add wide" }, 0 } },
+              erodeP::mode, { erodeP::amount, erodeP::freq },
+              { { false, erodeP::width }, { false, erodeP::follow }, { false, erodeP::take }, { false, erodeP::mix } } }
         }};
         return defs[(size_t) type];
     }

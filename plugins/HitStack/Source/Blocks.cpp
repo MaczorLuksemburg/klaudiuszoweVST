@@ -85,7 +85,9 @@ namespace hs::ui
         const bool busy = std::any_of (controls.begin(), controls.end(), [] (auto& k) { return k->isBusy(); });
         const auto lineColour = juce::Colours::white.withAlpha (busy ? 0.7f : 0.38f);
         const auto fillColour = juce::Colours::white.withAlpha (busy ? 0.13f : 0.075f);
-        const auto area = getLocalBounds().toFloat().reduced (1.0f).withTrimmedTop ((float) headerHeight);
+        // Below the title and the menu, so those stay a section of their own.
+        const auto area = getLocalBounds().toFloat().reduced (1.0f).withTrimmedTop ((float) pictureTop());
+        g.reduceClipRegion (area.toNearestInt());
 
         // y in 0..1 over x in 0..1, filled down to `floor`
         const auto curve = [&] (const std::function<float (float)>& f, float floor)
@@ -186,6 +188,45 @@ namespace hs::ui
                 if (trace != nullptr)
                     curve ([&] (float x) { return 0.9f + db (traced (x)) / 66.0f; }, 0.0f);
                 break;
+            case ModuleType::ringMod:      // the wave the sound is multiplied by; faster is denser
+            {
+                const float cycles = 1.0f + 5.0f * module.def().params[ringP::freq].toNorm (value (ringP::freq));
+                const float am = value (ringP::carrier) * 0.01f, start = value (ringP::phase) / 360.0f;
+                const int wave = module.choices[ringP::shape];
+                curve ([=] (float x)
+                {
+                    const float t = x * cycles + start, u = t - std::floor (t);
+                    const float c = wave == 0 ? std::sin (juce::MathConstants<float>::twoPi * u) : wave == 2 ? (u < 0.5f ? 1.0f : -1.0f)
+                                  : u < 0.25f ? 4.0f * u : u < 0.75f ? 2.0f - 4.0f * u : 4.0f * u - 4.0f;
+                    return 0.5f + 0.4f * (c + am * (0.5f - 0.5f * c));
+                }, 0.5f);
+                break;
+            }
+            case ModuleType::allpass:      // how late each frequency comes out: 1 ms near the bottom, 1 s at the top
+            {
+                const float centre = value (apP::freq), pinch = value (apP::pinch), count = value (apP::stages);
+                curve ([=] (float x)
+                {
+                    const float w = hz (x) / centre, d = 1.0f - w * w, k = w / pinch;
+                    const float seconds = count * (1.0f + w * w) / pinch / (d * d + k * k) / (juce::MathConstants<float>::pi * centre);
+                    return 0.06f + 0.84f * std::log (1.0f + seconds * 1000.0f) / std::log (1001.0f);
+                }, 0.0f);
+                break;
+            }
+            case ModuleType::erode:        // the band of noise (or the sine), as high as the amount
+            {
+                const bool sine = module.choices[erodeP::mode] == 2;
+                const float centre = value (erodeP::freq), q = sine ? 40.0f : 12.0f * std::pow (0.025f, value (erodeP::width) * 0.01f);
+                const float high = std::sqrt (value (erodeP::amount) * 0.01f);
+                curve ([=] (float x)
+                {
+                    using C = dsp::SvfCoefs;
+                    const float shape = juce::jlimit (0.0f, 1.0f, 1.0f + db (C::magnitude (C::bandPass, centre, q, 0.0f, 48000.0f, hz (x))) / 30.0f);
+                    const auto grain = (juce::uint32) (x * 80.0f) * 2654435761u;
+                    return 0.06f + 0.84f * high * shape * (sine ? 1.0f : 1.0f - 0.35f * (float) (grain >> 24) / 255.0f);
+                }, 0.0f);
+                break;
+            }
             case ModuleType::sample:
             case ModuleType::control:
             case ModuleType::numTypes: break;
@@ -294,7 +335,10 @@ namespace hs::ui
         else if (e.x < 24)
             ui.processor.edit ([id = module.id] (Patch& p) { auto* q = p.find (id); q->on = ! q->on; });
         else
+        {
             moving = true;
+            beginDragAutoRepeat (30);   // keeps scrolling at the edge
+        }
     }
 
     void ModuleBlock::mouseDrag (const juce::MouseEvent& e)
@@ -348,6 +392,10 @@ namespace hs::ui
     ChainView::ChainView (UiState& s) : ui (s)
     {
         addAndMakeVisible (add);
+        addChildComponent (bar);
+        bar.setAutoHide (false);
+        bar.addListener (this);
+        bar.setColour (juce::ScrollBar::thumbColourId, palette().track.brighter (0.25f));
         add.setTooltip ("Add an effect. They run left to right, and the same one can be used several times");
         add.onClick = [this] { showAddMenu (add, (int) effects.size()); };
         refresh();
@@ -358,13 +406,21 @@ namespace hs::ui
         juce::PopupMenu menu;
         menu.setLookAndFeel (&getLookAndFeel());
         const bool room = (int) effects.size() < maxModules;
-        for (auto t : { ModuleType::distortion, ModuleType::compressor, ModuleType::filter, ModuleType::eq, ModuleType::transient, ModuleType::reverb, ModuleType::control })
+        for (auto t : { ModuleType::distortion, ModuleType::erode, ModuleType::ringMod,
+                        ModuleType::compressor, ModuleType::transient,
+                        ModuleType::filter, ModuleType::eq, ModuleType::allpass,
+                        ModuleType::reverb, ModuleType::control })
+        {
+            if (t == ModuleType::compressor || t == ModuleType::filter || t == ModuleType::reverb)
+                menu.addSeparator();
             menu.addItem (defOf (t).name, room, false, [this, t, position]
             {
                 juce::uint32 id = 0;
                 ui.processor.edit ([&] (Patch& p) { id = p.addEffect (ui.layer, position, t).id; });
+                added = id;
                 ui.select ({ id, defOf (t).knobs.front() });
             });
+        }
         menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (target).withDeletionCheck (*this));
     }
 
@@ -379,7 +435,8 @@ namespace hs::ui
     void ChainView::refresh()
     {
         const auto patch = ui.processor.getPatch();
-        layer = ui.layer;
+        if (std::exchange (layer, ui.layer) != ui.layer)
+            offset = 0.0;
         const Layer* current = layer >= 0 && layer < (int) patch->layers.size() ? &patch->layers[(size_t) layer] : nullptr;
         const auto& list = current != nullptr ? current->effects : patch->sumEffects;
 
@@ -423,23 +480,44 @@ namespace hs::ui
         for (size_t i = 0; i < effects.size(); ++i)
             effects[i]->refresh (list[i]);
         resized();
-    }
-
-    int ChainView::rows() const
-    {
-        const int cells = numCells() + (showsAddCell() ? 1 : 0);
-        return cells > perRow ? 2 : 1;
+        if (added != 0 && block (added) != nullptr)
+            reveal (std::exchange (added, 0));
     }
 
     juce::Rectangle<int> ChainView::cell (int index) const
     {
-        const float step = (float) (getWidth() + gap) / (float) perRow;
-        const int x = juce::roundToInt ((float) (index % perRow) * step), right = juce::roundToInt ((float) (index % perRow + 1) * step) - gap;
-        return { x, (index / perRow) * (blockHeight + gap), right - x, blockHeight };
+        const int x = juce::roundToInt ((float) index * step() - (float) offset), right = juce::roundToInt ((float) (index + 1) * step() - (float) offset) - gap;
+        return { x, 0, right - x, blockHeight };
+    }
+
+    void ChainView::scrollTo (double position)
+    {
+        const double next = juce::jlimit (0.0, scrollRange(), position);
+        if (next != offset)
+        {
+            offset = next;
+            resized();
+        }
+    }
+
+    void ChainView::reveal (juce::uint32 id)
+    {
+        if (const auto* b = block (id))
+            scrollTo (b->getX() < 0 ? offset + b->getX() : offset + std::max (0, b->getRight() - getWidth()));
+    }
+
+    void ChainView::mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails& w)
+    {
+        scrollTo (offset - (std::abs (w.deltaX) > std::abs (w.deltaY) ? w.deltaX : w.deltaY) * (w.isReversed ? -1.0f : 1.0f) * step() * 2.0f);
     }
 
     void ChainView::resized()
     {
+        offset = juce::jlimit (0.0, scrollRange(), offset);
+        bar.setBounds (0, blockHeight + 3, getWidth(), scrollHeight - 4);
+        bar.setVisible (scrollRange() > 0.5);
+        bar.setRangeLimits (0.0, contentWidth(), juce::dontSendNotification);
+        bar.setCurrentRange (offset, getWidth(), juce::dontSendNotification);
         if (source != nullptr)
             source->setBounds (cell (0));
         for (int i = 0; i < (int) effects.size(); ++i)
@@ -452,13 +530,10 @@ namespace hs::ui
         for (int i = 0; i < (int) between.size(); ++i)
         {
             const int at = firstEffect() + i;
-            const bool last = i == (int) effects.size();
-            // Before cell `at`, or after the last block when it ends its row.
-            const auto c = last && at > 0 ? cell (at - 1) : cell (at);
-            const int x = last && at > 0 ? c.getRight() + gap / 2 : c.getX() - gap / 2;
-            auto zone = juce::Rectangle<int> (x - 8, c.getY() + 40, 16, c.getHeight() - 80);
-            between[(size_t) i]->setBounds (zone.constrainedWithin (getLocalBounds()));
-            between[(size_t) i]->setVisible (room && ! (last && showsAddCell()));
+            const auto c = cell (at);
+            const auto zone = juce::Rectangle<int> (c.getX() - gap / 2 - 8, 40, 16, blockHeight - 80);
+            between[(size_t) i]->setBounds (zone);
+            between[(size_t) i]->setVisible (room && i < (int) effects.size() && zone.getX() >= 0 && zone.getRight() <= getWidth());
             between[(size_t) i]->toFront (false);
         }
     }
@@ -477,13 +552,14 @@ namespace hs::ui
     void ChainView::dragBlock (juce::uint32, juce::Point<int> screen)
     {
         const auto p = getLocalPoint (nullptr, screen);
+        if (p.x < 24)
+            scrollTo (offset - 14.0);
+        else if (p.x > getWidth() - 24)
+            scrollTo (offset + 14.0);
         dropAt = 0;
         for (auto& e : effects)
-        {
-            const auto b = e->getBounds();
-            if (p.y > b.getBottom() + gap || (p.y >= b.getY() - gap && p.x > b.getCentreX()))
+            if (p.x > e->getBounds().getCentreX())
                 ++dropAt;
-        }
         repaint();
     }
 

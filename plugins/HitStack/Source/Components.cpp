@@ -503,7 +503,8 @@ namespace hs::ui
         onButton.setTooltip ("Switches this envelope off without losing it");
         onButton.setColour (juce::TextButton::buttonOnColourId, colours::edit);
         clearButton.setTooltip ("Removes the envelope's points (undo brings them back)");
-        assignButton.setTooltip ("Add a modulation source. You can also drag one from the tiles below onto any control");
+        assignButton.setTooltip ("Lets a macro, the velocity or the pitch move this control. You can also drag a tile from below onto it");
+        assignButton.setColour (juce::TextButton::textColourOffId, colours::mod);
         for (auto* c : std::initializer_list<juce::Component*> { &view, &fit, &onButton, &clearButton, &assignButton, &doneButton, &resetButton, &range })
             addAndMakeVisible (c);
 
@@ -641,7 +642,7 @@ namespace hs::ui
 
     void EditBar::resized()
     {
-        auto r = getLocalBounds().reduced (0, 2);
+        auto r = getLocalBounds();
         doneButton.setBounds (r.withLeft (r.getRight() - 64));
         resetButton.setBounds (r.withLeft (r.getRight() - 134).withWidth (64));
         fit.setBounds (r.removeFromRight (42));
@@ -659,7 +660,7 @@ namespace hs::ui
             clearButton.setBounds (r.removeFromLeft (52));
             r.removeFromLeft (18);
         }
-        const int plus = assignButton.isVisible() ? 28 : 0;
+        const int plus = assignButton.isVisible() ? 104 : 0;
         const int width = bars.empty() ? 0 : std::min (132, (r.getWidth() - plus) / (int) bars.size() - 5);
         for (auto& b : bars)
         {

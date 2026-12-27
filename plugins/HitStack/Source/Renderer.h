@@ -13,17 +13,19 @@ namespace hs
     struct HitInput
     {
         int note = 60;
+        float semitones = 0.0f;   // from the root
         SourceValues sources {};
         double bpm = 120.0;
     };
 
-    // One parameter during a hit: a constant, or a value per sample when an envelope is drawn.
+    // One parameter during a hit: a constant, or a value per sample when an envelope is drawn or a macro is moving.
     class ParamPlayer
     {
     public:
         void prepare (const ParamDef&, const Param&, double sampleRate);
         void start (const SourceValues&);
-        bool isConstant() const { return ! hasEnvelope; }
+        void moveTo (const SourceValues&);      // during a hit: glides there in 10 ms
+        bool isConstant() const { return ! hasEnvelope && rampLeft == 0; }
         float value() const     { return constant; }                    // constant parameters only
         void fill (float* dest, juce::int64 time, int count);           // time in samples since the layer started
 
@@ -36,6 +38,8 @@ namespace hs
         float firstOffset = 0.0f, constant = 0.0f, base = 0.0f;
         bool hasEnvelope = false;
         size_t cursor = 0;
+        int rampLength = 480, rampLeft = 0;
+        float rampStep = 0.0f, rampTarget = 0.0f;
     };
 
     // One running effect block.
@@ -47,9 +51,11 @@ namespace hs
         virtual ~Effect() = default;
         static std::unique_ptr<Effect> create (const Module&, double sampleRate);
 
-        void start (const SourceValues&);
+        void start (const HitInput&);
+        void moveTo (const SourceValues&);
         virtual int latency() const { return 0; }
         virtual int tailSamples() const { return 0; }                    // longest silent gap inside its tail
+        virtual bool ringing() const { return false; }                   // still has sound inside, though none comes out
         juce::uint32 id() const { return module.id; }
         float meter() const { return meterValue; }                       // what the block's picture shows, see Traces
         virtual void process (float* left, float* right, int count, juce::int64 time) = 0;
@@ -68,6 +74,8 @@ namespace hs
         float sampleRate;
         std::array<ParamPlayer, maxParams> players;
         std::array<std::array<float, maxBlock>, maxParams> buffers {};
+        std::array<bool, maxParams> filled {};                            // buffer holds more than the constant
+        float semitones = 0.0f;
     };
 
     // What blocks really did to a hit, one value per 64 samples, for the pictures behind their knobs: gain in dB for
@@ -84,6 +92,7 @@ namespace hs
         void start (const HitInput&, bool withDelay);
         bool add (float* left, float* right, int count, juce::int64 time);   // mixes in; false once it has ended
         bool ended() const { return done; }
+        void moveTo (const SourceValues&);
         void collect (Traces* t) { traces = t; }
 
     private:
@@ -117,6 +126,7 @@ namespace hs
         HitRenderer (const Patch&, double sampleRate, int soloLayer = -1);
 
         void start (const HitInput&);
+        void moveTo (const SourceValues&);   // macros turned while the hit sounds; such a hit can't be stored
         void render (float* left, float* right, int count);   // overwrites
         bool finished() const { return ended && fifoRead >= fifoSize; }
         void collect (Traces*);   // of the solo layer, or of the sum effects

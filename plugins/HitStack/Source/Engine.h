@@ -107,12 +107,13 @@ namespace hs
         Stats stats() const;
         void setBackgroundRendering (bool shouldRun) { backgroundOn = shouldRun; }   // tests and benchmarks
         bool waitUntilIdle (int timeoutMs);                                          // tests
+        bool macrosMoving() const { return moving.load(); }
 
         // Audio thread. `offline` renders everything to the end first, so an export never depends on timing.
         void process (juce::AudioBuffer<float>&, const juce::MidiBuffer&, const Settings&, double bpm, bool offline);
 
     private:
-        static constexpr int numVoices = 24, liveRenderers = 4, maxStored = 384, maxRecent = 24;
+        static constexpr int numVoices = 24, liveRenderers = 8, numHandovers = 8, maxStored = 384, maxRecent = 24;
         static constexpr size_t maxBytes = (size_t) 256 * 1024 * 1024;
 
         struct Stored
@@ -135,17 +136,44 @@ namespace hs
             std::atomic<int> users { 0 };
         };
 
+        // A stored hit whose macros start to move has to go on live. A render thread runs a fresh renderer up to a bit
+        // past where the voice is; when the voice gets there, both are identical, so it changes over unheard.
+        struct Handover
+        {
+            enum State { idle, wanted, working, ready, failed, finished };
+            std::atomic<int> state { idle };
+            std::atomic<bool> abandoned { false };
+            std::atomic<size_t> voicePosition { 0 };
+            HitKey key;
+            std::unique_ptr<HitRenderer> renderer;
+            size_t position = 0;
+        };
+
         struct Voice
         {
             bool active = false, held = false;
             int note = 0;
             HitKey key;
+            SourceValues sources {};
+            std::array<bool, numMacros> uses {};
+            bool moved = false;          // macros changed during the hit: it is nobody's stored render any more
+            bool asked = false;          // its render has been requested
             Stored* stored = nullptr;
             Compiled* compiled = nullptr;
-            int renderer = -1;
+            int renderer = -1;           // of the compiled patch
+            Handover* handover = nullptr;
+            bool handedOver = false;
+            std::unique_ptr<HitRenderer> own;   // offline only
+            HitKey played;
             size_t position = 0;
             float gain = 1.0f, fade = 1.0f, fadeStep = 0.0f;
             juce::uint32 age = 0;
+
+            HitRenderer* live() const
+            {
+                return own != nullptr ? own.get() : handedOver ? handover->renderer.get()
+                     : compiled != nullptr ? compiled->renderers[(size_t) renderer].get() : nullptr;
+            }
         };
 
         bool renderSomething() override;
@@ -157,6 +185,12 @@ namespace hs
         void handle (const juce::MidiMessage&, const Settings&, double bpm, bool offline);
         void noteOn (int note, int velocity, const Settings&, double bpm, bool offline);
         void renderVoices (float* left, float* right, int count);
+        void renderVoice (Voice&, float* left, float* right, int count);
+        void followMacros (const Settings&, int numSamples, bool offline);
+        void goLive (Voice&, bool offline);
+        void leave (Handover&);
+        void ask (Voice&);
+        bool serveHandovers();
         void release (Voice&);
         void fadeOut (Voice&, float ms);
         void adoptPatch (bool wait);
@@ -172,6 +206,11 @@ namespace hs
         std::array<float, 512> tempL {}, tempR {};
         std::array<float, 64> tailL {}, tailR {};      // the last bit of a voice that had to give up its renderer
         int tailLeft = 0;
+        std::array<float, numMacros> lastMacros {};
+        bool macrosKnown = false;
+        int samplesSinceMove = 1 << 30;
+        std::atomic<bool> moving { false };
+        std::array<Handover, numHandovers> handovers;
 
         // Shared under short spin locks; the audio thread only ever tries them.
         juce::SpinLock patchLock;
@@ -196,6 +235,8 @@ namespace hs
         std::vector<HitKey> running;
         struct PreviewJob { PatchPtr patch; int layer; HitKey hit; };
         std::unique_ptr<PreviewJob> previewJob;
+        static constexpr juce::uint32 restMs = 200;
+        juce::uint32 lastEdit = 0, lastPatch = 0;
         bool previewRunning = false;
         PreviewPtr preview;
         std::atomic<int> previewSerial { 0 };

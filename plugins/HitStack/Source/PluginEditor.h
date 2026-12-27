@@ -41,7 +41,7 @@ private:
     std::vector<std::unique_ptr<hs::ui::LayerStrip>> strips;
     std::vector<std::unique_ptr<hs::ui::SourceTile>> sources;
 
-    int seenPatch = -1, seenSelection = -1, seenLayer = -2, seenPreview = -1, seenLayers = 0, seenRows = 1, laidOutLayers = 0;
+    int seenPatch = -1, seenSelection = -1, seenLayer = -2, seenPreview = -1, seenLayers = 0, laidOutLayers = 0;
     float seenOut = 1000.0f;
     hs::HitKey seenHit;
     juce::String status;

@@ -28,6 +28,7 @@ namespace hs::ui
     private:
         static constexpr int headerHeight = 26;
         bool isSample() const { return module.type == ModuleType::sample; }
+        int pictureTop() const { return headerHeight + (menu != nullptr ? 29 : 0); }
         void paintPicture (juce::Graphics&);
         void showMenu();
 
@@ -44,17 +45,20 @@ namespace hs::ui
         juce::TextButton remove { "x" };
     };
 
-    // The chain of the current layer, eight equal blocks to a row and a second row when it gets longer, so
-    // everything is always in view.
-    class ChainView : public juce::Component
+    // The chain of the current layer in one row, eight blocks wide. Longer chains scroll: the bar below (its room is
+    // always kept, so nothing jumps), and the mouse wheel anywhere but on a control.
+    class ChainView : public juce::Component, private juce::ScrollBar::Listener
     {
     public:
-        static constexpr int perRow = 8, gap = 6, blockHeight = 218;
+        static constexpr int perRow = 8, gap = 6, blockHeight = 218, scrollHeight = 12;
+        static constexpr int height = blockHeight + scrollHeight;
 
         explicit ChainView (UiState&);
         void refresh();
-        int rows() const;
-        static int heightFor (int rows) { return rows * blockHeight + (rows - 1) * gap; }
+        void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
+        void scrollTo (double position);
+        double scrolled() const { return offset; }
+        double scrollRange() const { return std::max (0.0, contentWidth() - getWidth()); }
         void resized() override;
         void paintOverChildren (juce::Graphics&) override;
         void showAddMenu (juce::Component& target, int position);
@@ -76,14 +80,21 @@ namespace hs::ui
 
         int firstEffect() const { return source != nullptr ? 1 : 0; }
         int numCells() const { return firstEffect() + (int) effects.size(); }
-        bool showsAddCell() const { return (int) effects.size() < maxModules && (numCells() % perRow != 0 || numCells() == 0); }
+        bool showsAddCell() const { return (int) effects.size() < maxModules; }
+        float step() const { return (float) (getWidth() + gap) / (float) perRow; }
+        double contentWidth() const { return (double) (step() * (float) (numCells() + (showsAddCell() ? 1 : 0))) - gap; }
         juce::Rectangle<int> cell (int index) const;
+        void reveal (juce::uint32 id);
+        void scrollBarMoved (juce::ScrollBar*, double start) override { scrollTo (start); }
 
         UiState& ui;
         std::unique_ptr<ModuleBlock> source;
         std::vector<std::unique_ptr<ModuleBlock>> effects;
         std::vector<std::unique_ptr<AddButton>> between;
         AddButton add { true };
+        juce::ScrollBar bar { false };
+        double offset = 0.0;
+        juce::uint32 added = 0;
         int layer = -2, dropAt = -1;
     };
 }

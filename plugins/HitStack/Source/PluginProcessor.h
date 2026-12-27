@@ -55,6 +55,7 @@ public:
     hs::HitKey viewHit() const;
     void audition() { auditionPending = true; }
     double currentBpm() const { return bpm.load(); }
+    bool isPlaying() const { return playing.load(); }   // the host's transport
 
     juce::AudioProcessorValueTreeState apvts;
     hs::Engine engine;
@@ -78,6 +79,7 @@ private:
     std::atomic<float>* triggerValue = nullptr;
     std::atomic<float>* releaseValue = nullptr;
     std::atomic<double> bpm { 120.0 };
+    std::atomic<bool> playing { false };
     std::atomic<bool> auditionPending { false };
     std::atomic<int> rootNote { 60 };
     juce::MidiBuffer midiWithAudition;

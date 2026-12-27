@@ -7,7 +7,7 @@ namespace hs::ui
     // The big display. Usually the waveform with the selected control's envelope on top: the original stays put, the
     // rendered sound follows every change, and the envelope stays exactly where it was drawn, whatever the knob does
     // (its middle line is the knob). The strip above holds the trim and fade handles. While a block's curve is being
-    // drawn (UiState::drawing), the whole display is that curve instead.
+    // drawn (UiState::drawing), the curve takes the left part and the sound it makes stays in view next to it.
     class WaveEditor : public juce::Component, public juce::FileDragAndDropTarget, public juce::SettableTooltipClient
     {
     public:
@@ -43,7 +43,9 @@ namespace hs::ui
         enum class Drag { none, point, bend, delay, handle, handleBend, curvePoint };
         static constexpr float inset = 10.0f, stripHeight = 18.0f, axisHeight = 17.0f;
 
-        juce::Rectangle<float> plot() const { return getLocalBounds().toFloat().withTrimmedTop (stripHeight).withTrimmedBottom (axisHeight); }
+        juce::Rectangle<float> whole() const { return getLocalBounds().toFloat().withTrimmedTop (stripHeight).withTrimmedBottom (axisHeight); }
+        juce::Rectangle<float> curvePlot() const { return whole().withWidth (whole().getHeight() * 1.5f); }   // while drawing
+        juce::Rectangle<float> plot() const { return drawn() != nullptr ? whole().withLeft (curvePlot().getRight() + 8.0f) : whole(); }
         float xOf (double ms) const;
         double msAt (float x) const;
         float yOf (float offset) const;        // envelope offset -1..1

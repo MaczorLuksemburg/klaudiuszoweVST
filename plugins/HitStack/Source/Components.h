@@ -177,7 +177,7 @@ namespace hs::ui
         float amount = 0.0f, dragAmount = 0.0f, lastX = 0.0f;
     };
 
-    // One line above the waveform: what is being edited, its envelope's range, and what modulates it.
+    // One line between the waveform and the blocks: what is being edited, its envelope's range, and what modulates it.
     class EditBar : public juce::Component
     {
     public:
@@ -193,7 +193,7 @@ namespace hs::ui
         void showRangeMenu();
 
         UiState& ui;
-        juce::TextButton onButton { "Envelope" }, clearButton { "Clear" }, assignButton { "+" }, doneButton { "Done" }, resetButton { "Reset" };
+        juce::TextButton onButton { "Envelope" }, clearButton { "Clear" }, assignButton { "+ Modulation" }, doneButton { "Done" }, resetButton { "Reset" };
         AmountBar range;
         struct SourceBar : AmountBar { int source = 0; };
         std::vector<std::unique_ptr<SourceBar>> bars;

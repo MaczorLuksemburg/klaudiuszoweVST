@@ -69,8 +69,11 @@ void HitStackProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
 
     if (auto* head = getPlayHead())
         if (const auto position = head->getPosition())
+        {
+            playing = position->getIsPlaying();
             if (const auto tempo = position->getBpm())
                 bpm = *tempo;
+        }
 
     hs::Engine::Settings settings;
     for (size_t i = 0; i < settings.macros.size(); ++i)

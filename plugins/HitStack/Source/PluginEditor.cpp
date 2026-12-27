@@ -96,12 +96,11 @@ void HitStackMainView::update()
             s->refresh();
         for (auto& s : sources)
             s->refresh();
-        if (std::exchange (seenRows, chain.rows()) != chain.rows())
-            resized();
     }
 
-    // Macros and tempo change the picture as well.
-    if (const auto hit = processor.viewHit(); ! (hit == seenHit))
+    // Macros and tempo change the picture as well. Automation doesn't redraw it until it rests: the CPU is for the sound.
+    if (const auto hit = processor.viewHit(); ! (hit == seenHit)
+        && ! (processor.isPlaying() && processor.engine.macrosMoving() && hit.revision == seenHit.revision))
     {
         seenHit = hit;
         processor.engine.requestPreview (processor.getPatch(), ui.layer, hit);
@@ -179,13 +178,11 @@ void HitStackMainView::resized()
     place (play, 76);
 
     auto r = getLocalBounds().reduced (margin, 0).withTrimmedTop (headerHeight).withTrimmedBottom (margin);
-    bar.setBounds (r.removeFromTop (30));
-    r.removeFromTop (3);
-
     auto bottom = r.removeFromBottom (bottomHeight);
-    r.removeFromBottom (8);
-    chain.setBounds (r.removeFromBottom (ChainView::heightFor (chain.rows())));
-    r.removeFromBottom (5);
+    chain.setBounds (r.removeFromBottom (ChainView::height));
+    r.removeFromBottom (7);
+    bar.setBounds (r.removeFromBottom (26));
+    r.removeFromBottom (6);
     wave.setBounds (r);
 
     constexpr int tile = 84, gap = 6;

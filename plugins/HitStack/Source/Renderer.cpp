@@ -13,6 +13,7 @@ namespace hs
     {
         def = &d;
         param = p;
+        rampLength = juce::jmax (1, juce::roundToInt (0.01 * sampleRate));
         segments.clear();
         hasEnvelope = d.envelope && p.env.active();
         if (! hasEnvelope)
@@ -38,6 +39,7 @@ namespace hs
     void ParamPlayer::start (const SourceValues& sources)
     {
         cursor = 0;
+        rampLeft = 0;
         bool modulated = false;
         for (float m : param.mod)
             modulated = modulated || m != 0.0f;
@@ -45,29 +47,47 @@ namespace hs
         constant = modulated ? def->fromNorm (base) : param.value;   // untouched values stay exact
     }
 
+    void ParamPlayer::moveTo (const SourceValues& sources)
+    {
+        const float target = modulatedNorm (*def, param, sources);
+        if (target == (rampLeft > 0 ? rampTarget : base))
+            return;
+        rampTarget = target;
+        rampLeft = rampLength;
+        rampStep = (target - base) / (float) rampLength;
+    }
+
     void ParamPlayer::fill (float* dest, int64 time, int count)
     {
-        if (! hasEnvelope)
+        if (isConstant())
         {
             std::fill (dest, dest + count, constant);
             return;
         }
         for (int i = 0; i < count; ++i)
         {
-            const double t = (double) (time + i);
-            while (cursor + 1 < segments.size() && t >= segments[cursor + 1].start)
-                ++cursor;
-            const auto& s = segments[cursor];
-            float offset = firstOffset;
-            if (t >= s.start)
+            if (rampLeft > 0)
+                base = --rampLeft == 0 ? rampTarget : base + rampStep;
+            float offset = 0.0f;
+            if (hasEnvelope)
             {
-                float x = (float) ((t - s.start) * s.inverseLength);
-                if (s.curve != 0.0f)
-                    x = (std::exp (s.curve * x) - 1.0f) * s.scale;
-                offset = s.from + (s.to - s.from) * x;
+                const double t = (double) (time + i);
+                while (cursor + 1 < segments.size() && t >= segments[cursor + 1].start)
+                    ++cursor;
+                const auto& s = segments[cursor];
+                offset = firstOffset;
+                if (t >= s.start)
+                {
+                    float x = (float) ((t - s.start) * s.inverseLength);
+                    if (s.curve != 0.0f)
+                        x = (std::exp (s.curve * x) - 1.0f) * s.scale;
+                    offset = s.from + (s.to - s.from) * x;
+                }
             }
             dest[i] = def->fromNorm (base + param.env.range * offset);
         }
+        if (! hasEnvelope)
+            constant = def->fromNorm (base);
     }
 
     //==============================================================================
@@ -78,15 +98,23 @@ namespace hs
             players[i].prepare (d.params[i], m.params[i], rate);
     }
 
-    void Effect::start (const SourceValues& sources)
+    void Effect::start (const HitInput& hit)
     {
+        semitones = hit.semitones;
         const auto count = module.def().params.size();
         for (size_t i = 0; i < count; ++i)
         {
-            players[i].start (sources);
+            players[i].start (hit.sources);
             buffers[i].fill (players[i].value());
         }
+        filled.fill (false);
         reset();
+    }
+
+    void Effect::moveTo (const SourceValues& sources)
+    {
+        for (size_t i = 0; i < module.def().params.size(); ++i)
+            players[i].moveTo (sources);
     }
 
     const float* Effect::values (int i, int64 time, int count, int delay)
@@ -94,7 +122,15 @@ namespace hs
         auto& p = players[(size_t) i];
         auto& b = buffers[(size_t) i];
         if (! p.isConstant())
+        {
             p.fill (b.data(), time - delay, count);
+            filled[(size_t) i] = true;
+        }
+        else if (filled[(size_t) i])
+        {
+            b.fill (p.value());
+            filled[(size_t) i] = false;
+        }
         return b.data();
     }
 
@@ -571,13 +607,18 @@ namespace hs
             {
                 using namespace ctrlP;
                 sign = module.choices[polarity] == 1 ? -1.0f : 1.0f;
-                neutral = sign > 0.0f && constant (volume) && constant (pan) && constant (width)
-                       && players[volume].value() == 0.0f && players[pan].value() == 0.0f && players[width].value() == 100.0f;
+            }
+
+            bool neutral() const
+            {
+                using namespace ctrlP;
+                return sign > 0.0f && constant (volume) && constant (pan) && constant (width)
+                    && players[volume].value() == 0.0f && players[pan].value() == 0.0f && players[width].value() == 100.0f;
             }
 
             void process (float* left, float* right, int count, int64 time) override
             {
-                if (neutral)
+                if (neutral())
                     return;
                 const auto* volumeV = values (ctrlP::volume, time, count);
                 const auto* panV    = values (ctrlP::pan, time, count);
@@ -601,7 +642,346 @@ namespace hs
         private:
             GainCache level;
             float sign = 1.0f;
-            bool neutral = true;
+        };
+
+        // The start phase of an oscillator so that it is at `phase` exactly when the hit starts: blocks run through
+        // the latency before that, at negative times.
+        double phaseAt (double phase, double hz, int64 time, double rate) { return phase + hz * (double) time / rate; }
+
+        //==============================================================================
+        class RingMod : public Effect
+        {
+        public:
+            RingMod (const Module& m, double rate) : Effect (m, rate)
+            {
+                for (auto& d : dry)
+                    d.prepare (dsp::Oversampler::latency);
+            }
+
+            int latency() const override { return dsp::Oversampler::latency; }
+
+            void reset() override
+            {
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    os[ch].reset();
+                    dry[ch].reset();
+                }
+                started = false;
+                follow = module.choices[ringP::notes] == 1 ? std::exp2 (semitones / 12.0f) : 1.0f;
+            }
+
+            void process (float* left, float* right, int count, int64 time) override
+            {
+                using namespace ringP;
+                constexpr int half = dsp::Oversampler::latency / 2, full = dsp::Oversampler::latency;
+                const auto* freqV    = values (freq, time, count, half);
+                const auto* spreadV  = values (spread, time, count, half);
+                const auto* carrierV = values (carrier, time, count, half);
+                const auto* mixV     = values (mix, time, count, full);
+                const int wave = module.choices[ringP::shape];
+                float* channels[] { left, right };
+
+                for (int i = 0; i < count; ++i)
+                {
+                    const float side = spreadV[i] == 0.0f ? 1.0f : std::exp2 (spreadV[i] * 0.01f);
+                    const float am = carrierV[i] * 0.01f, wet = mixV[i] * 0.01f;
+                    for (int ch = 0; ch < 2; ++ch)
+                    {
+                        const double hz = std::min (0.45 * sampleRate, (double) (freqV[i] * follow * (ch == 0 ? 1.0f / side : side)));
+                        const double step = hz / (sampleRate * dsp::Oversampler::factor);
+                        auto& p = phases[ch];
+                        if (! started)
+                            p = phaseAt (players[phase].value() / 360.0, hz, time - half, sampleRate);
+                        const float x = channels[ch][i];
+                        const float y = os[ch].process (x, [&] (float v)
+                        {
+                            const auto t = (float) (p - std::floor (p));
+                            p += step;
+                            const float c = oscillator (wave, t, (float) step);
+                            return v * (c + am * (0.5f - 0.5f * c));
+                        });
+                        const float d = dry[ch].process (x);
+                        channels[ch][i] = d + (y - d) * wet;
+                    }
+                    started = true;
+                }
+            }
+
+        private:
+            static float oscillator (int wave, float t, float step)
+            {
+                if (wave == 0)
+                    return std::sin (juce::MathConstants<float>::twoPi * t);
+                if (wave == 1)
+                    return t < 0.25f ? 4.0f * t : t < 0.75f ? 2.0f - 4.0f * t : 4.0f * t - 4.0f;
+                // Square with its corners rounded off to a sample either side (polyBLEP).
+                const auto blep = [step] (float u)
+                {
+                    if (u < step)        { u /= step; return u + u - u * u - 1.0f; }
+                    if (u > 1.0f - step) { u = (u - 1.0f) / step; return u * u + u + u + 1.0f; }
+                    return 0.0f;
+                };
+                return (t < 0.5f ? 1.0f : -1.0f) + blep (t) - blep (t < 0.5f ? t + 0.5f : t - 0.5f);
+            }
+
+            dsp::Oversampler os[2];
+            dsp::FixedDelay dry[2];
+            double phases[2] {};
+            float follow = 1.0f;
+            bool started = false;
+        };
+
+        //==============================================================================
+        // A chain of identical second-order allpasses (state-variable, so the frequency can move fast without trouble).
+        // Written so that 200 of them stay cheap: a stage's output is a * input + (something of its own state), so
+        // everything but that one product is worked out for all stages side by side.
+        class Allpass : public Effect
+        {
+        public:
+            static constexpr int maxStages = 200;
+
+            using Effect::Effect;
+
+            void reset() override
+            {
+                for (auto& c : chains)
+                {
+                    c.s1.fill (0.0f);
+                    c.s2.fill (0.0f);
+                }
+                used = 0;
+                lastFreq = -1.0f;
+                level = 0.0f;
+            }
+
+            bool ringing() const override { return level > silence; }
+
+            void process (float* left, float* right, int count, int64 time) override
+            {
+                using namespace apP;
+                const auto* freqV   = values (freq, time, count);
+                const auto* stagesV = values (stages, time, count);
+                const auto* pinchV  = values (pinch, time, count);
+                const auto* spreadV = values (spread, time, count);
+                const auto* mixV    = values (mix, time, count);
+                float* channels[] { left, right };
+
+                for (int i = 0; i < count; ++i)
+                {
+                    if (freqV[i] != lastFreq || pinchV[i] != lastPinch || spreadV[i] != lastSpread)
+                    {
+                        lastFreq = freqV[i]; lastPinch = pinchV[i]; lastSpread = spreadV[i];
+                        const float side = lastSpread == 0.0f ? 1.0f : std::exp2 (lastSpread * 0.01f);
+                        chains[0].set (lastFreq / side, 1.0f / lastPinch, sampleRate);
+                        chains[1].set (lastFreq * side, 1.0f / lastPinch, sampleRate);
+                    }
+
+                    // Whole stages, and a blend with the next one in between, so an envelope can move the number smoothly.
+                    const float wanted = juce::jlimit (0.0f, (float) maxStages, stagesV[i]);
+                    const int whole = (int) wanted;
+                    const float part = wanted - (float) whole;
+                    const int needed = whole + (part > 0.0f ? 1 : 0);
+                    for (auto& c : chains)
+                        for (int s = used; s < needed; ++s)
+                            c.s1[(size_t) s] = c.s2[(size_t) s] = 0.0f;
+                    used = needed;
+
+                    const float wet = mixV[i] * 0.01f;
+                    for (int ch = 0; ch < 2; ++ch)
+                    {
+                        auto& x = channels[ch][i];
+                        const auto& y = chains[ch].run (x, needed);
+                        const float out = part > 0.0f ? y[(size_t) whole] + (y[(size_t) whole + 1] - y[(size_t) whole]) * part : y[(size_t) whole];
+                        x += (out - x) * wet;
+                    }
+                }
+
+                level = 0.0f;
+                for (auto& c : chains)
+                    for (int s = 0; s < used; ++s)
+                        level = std::max (level, std::max (std::abs (c.s1[(size_t) s]), std::abs (c.s2[(size_t) s])));
+            }
+
+        private:
+            struct Coefs { float a = 1.0f, own1 = 0.0f, own2 = 0.0f, s11 = 1.0f, s12 = 0.0f, in1 = 0.0f, s22 = 1.0f, in2 = 0.0f; };
+
+            struct Chain : Coefs
+            {
+                std::array<float, maxStages + 4> s1 {}, s2 {}, own {}, y {};
+
+                void set (float hz, float k, float rate)
+                {
+                    const float g = std::tan (juce::MathConstants<float>::pi * juce::jlimit (10.0f, rate * 0.49f, hz) / rate);
+                    const float a1 = 1.0f / (1.0f + g * (g + k)), a2 = g * a1, a3 = g * a2;
+                    a = 1.0f - 2.0f * k * a2;
+                    own1 = -2.0f * k * a1;
+                    own2 = 2.0f * k * a2;
+                    s11 = 2.0f * a1 - 1.0f;
+                    s12 = in1 = 2.0f * a2;
+                    s22 = 1.0f - 2.0f * a3;
+                    in2 = 2.0f * a3;
+                }
+
+                // y[n] = the signal after n stages
+                const std::array<float, maxStages + 4>& run (float x, int stages)
+                {
+                    const auto n = (size_t) stages;
+                    const Coefs c = *this;
+                    for (size_t i = 0; i < n; ++i)
+                        own[i] = c.own1 * s1[i] + c.own2 * s2[i];
+                    y[0] = x;
+                    size_t i = 0;
+                    for (const float b = c.a * c.a, d = b * b; i + 4 <= n; i += 4)
+                    {
+                        const float t1 = own[i], t2 = c.a * t1 + own[i + 1], t3 = c.a * t2 + own[i + 2], t4 = c.a * t3 + own[i + 3];
+                        y[i + 1] = c.a * x + t1;
+                        y[i + 2] = b * x + t2;
+                        y[i + 3] = b * c.a * x + t3;
+                        x = y[i + 4] = d * x + t4;
+                    }
+                    for (; i < n; ++i)
+                        x = y[i + 1] = c.a * x + own[i];
+                    for (i = 0; i < n; ++i)
+                    {
+                        const float p = s1[i], q = s2[i];
+                        s1[i] = c.s11 * p - c.s12 * q + c.in1 * y[i];
+                        s2[i] = c.s12 * p + c.s22 * q + c.in2 * y[i];
+                    }
+                    return y;
+                }
+            };
+
+            Chain chains[2];
+            int used = 0;
+            float level = 0.0f, lastFreq = -1.0f, lastPinch = 0.0f, lastSpread = 0.0f;
+        };
+
+        //==============================================================================
+        // Band-limited noise (or a sine) moves the read position of a very short delay, which scatters every partial
+        // into grit around it. The Add modes mix the noise in instead. The noise is the same on every hit: Take picks another.
+        class Erode : public Effect
+        {
+        public:
+            Erode (const Module& m, double rate) : Effect (m, rate)
+            {
+                reach = (int) std::ceil (maxShiftMs * 0.001 * rate);
+                centre = reach + dsp::SincTable::halfWidth + 1;
+                size = juce::nextPowerOfTwo (2 * centre + 4);
+                for (auto& l : line)
+                    l.assign ((size_t) size, 0.0f);
+                dsp::SincTable::touch();
+            }
+
+            int latency() const override { return centre; }
+
+            void reset() override
+            {
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    std::fill (line[ch].begin(), line[ch].end(), 0.0f);
+                    band[ch].reset();
+                    random[ch] = 0x9e3779b9u * (juce::uint32) (2 * juce::roundToInt (players[erodeP::take].value()) + ch + 1);
+                }
+                write = 0;
+                started = false;
+                follower = 0.0f;
+                release = 1.0f - std::exp (-1.0f / (0.015f * sampleRate));
+                lastFreq = -1.0f;
+            }
+
+            void process (float* left, float* right, int count, int64 time) override
+            {
+                using namespace erodeP;
+                const auto* amountV = values (amount, time, count, centre);
+                const auto* freqV   = values (freq, time, count, centre);
+                const auto* widthV  = values (width, time, count, centre);
+                const auto* followV = values (follow, time, count, centre);
+                const auto* mixV    = values (mix, time, count, centre);
+                const int kind = module.choices[erodeP::mode];
+                const bool wide = kind == 1 || kind == 4, sine = kind == 2, adds = kind >= 3;
+                float* channels[] { left, right };
+
+                for (int i = 0; i < count; ++i)
+                {
+                    if (freqV[i] != lastFreq || widthV[i] != lastWidth)
+                    {
+                        lastFreq = freqV[i]; lastWidth = widthV[i];
+                        const float hz = std::min (lastFreq, sampleRate * 0.45f), q = 12.0f * std::pow (0.025f, lastWidth * 0.01f);
+                        coefs.set (dsp::SvfCoefs::bandPass, hz, q, 0.0f, sampleRate);
+                        // White noise through this band, brought back to one level whatever the width.
+                        level = 0.6f / std::max (0.03f, std::min (1.0f, std::sqrt (juce::MathConstants<float>::pi * hz / (q * sampleRate))));
+                    }
+                    if (! started)
+                    {
+                        phase = phaseAt (0.0, freqV[i], time - centre, sampleRate);
+                        started = true;
+                    }
+
+                    float shake[2];
+                    if (sine)
+                    {
+                        shake[0] = shake[1] = std::sin (juce::MathConstants<float>::twoPi * (float) (phase - std::floor (phase)));
+                        phase += freqV[i] / sampleRate;
+                    }
+                    else
+                    {
+                        shake[0] = band[0].process (next (0), coefs) * level;
+                        shake[1] = wide ? band[1].process (next (1), coefs) * level : shake[0];
+                    }
+
+                    const int mask = size - 1;
+                    line[0][(size_t) write] = left[i];
+                    line[1][(size_t) write] = right[i];
+                    const int middle = write - centre;
+                    const float now = std::max (std::abs (line[0][(size_t) (middle & mask)]), std::abs (line[1][(size_t) (middle & mask)]));
+                    follower = now > follower ? now : follower + (now - follower) * release;
+
+                    const float a = amountV[i] * 0.01f, track = followV[i] * 0.01f, wet = mixV[i] * 0.01f;
+                    const float loud = std::min (1.0f, follower);
+                    const float depth = adds ? 1.2f * a * a * std::pow (loud, 0.5f + 0.5f * track)
+                                             : a * a * (float) reach * (track > 0.0f ? std::pow (loud, track) : 1.0f);
+                    for (int ch = 0; ch < 2; ++ch)
+                    {
+                        const auto& l = line[ch];
+                        const float dry = l[(size_t) (middle & mask)];
+                        float y = dry;
+                        if (adds)
+                            y += shake[ch] * depth;
+                        else if (const float shift = depth * juce::jlimit (-1.0f, 1.0f, shake[ch]); shift != 0.0f)
+                        {
+                            const float whole = std::floor (shift), fraction = shift - whole;
+                            const int at = middle + (int) whole;
+                            y = 0.0f;
+                            for (int k = 1 - dsp::SincTable::halfWidth; k <= dsp::SincTable::halfWidth; ++k)
+                                y += l[(size_t) ((at + k) & mask)] * dsp::SincTable::at ((float) k - fraction);
+                        }
+                        channels[ch][i] = dry + (y - dry) * wet;
+                    }
+                    write = (write + 1) & mask;
+                }
+            }
+
+        private:
+            static constexpr double maxShiftMs = 0.6;
+
+            float next (int ch)   // xorshift, -1..1
+            {
+                auto& r = random[ch];
+                r ^= r << 13;
+                r ^= r >> 17;
+                r ^= r << 5;
+                return (float) (juce::int32) r * (1.0f / 2147483648.0f);
+            }
+
+            int reach = 1, centre = 1, size = 1, write = 0;
+            std::vector<float> line[2];
+            dsp::Svf band[2];
+            dsp::SvfCoefs coefs;
+            juce::uint32 random[2] {};
+            double phase = 0.0;
+            bool started = false;
+            float level = 1.0f, follower = 0.0f, release = 1.0f, lastFreq = -1.0f, lastWidth = 0.0f;
         };
     }
 
@@ -616,6 +996,9 @@ namespace hs
             case ModuleType::transient:  return std::make_unique<Transient> (m, rate);
             case ModuleType::reverb:     return std::make_unique<Reverb> (m, rate);
             case ModuleType::control:    return std::make_unique<Control> (m, rate);
+            case ModuleType::ringMod:    return std::make_unique<RingMod> (m, rate);
+            case ModuleType::allpass:    return std::make_unique<Allpass> (m, rate);
+            case ModuleType::erode:      return std::make_unique<Erode> (m, rate);
             case ModuleType::sample:
             case ModuleType::numTypes:   break;
         }
@@ -653,7 +1036,7 @@ namespace hs
         pitch.start (hit.sources);
         gain.start (hit.sources);
         for (auto& e : effects)
-            e->start (hit.sources);
+            e->start (hit);
 
         const auto length = (double) layer.sample->length();
         first = std::round (fixed (sampleP::start) * 0.01 * length);
@@ -682,6 +1065,14 @@ namespace hs
             run (tempL.data(), tempR.data(), n);
             left -= n;
         }
+    }
+
+    void LayerRenderer::moveTo (const SourceValues& sources)
+    {
+        pitch.moveTo (sources);
+        gain.moveTo (sources);
+        for (auto& e : effects)
+            e->moveTo (sources);
     }
 
     // The sample itself, at the pitch of each moment.
@@ -771,7 +1162,7 @@ namespace hs
         for (int i = 0; i < count; ++i)
             peak = std::max (peak, std::max (std::abs (left[i]), std::abs (right[i])));
         silent = peak < silence ? silent + count : 0;
-        done = silent >= silenceNeeded;
+        done = silent >= silenceNeeded && std::none_of (effects.begin(), effects.end(), [] (auto& e) { return e->ringing(); });
     }
 
     bool LayerRenderer::add (float* left, float* right, int count, int64 time)
@@ -825,7 +1216,7 @@ namespace hs
         for (auto& l : layers)
             l->start (hit, ! solo);
         for (auto& e : sumEffects)
-            e->start (hit.sources);
+            e->start (hit);
 
         clock = 0;
         silent = 0;
@@ -839,6 +1230,14 @@ namespace hs
             fifoRead = n;
             skip -= n;
         }
+    }
+
+    void HitRenderer::moveTo (const SourceValues& sources)
+    {
+        for (auto& l : layers)
+            l->moveTo (sources);
+        for (auto& e : sumEffects)
+            e->moveTo (sources);
     }
 
     void HitRenderer::nextBlock()
@@ -867,7 +1266,7 @@ namespace hs
             for (int i = 0; i < block; ++i)
                 peak = std::max (peak, std::max (std::abs (bufferL[(size_t) i]), std::abs (bufferR[(size_t) i])));
             silent = peak < silence ? silent + block : 0;
-            ended = silent > silenceNeeded;
+            ended = silent > silenceNeeded && std::none_of (sumEffects.begin(), sumEffects.end(), [] (auto& e) { return e->ringing(); });
         }
 
         // Very long sounds end in a short fade.
