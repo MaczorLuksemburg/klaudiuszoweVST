@@ -61,7 +61,9 @@ namespace hs::ui
         double scrollRange() const { return std::max (0.0, contentWidth() - getWidth()); }
         void resized() override;
         void paintOverChildren (juce::Graphics&) override;
-        void showAddMenu (juce::Component& target, int position);
+        void showAddMenu (int position);                // at the mouse
+        void showAddMenuAfter (juce::uint32 id);
+        void addEffect (ModuleType, int position);
 
         // Called by a block while its header is dragged.
         void dragBlock (juce::uint32 id, juce::Point<int> screen);

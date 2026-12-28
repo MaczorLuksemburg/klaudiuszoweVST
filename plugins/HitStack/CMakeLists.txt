@@ -30,6 +30,7 @@ target_sources(HitStack PRIVATE
     Source/Components.cpp
     Source/WaveEditor.cpp
     Source/Blocks.cpp
+    Source/EffectMenu.cpp
     Source/PluginEditor.cpp)
 
 target_compile_definitions(HitStack PUBLIC

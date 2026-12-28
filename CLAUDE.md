@@ -279,11 +279,14 @@ AI-made VST plugins for testing and fun.
   tool or a Python script written with Write, not inline heredocs containing backslashes.
 
 ## HitStack (plugins/HitStack) - prototype, not in the pack yet
+- Still in development: the user said backward compatibility doesn't matter yet, so ids, ranges and the saved format may
+  change freely. Once it is released the usual rule applies (never rename or remove what is saved).
 - Layered one-shot sampler for sound design. The first time a hit is heard it is computed live; two low-priority threads
   shared by all instances (`RenderPool`) render the same hit in the background, and from then on it only plays that
   render. Not in README / INSTALL / the installers' lists until the user decides it joins the pack.
 - Files: `Patch.*` (the sound as plain values, saved as the state child `PATCH`), `Renderer.*` (patch -> audio for one
-  hit), `Engine.*` (voices, stored renders, threads), `Dsp.h`; UI in `Components` / `WaveEditor` / `Blocks` / `PluginEditor`.
+  hit), `Engine.*` (voices, stored renders, threads), `Dsp.h`; UI in `Components` / `WaveEditor` / `Blocks` / `EffectMenu` /
+  `PluginEditor`.
 - Core promise: live and stored are bit-identical, so a sounding hit can switch from one to the other. Both run
   `HitRenderer`, which always works in the same 64-sample steps from the hit's start. Never make anything depend on the
   host's block size, on time, or on state shared between hits. `HitStack_Tests` compares them to the bit.
@@ -322,14 +325,17 @@ AI-made VST plugins for testing and fun.
   through the whole latency before the hit starts, so nothing is reported to the host.
 - Sample is always the first block; anything after it, in any order, the same effect any number of times. Level, pan and
   width are the Control effect; each layer also has a plain level on its strip, the sum has the `out` parameter.
-  Param/choice/module ids in `Patch.cpp` and parameter ids in `PluginProcessor.cpp` are saved: never rename or remove.
+  Param/choice/module ids in `Patch.cpp` and parameter ids in `PluginProcessor.cpp` are what gets saved.
   `Patch::fromTree` still reads version 1 (eight macros, numbered sources, fixed Output block, `depth`).
 - UI rules agreed with the user (after looking at Phase Plant and Serum 2): no walls of small knobs. Every block has the
   same fixed size and nothing expands; 8 fit in view, longer chains get a scroll bar whose room is always kept: 2 big knobs
   (EQ 3) for what is set by ear, value boxes for what is set by number (`ModuleDef::knobs` / `fields`), knob values only
   under the mouse. A faint grey picture fills the block behind them, below the menu and never behind it, brighter while turning; compressor, transient and
   reverb draw what they really did to this sound (`Traces`, collected with the preview). Sample and Control have none.
-  Blue = sound and values, violet = what is being edited, amber = modulation; no colour per effect.
+  Blue = sound and values, violet = what is being edited, amber = modulation. Effects
+  have a colour per family (`EffectMenu.*`), used only in the menu that adds them and on a block's on/off square.
+  That menu is a big panel of tiles (picture, name, a few words) that opens to the lower right of the mouse and slides
+  back where the screen ends; right-click on a block's background opens it to insert after that block.
   Modulation amounts are progress bars (`AmountBar`). Trim brackets and fade squares are on the strip above the waveform,
   not on it, because pitch envelopes start in that corner. The edit bar (selected control, envelope, modulation)
   sits between the waveform and the blocks, near what it edits. Drawn curves take the left part of the big display, with the

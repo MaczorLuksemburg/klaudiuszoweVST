@@ -1,4 +1,5 @@
 #include "Blocks.h"
+#include "EffectMenu.h"
 
 namespace hs::ui
 {
@@ -255,7 +256,7 @@ namespace hs::ui
         if (! isSample())
         {
             const auto led = header.removeFromLeft (10.0f).withSizeKeepingCentre (10.0f, 10.0f);
-            g.setColour (module.on ? colours::wave : pal.track);
+            g.setColour (module.on ? groupColour (module.type) : pal.track);
             g.fillRoundedRectangle (led, 2.5f);
             header.removeFromLeft (7.0f);
         }
@@ -328,6 +329,8 @@ namespace hs::ui
     void ModuleBlock::mouseDown (const juce::MouseEvent& e)
     {
         moving = false;
+        if (e.mods.isPopupMenu() && (isSample() || e.y >= headerHeight))
+            chain.showAddMenuAfter (module.id);
         if (isSample() || e.y >= headerHeight)
             return;
         if (e.mods.isPopupMenu())
@@ -397,31 +400,31 @@ namespace hs::ui
         bar.addListener (this);
         bar.setColour (juce::ScrollBar::thumbColourId, palette().track.brighter (0.25f));
         add.setTooltip ("Add an effect. They run left to right, and the same one can be used several times");
-        add.onClick = [this] { showAddMenu (add, (int) effects.size()); };
+        add.onClick = [this] { showAddMenu ((int) effects.size()); };
         refresh();
     }
 
-    void ChainView::showAddMenu (juce::Component& target, int position)
+    void ChainView::showAddMenu (int position)
     {
-        juce::PopupMenu menu;
-        menu.setLookAndFeel (&getLookAndFeel());
-        const bool room = (int) effects.size() < maxModules;
-        for (auto t : { ModuleType::distortion, ModuleType::erode, ModuleType::ringMod,
-                        ModuleType::compressor, ModuleType::transient,
-                        ModuleType::filter, ModuleType::eq, ModuleType::allpass,
-                        ModuleType::reverb, ModuleType::control })
-        {
-            if (t == ModuleType::compressor || t == ModuleType::filter || t == ModuleType::reverb)
-                menu.addSeparator();
-            menu.addItem (defOf (t).name, room, false, [this, t, position]
-            {
-                juce::uint32 id = 0;
-                ui.processor.edit ([&] (Patch& p) { id = p.addEffect (ui.layer, position, t).id; });
-                added = id;
-                ui.select ({ id, defOf (t).knobs.front() });
-            });
-        }
-        menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (target).withDeletionCheck (*this));
+        if ((int) effects.size() < maxModules)
+            EffectMenu::show (*this, [this, position] (ModuleType t) { addEffect (t, position); });
+    }
+
+    void ChainView::showAddMenuAfter (juce::uint32 id)
+    {
+        int position = 0;   // after the sample
+        for (int i = 0; i < (int) effects.size(); ++i)
+            if (effects[(size_t) i]->id() == id)
+                position = i + 1;
+        showAddMenu (position);
+    }
+
+    void ChainView::addEffect (ModuleType type, int position)
+    {
+        juce::uint32 id = 0;
+        ui.processor.edit ([&] (Patch& p) { id = p.addEffect (ui.layer, position, type).id; });
+        added = id;
+        ui.select ({ id, defOf (type).knobs.front() });
     }
 
     ModuleBlock* ChainView::block (juce::uint32 id)
@@ -470,7 +473,7 @@ namespace hs::ui
             {
                 between.push_back (std::make_unique<AddButton> (false));
                 between.back()->setTooltip ("Insert an effect here");
-                between.back()->onClick = [this, i] { showAddMenu (*between[(size_t) i], i); };
+                between.back()->onClick = [this, i] { showAddMenu (i); };
                 addAndMakeVisible (*between.back());
             }
         }

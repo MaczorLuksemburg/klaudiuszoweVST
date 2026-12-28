@@ -2,6 +2,7 @@
 // screenshot of the editor.  Usage: HitStack_Tests [--no-gui] [--snapshot <dir>] [--gui-only] [--bench] [--bench-heavy] [--stress]
 // [--fuzz <count> <seed>] [--window <seconds>]
 #include "../Source/PluginEditor.h"
+#include "../Source/EffectMenu.h"
 #include "../Source/PluginProcessor.h"
 
 #include <iostream>
@@ -1124,6 +1125,25 @@ namespace
         };
         settle();
         saveSnapshot (*editor, folder.getChildFile ("hitstack-empty.png"));
+        {
+            ModuleType got = ModuleType::numTypes;
+            hs::ui::EffectMenu menu ([&] (ModuleType t) { got = t; });
+            menu.setLookAndFeel (&view.getLookAndFeel());
+            bool all = true, apart = true;
+            for (int t = (int) ModuleType::control; t < (int) ModuleType::numTypes; ++t)
+            {
+                auto* tile = menu.tile ((ModuleType) t);
+                all = all && tile != nullptr && menu.getLocalBounds().contains (tile->getBounds());
+                for (int u = (int) ModuleType::control; all && u < t; ++u)
+                    apart = apart && ! tile->getBounds().intersects (menu.tile ((ModuleType) u)->getBounds());
+                if (tile != nullptr)
+                    tile->onClick();
+                all = all && got == (ModuleType) t;
+            }
+            expect (all && apart, "every effect has its tile in the menu, and a click picks it");
+            saveSnapshot (menu, folder.getChildFile ("hitstack-menu.png"), 2.0f);
+            menu.setLookAndFeel (nullptr);
+        }
 
         p->edit (fillRichPatch);
         settle();
