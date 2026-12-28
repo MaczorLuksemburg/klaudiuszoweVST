@@ -103,7 +103,7 @@ namespace hs
         if (unit == Unit::semitones) return { 1.0f, 2.0f, 5.0f, 7.0f, 12.0f, 24.0f, 36.0f, 48.0f };
         if (unit == Unit::dB)        return { 3.0f, 6.0f, 12.0f, 24.0f, 48.0f };
         if (unit == Unit::hz)        return { 0.5f, 1.0f, 2.0f, 4.0f, 6.0f };
-        if (unit == Unit::count)     return { 10.0f, 25.0f, 50.0f, 100.0f, 200.0f };
+        if (unit == Unit::count)     return { 8.0f, 16.0f, 32.0f, 64.0f, 128.0f };
         return { 10.0f, 25.0f, 50.0f, 100.0f };
     }
 
@@ -200,10 +200,10 @@ namespace hs
                 { "notes", "Notes", { "Fixed", "Follow" }, 0 } },
               ringP::shape, { ringP::freq, ringP::mix },
               { { false, ringP::spread }, { false, ringP::carrier }, { false, ringP::phase }, { true, ringP::notes } } },
-            { "allpass", "Allpass", "Up to 200 allpass filters in a row: smears the sound around one frequency into zaps and laser kicks. Mix below 100 % makes notches",
+            { "allpass", "Allpass", "Up to 128 allpass filters in a row: smears the sound around one frequency into zaps and laser kicks. Mix below 100 % makes notches",
               { { "freq",    "Frequency", 20.0f, 20000.0f, 150.0f, S::log,   U::hz,        true,  "Frequencies around this one come out latest" },
-                { "stages",  "Stages",     0.0f, 200.0f,  30.0f,  S::linear, U::count,     true,  "How many filters: more is a longer smear" },
-                { "pinch",   "Pinch",      0.1f, 10.0f,   0.7f,   S::log,    U::plain,     true,  "Higher smears a narrower range, for longer" },
+                { "stages",  "Stages",     0.0f, 128.0f,  30.0f,  S::linear, U::count,     true,  "How many filters: more is a longer smear" },
+                { "pinch",   "Pinch",      0.1f, 9.0f,    0.7f,   S::log,    U::plain,     true,  "Higher smears a narrower range, for longer" },
                 { "spread",  "Spread",  -100.0f, 100.0f,  0.0f,   S::linear, U::percent,   true,  "Moves the left and right frequency apart, up to an octave each way" },
                 { "mix",     "Mix",        0.0f, 100.0f,  100.0f, S::linear, U::percent,   true,  "100 % only smears; in between, notches appear" } },
               {},

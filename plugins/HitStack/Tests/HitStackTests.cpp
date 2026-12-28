@@ -614,14 +614,14 @@ namespace
             expect (rmsDb (late, 28800, 4800) > -40.0f && rmsDb (late, 96000, 4800) > -60.0f && rmsDb (late, 168000, 4800) > -100.0f && rmsDb (late, 168000, 4800) < rmsDb (late, 96000, 4800) - 20.0f,
                     "a reverb's tail comes through the blocks after it to the end");
         }
-        for (float stages : { 1.0f, 37.0f, 200.0f })
+        for (float stages : { 1.0f, 37.0f, 128.0f })
         {
             const auto smeared = run (s, chain (stages), 96000);
             const double change = 10.0 * std::log10 (energy (smeared) / energy (plain));
             expect (std::abs (change) < 0.02 && difference (plain, smeared) > 0.1f, juce::String (stages, 0) + " stages only move things in time (level " + juce::String (change, 4) + " dB)");
         }
-        // A click through 200 stages: 1 kHz comes out when theory says, 200 x 4 Q / w0 later.
-        const auto click = run (makeSample (64, [] (int, int i) { return i == 0 ? 1.0f : 0.0f; }), chain (200.0f, 100.0f, 1000.0f, 1.0f), 48000);
+        // A click through 128 stages: 1 kHz comes out when theory says, 128 x 4 Q / w0 later.
+        const auto click = run (makeSample (64, [] (int, int i) { return i == 0 ? 1.0f : 0.0f; }), chain (128.0f, 100.0f, 1000.0f, 1.0f), 48000);
         int last = 0;
         double top = -200.0;
         for (int i = 0; i < 24000; i += 48)
@@ -630,8 +630,14 @@ namespace
                 top = now;
                 last = i + 480;
             }
-        const double theory = 200.0 * 4.0 / (juce::MathConstants<double>::twoPi * 1000.0) * sr;
+        const double theory = 128.0 * 4.0 / (juce::MathConstants<double>::twoPi * 1000.0) * sr;
         expect (std::abs (last - theory) < theory * 0.1, "a click becomes a chirp: 1 kHz comes out after " + juce::String (last / 48.0, 1) + " ms, in theory " + juce::String (theory / 48.0, 1));
+        Patch old;
+        old.addLayer (kick());
+        chain (200.0f, 100.0f, 150.0f, 10.0f) (old);   // as saved while the limits were higher
+        const auto loaded = Patch::fromTree (old.toTree());
+        expect (loaded.layers[0].effects[0].params[apP::stages].value == 128.0f && loaded.layers[0].effects[0].params[apP::pinch].value == 9.0f,
+                "older projects with more stages or pinch load at today's limits");
         const auto glide = run (sine (150.0, 24000), [] (Patch& p)
         {
             auto& m = p.addEffect (0, 0, ModuleType::allpass);
@@ -1389,8 +1395,8 @@ namespace
             p.addEffect (0, 99, ModuleType::eq).params[eqP::lowGain].value = -18.0f;
             p.addEffect (0, 99, ModuleType::control).params[ctrlP::volume].env.points = { { 0.0f, 0.0f }, { 66.0f, 0.05f }, { 317.0f, -1.0f } };
             auto& a = p.addEffect (0, 99, ModuleType::allpass);
-            a.params[apP::stages].value = 200.0f;
-            a.params[apP::pinch].value = 10.0f;
+            a.params[apP::stages].value = 128.0f;
+            a.params[apP::pinch].value = 9.0f;
             a.params[apP::freq].env.points = { { 0.0f, 0.1f }, { 200.0f, 0.0f } };
             p.addEffect (0, 99, ModuleType::reverb);
         }
@@ -1519,11 +1525,11 @@ namespace
             p->edit (fillRichPatch);
             measure (*p, "rich patch, always live   ", 1);
         }
-        for (float stages : { 30.0f, 200.0f })
+        for (float stages : { 30.0f, 128.0f })
         {
             auto p = make (false);
             p->edit ([=] (Patch& patch) { patch.addLayer (kick()); patch.addEffect (0, 0, ModuleType::allpass).params[apP::stages].value = stages; });
-            measure (*p, stages > 100.0f ? "Allpass, 200 stages       " : "Allpass, 30 stages        ", 1);
+            measure (*p, stages > 100.0f ? "Allpass, 128 stages       " : "Allpass, 30 stages        ", 1);
         }
         for (auto t : { ModuleType::ringMod, ModuleType::erode })
         {

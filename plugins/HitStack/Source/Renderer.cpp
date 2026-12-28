@@ -765,12 +765,12 @@ namespace hs
 
         //==============================================================================
         // A chain of identical second-order allpasses (state-variable, so the frequency can move fast without trouble).
-        // Written so that 200 of them stay cheap: a stage's output is a * input + (something of its own state), so
+        // Written so that 128 of them stay cheap: a stage's output is a * input + (something of its own state), so
         // everything but that one product is worked out for all stages side by side.
         class Allpass : public Effect
         {
         public:
-            static constexpr int maxStages = 200;
+            static constexpr int maxStages = 128;
 
             using Effect::Effect;
 

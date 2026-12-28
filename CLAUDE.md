@@ -308,8 +308,8 @@ AI-made VST plugins for testing and fun.
   changes over where both are identical. Sample start/end, fades, delay and Take are read at the start of a hit only.
   Turning a knob holds background renders until it rests for 200 ms. The editor doesn't redraw the waveform for
   automation while the host plays. `testMovingMacros` covers all of it, including that an export equals playback.
-- Creative blocks: Ring Mod (4x oversampled, exact start phase), Allpass (0-200 second-order stages, cost kept low by
-  working out all stages' own part side by side, about 5 % of a cloud core at 200), Erode (like Ableton's Erosion: noise or
+- Creative blocks: Ring Mod (4x oversampled, exact start phase), Allpass (0-128 second-order stages, pinch up to 9: the user's limits; cost kept low by
+  working out all stages' own part side by side, about 3 % of a cloud core at 128), Erode (like Ableton's Erosion: noise or
   a sine moves a very short delay; the Add modes mix noise in). Noise is the same on every hit (seeded by Take).
 - Patches are immutable once shared: `HitStackProcessor::edit` copies, changes, publishes; undo is a list of pointers.
   Edits with the same gesture name are one step (`endGesture()` closes it). After an edit the last played hits are
