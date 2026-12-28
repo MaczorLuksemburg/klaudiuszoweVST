@@ -1283,6 +1283,38 @@ namespace
         saveSnapshot (*editor, folder.getChildFile ("hitstack-draw.png"));
         view.state().draw (0);
 
+        // An EQ opens there as three points.
+        {
+            juce::uint32 id = 0;
+            p->edit ([&] (Patch& patch) { id = patch.addEffect (0, 99, ModuleType::eq).id; });
+            expect (defOf (ModuleType::eq).params[eqP::lowFreq].text (199.769f) == "200 Hz" && defOf (ModuleType::sample).params[sampleP::delay].text (123.456f) == "123 ms",
+                    "numbers fit their boxes");
+            view.state().draw (id);
+            settle();
+            const auto eq = [&] { return *p->getPatch()->find (id); };
+            const auto value = [&] (int i) { return eq().params[(size_t) i].value; };
+            const auto is = [&] (int i, float wanted) { return std::abs (value (i) / wanted - 1.0f) < 0.02f; };
+            gesture (wave.eqPosition (100.0f, 0.0f), wave.eqPosition (200.0f, 9.0f), juce::ModifierKeys::leftButtonModifier);
+            gesture (wave.eqPosition (800.0f, 0.0f), wave.eqPosition (3000.0f, -12.0f), juce::ModifierKeys::leftButtonModifier);
+            gesture (wave.eqPosition (8000.0f, 0.0f), wave.eqPosition (15.0f, 6.0f), juce::ModifierKeys::leftButtonModifier);
+            expect (is (eqP::lowFreq, 200.0f) && is (eqP::lowGain, 9.0f) && is (eqP::midFreq, 3000.0f) && is (eqP::midGain, -12.0f)
+                    && value (eqP::highFreq) == 1000.0f && is (eqP::highGain, 6.0f), "an EQ's three points set frequency and gain, within the knobs' ranges");
+            const auto bell = wave.eqPosition (3000.0f, -12.0f);
+            juce::MouseWheelDetails notch { 0.0f, 0.5f, false, false, false };
+            wave.mouseWheelMove (mouse (wave, bell, bell), notch);
+            settle();
+            expect (value (eqP::midQ) > 1.4f, "the wheel makes the middle one narrower (Q " + juce::String (value (eqP::midQ), 2) + ")");
+            wave.mouseMove (mouse (wave, bell, bell, 0));
+            saveSnapshot (*editor, folder.getChildFile ("hitstack-eq.png"));
+            gesture (bell, bell, juce::ModifierKeys::rightButtonModifier);
+            expect (value (eqP::midGain) == 0.0f && is (eqP::midFreq, 3000.0f), "right-click takes a point back to 0 dB");
+            p->undo();
+            expect (is (eqP::midGain, -12.0f), "in one undo step");
+            view.state().draw (0);
+            p->edit ([&] (Patch& patch) { std::erase_if (patch.layers[0].effects, [id] (auto& m) { return m.id == id; }); });
+            settle();
+        }
+
         p->edit ([] (Patch& patch)
         {
             auto& q = patch.layers[0].effects[0].params[distP::drive];

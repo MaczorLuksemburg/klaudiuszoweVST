@@ -7,7 +7,8 @@ namespace hs::ui
     // The big display. Usually the waveform with the selected control's envelope on top: the original stays put, the
     // rendered sound follows every change, and the envelope stays exactly where it was drawn, whatever the knob does
     // (its middle line is the knob). The strip above holds the trim and fade handles. While a block's curve is being
-    // drawn (UiState::drawing), the curve takes the left part and the sound it makes stays in view next to it.
+    // drawn (UiState::drawing), the curve takes the left part and the sound it makes stays in view next to it. An EQ
+    // opens there as its response with a point for each band.
     class WaveEditor : public juce::Component, public juce::FileDragAndDropTarget, public juce::SettableTooltipClient
     {
     public:
@@ -41,13 +42,14 @@ namespace hs::ui
         juce::Point<float> pointPosition (double ms, float offset) const { return { xOf (ms + delayMs), yOf (offset) }; }
         juce::Point<float> handlePosition (Handle h) const { return handleArea (h).getCentre(); }
         juce::Point<float> curvePosition (float x, float y) const { return { curveX (x), curveY (y) }; }
+        juce::Point<float> eqPosition (float hz, float gain) const { return { curveX (eqX (hz)), curveY (eqY (gain)) }; }
 
     private:
-        enum class Drag { none, point, bend, delay, handle, handleBend, curvePoint, pan, marquee, group };
+        enum class Drag { none, point, bend, delay, handle, handleBend, curvePoint, eqPoint, pan, marquee, group };
         static constexpr float inset = 10.0f, stripHeight = 18.0f, axisHeight = 17.0f;
 
         juce::Rectangle<float> whole() const { return getLocalBounds().toFloat().withTrimmedTop (stripHeight).withTrimmedBottom (axisHeight); }
-        juce::Rectangle<float> curvePlot() const { return whole().withWidth (whole().getHeight() * 1.5f); }   // while drawing
+        juce::Rectangle<float> curvePlot() const { return whole().withWidth (whole().getHeight() * (isEq() ? 1.9f : 1.5f)); }   // while drawing
         juce::Rectangle<float> plot() const { return drawn() != nullptr ? whole().withLeft (curvePlot().getRight() + 8.0f) : whole(); }
         float xOf (double ms) const;
         double msAt (float x) const;
@@ -61,6 +63,18 @@ namespace hs::ui
         const Param* param() const;
         const Layer* layer() const;
         const Module* drawn() const;
+
+        // An EQ's curve: frequency 20 Hz - 20 kHz over 0..1, 0 dB in the middle.
+        struct Band { const char* name; int freq, gain; };
+        static const std::array<Band, 3>& eqBands();
+        bool isEq() const { const auto* m = drawn(); return m != nullptr && m->type == ModuleType::eq; }
+        static float eqX (float hz)   { return std::log (hz / 20.0f) / std::log (1000.0f); }
+        static float eqHz (float x)   { return 20.0f * std::pow (1000.0f, x); }
+        static float eqY (float gain) { return 0.5f + gain / 56.0f; }
+        juce::Point<float> bandPosition (int band) const;
+        int bandAt (juce::Point<float>) const;
+        void setBand (int band, float hz, float gain, const juce::String& gesture);
+        void drawEq (juce::Graphics&);
         int pointAt (juce::Point<float>) const;
         int curvePointAt (juce::Point<float>) const;
         Handle handleAt (juce::Point<float>) const;
@@ -109,7 +123,7 @@ namespace hs::ui
         Drag drag = Drag::none;
         Handle handle = Handle::none, hoverHandle = Handle::none;
         int dragIndex = -1, hover = -1;
-        float dragStartValue = 0.0f;
+        float dragStartValue = 0.0f, dragStartGain = 0.0f;
         double dragViewStart = 0.0;
         bool moved = false;
 

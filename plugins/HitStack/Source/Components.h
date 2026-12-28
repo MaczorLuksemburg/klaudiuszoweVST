@@ -19,6 +19,9 @@ namespace hs::ui
         const juce::Colour field { 0xff14151a };   // value boxes
     }
 
+    // What an EQ block does to a frequency with its knobs as they are, in dB.
+    float eqResponse (const Module&, float hz);
+
     // Inter, built into the plugin. JUCE's default on Windows is Verdana: too wide for small boxes. It is set as the
     // default look's typeface, so everything that asks for the default font (the shared look included) gets it.
     class InterLook : public juce::LookAndFeel_V4
@@ -48,7 +51,7 @@ namespace hs::ui
         HitStackProcessor& processor;
         int layer = -1;                  // -1 = the sum
         ParamRef selected;               // its envelope is on the waveform
-        juce::uint32 drawing = 0;        // the block whose curve is being drawn in the big display, 0 = none
+        juce::uint32 drawing = 0;        // the block whose curve is open in the big display (distortion, EQ), 0 = none
         juce::String message;            // shown in the header for a while (load errors)
         juce::uint32 messageTime = 0;
         PreviewPtr preview;

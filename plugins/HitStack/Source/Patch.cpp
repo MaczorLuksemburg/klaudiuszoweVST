@@ -39,17 +39,19 @@ namespace hs
     juce::String ParamDef::text (float v) const
     {
         const auto sign = [] (float x) { return x > 0.0f ? "+" : ""; };
+        // juce::String (v, 0) means "as many decimals as it takes", not none.
+        const auto number = [] (float x, int decimals) { return decimals > 0 ? juce::String (x, decimals) : juce::String (juce::roundToInt (x)); };
         switch (unit)
         {
             case Unit::semitones: return sign (v) + juce::String (v, 2) + " st";
             case Unit::dB:        return v <= -59.95f ? juce::String ("-inf") : sign (v) + juce::String (v, 1) + " dB";
-            case Unit::percent:   return juce::String (v, std::abs (max - min) <= 100.0f ? 1 : 0) + " %";
-            case Unit::ms:        return juce::String (v, v < 10.0f ? 2 : v < 100.0f ? 1 : 0) + " ms";
+            case Unit::percent:   return number (v, std::abs (max - min) <= 100.0f ? 1 : 0) + " %";
+            case Unit::ms:        return number (v, v < 10.0f ? 2 : v < 100.0f ? 1 : 0) + " ms";
             case Unit::seconds:   return juce::String (v, 2) + " s";
-            case Unit::hz:        return v >= 1000.0f ? juce::String (v / 1000.0f, 2) + " kHz" : juce::String (v, 0) + " Hz";
+            case Unit::hz:        return v >= 1000.0f ? juce::String (v / 1000.0f, 2) + " kHz" : number (v, 0) + " Hz";
             case Unit::ratio:     return juce::String (v, 1) + ":1";
             case Unit::pan:       return std::abs (v) < 0.5f ? juce::String ("C")
-                                                             : juce::String (std::abs (v), 0) + (v < 0.0f ? " L" : " R");
+                                                             : number (std::abs (v), 0) + (v < 0.0f ? " L" : " R");
             case Unit::count:     return juce::String (juce::roundToInt (v));
             case Unit::degrees:   return juce::String (juce::roundToInt (v)) + juce::String (juce::CharPointer_UTF8 ("\xc2\xb0"));
             case Unit::plain:     break;

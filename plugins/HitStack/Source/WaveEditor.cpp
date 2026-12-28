@@ -28,7 +28,8 @@ namespace hs::ui
         patch = ui.processor.getPatch();
         delayMs = ui.layerDelayMs();
         measureSpeed();
-        setTooltip (drawn() != nullptr ? "Click: add a point. Drag: move it. Right-click: remove it. Right-drag: select several to move together"
+        setTooltip (isEq() ? "Drag a point: frequency and gain (Shift: whole dB). Mouse wheel: width of the middle one. Right-click or double-click: back to 0 dB"
+                    : drawn() != nullptr ? "Click: add a point. Drag: move it. Right-click: remove it. Right-drag: select several to move together"
                                        : "Click: add a point. Drag: move it (Shift snaps). Right-click: remove it. Right-drag: select several to move together. "
                                          "Alt-drag: bend the line. Ctrl-drag: start delay. Middle-drag: move the view");
         // A selection belongs to the points it was made on.
@@ -266,7 +267,7 @@ namespace hs::ui
         if (drawn() != nullptr)
         {
             g.fillRoundedRectangle (curvePlot(), 5.0f);
-            drawCurve (g);
+            isEq() ? drawEq (g) : drawCurve (g);
         }
 
         const double step = gridStep();
@@ -583,6 +584,135 @@ namespace hs::ui
     }
 
     //==============================================================================
+    const std::array<WaveEditor::Band, 3>& WaveEditor::eqBands()
+    {
+        static const std::array<Band, 3> bands { { { "Low", eqP::lowFreq, eqP::lowGain }, { "Mid", eqP::midFreq, eqP::midGain }, { "High", eqP::highFreq, eqP::highGain } } };
+        return bands;
+    }
+
+    juce::Point<float> WaveEditor::bandPosition (int band) const
+    {
+        const auto& b = eqBands()[(size_t) band];
+        const auto* m = drawn();
+        return eqPosition (m->params[(size_t) b.freq].value, m->params[(size_t) b.gain].value);
+    }
+
+    int WaveEditor::bandAt (juce::Point<float> at) const
+    {
+        int best = -1;
+        float distance = 16.0f;
+        for (int i = 0; i < 3; ++i)
+            if (const float away = bandPosition (i).getDistanceFrom (at); away < distance)
+            {
+                distance = away;
+                best = i;
+            }
+        return best;
+    }
+
+    void WaveEditor::setBand (int band, float hz, float gain, const juce::String& gesture)
+    {
+        ui.processor.edit ([=, id = ui.drawing] (Patch& p)
+        {
+            auto* m = p.find (id);
+            if (m == nullptr)
+                return;
+            const auto& b = eqBands()[(size_t) band];
+            const auto set = [m] (int i, float v) { const auto& d = m->def().params[(size_t) i]; m->params[(size_t) i].value = juce::jlimit (d.min, d.max, v); };
+            set (b.freq, hz);
+            set (b.gain, gain);
+        }, gesture);
+        refresh();
+    }
+
+    void WaveEditor::drawEq (juce::Graphics& g)
+    {
+        const auto r = curvePlot();
+        const auto& m = *drawn();
+        g.setFont (klaud::font (12.0f));
+        for (int decade : { 10, 100, 1000, 10000 })
+            for (int i = 1; i < 10; ++i)
+            {
+                const int hz = decade * i;
+                if (hz < 20 || hz > 20000)
+                    continue;
+                const float x = curveX (eqX ((float) hz));
+                g.setColour (juce::Colours::white.withAlpha (i == 1 ? 0.1f : 0.035f));
+                g.fillRect (x, r.getY(), 1.0f, r.getHeight());
+                if (i == 1 || hz == 20 || hz == 20000)
+                {
+                    g.setColour (palette().textDim);
+                    g.drawText (hz >= 1000 ? juce::String (hz / 1000) + " kHz" : juce::String (hz) + " Hz",
+                                juce::Rectangle<float> (60.0f, 14.0f).withCentre ({ juce::jlimit (r.getX() + 32.0f, r.getRight() - 32.0f, x), r.getBottom() + 9.0f }),
+                                hz == 20 ? juce::Justification::centredLeft : hz == 20000 ? juce::Justification::centredRight : juce::Justification::centred, false);
+                }
+            }
+        for (int gain : { -24, -12, 0, 12, 24 })
+        {
+            const float y = curveY (eqY ((float) gain));
+            g.setColour (juce::Colours::white.withAlpha (gain == 0 ? 0.2f : 0.05f));
+            g.fillRect (r.getX(), y, r.getWidth(), 1.0f);
+            g.setColour (palette().textDim.withMultipliedAlpha (0.8f));
+            g.drawText ((gain > 0 ? "+" : "") + juce::String (gain), juce::Rectangle<float> (r.getRight() - 40.0f, y - 14.0f, 34.0f, 13.0f), juce::Justification::centredRight, false);
+        }
+
+        {
+            juce::Graphics::ScopedSaveState clip (g);
+            g.reduceClipRegion (r.toNearestInt());
+            juce::Path line;
+            const float left = curveX (0.0f), width = curveX (1.0f) - left, base = curveY (eqY (0.0f));
+            for (float x = 0.0f; x <= width; x += 1.0f)
+            {
+                const juce::Point<float> q { left + x, curveY (eqY (eqResponse (m, eqHz (x / width)))) };
+                x == 0.0f ? line.startNewSubPath (q) : line.lineTo (q);
+            }
+            auto fill = line;
+            fill.lineTo (left + width, base);
+            fill.lineTo (left, base);
+            fill.closeSubPath();
+            g.setColour (colours::edit.withAlpha (0.14f));
+            g.fillPath (fill);
+            g.setColour (colours::edit);
+            g.strokePath (line, juce::PathStrokeType (2.2f, juce::PathStrokeType::curved));
+        }
+
+        for (int i = 0; i < 3; ++i)
+        {
+            const auto& b = eqBands()[(size_t) i];
+            const auto at = bandPosition (i);
+            const bool lit = i == hover || (drag == Drag::eqPoint && i == dragIndex);
+            const float size = lit ? 16.0f : 13.0f;
+            g.setColour (colours::plot);
+            g.fillEllipse (juce::Rectangle<float> (size + 4.0f, size + 4.0f).withCentre (at));
+            g.setColour (lit ? palette().text : colours::edit);
+            g.fillEllipse (juce::Rectangle<float> (size, size).withCentre (at));
+
+            // The name, and the numbers while the mouse is on it.
+            juce::String text (b.name);
+            if (lit)
+            {
+                text << "   " << m.def().params[(size_t) b.freq].text (m.params[(size_t) b.freq].value) << "   " << m.def().params[(size_t) b.gain].text (m.params[(size_t) b.gain].value);
+                if (b.freq == eqP::midFreq)
+                    text << "   Q " << m.def().params[(size_t) eqP::midQ].text (m.params[(size_t) eqP::midQ].value);
+            }
+            const auto font = klaud::font (13.0f, true);
+            const float wide = juce::GlyphArrangement::getStringWidth (font, text) + 14.0f;
+            // On the side away from the 0 dB line, so it doesn't cover the curve.
+            const bool below = m.params[(size_t) b.gain].value < 0.0f ? at.y + 36.0f < r.getBottom() : at.y - 36.0f < r.getY();
+            const float y = below ? at.y + 15.0f : at.y - 35.0f;
+            const juce::Rectangle<float> label (juce::jlimit (r.getX() + 4.0f, std::max (r.getX() + 4.0f, r.getRight() - wide - 4.0f), at.x - wide * 0.5f), y, wide, 20.0f);
+            if (lit)
+            {
+                g.setColour (palette().panel);
+                g.fillRoundedRectangle (label, 4.0f);
+            }
+            g.setColour (lit ? palette().text : palette().textDim);
+            g.setFont (font);
+            g.drawText (text, label, juce::Justification::centred, false);
+        }
+    }
+
+    //==============================================================================
     int WaveEditor::pointAt (juce::Point<float> at) const
     {
         const auto* p = param();
@@ -749,7 +879,7 @@ namespace hs::ui
 
     void WaveEditor::mouseMove (const juce::MouseEvent& e)
     {
-        const int now = drawn() != nullptr ? curvePointAt (e.position) : pointAt (e.position);
+        const int now = isEq() ? bandAt (e.position) : drawn() != nullptr ? curvePointAt (e.position) : pointAt (e.position);
         const auto h = handleAt (e.position);
         if (now != hover || h != hoverHandle)
         {
@@ -760,6 +890,7 @@ namespace hs::ui
         setMouseCursor (h != Handle::none ? juce::MouseCursor::LeftRightResizeCursor
                       : ! (drawn() != nullptr ? curvePlot() : plot()).contains (e.position) ? juce::MouseCursor::NormalCursor
                       : now >= 0 ? juce::MouseCursor::DraggingHandCursor
+                      : isEq() ? juce::MouseCursor::NormalCursor
                       : drawn() == nullptr && e.mods.isCtrlDown() && ui.layer >= 0 ? juce::MouseCursor::LeftRightResizeCursor
                       : drawn() == nullptr && e.mods.isAltDown() ? juce::MouseCursor::UpDownResizeCursor : juce::MouseCursor::CrosshairCursor);
     }
@@ -811,6 +942,26 @@ namespace hs::ui
             repaint();
             return hit < 0;
         };
+
+        if (isEq())
+        {
+            const int band = curvePlot().contains (e.position) ? bandAt (e.position) : -1;
+            if (band < 0)
+                return;
+            const auto& b = eqBands()[(size_t) band];
+            const float hz = drawn()->params[(size_t) b.freq].value;
+            if (e.mods.isPopupMenu())
+            {
+                setBand (band, hz, 0.0f, {});
+                return;
+            }
+            drag = Drag::eqPoint;
+            dragIndex = band;
+            dragStartValue = eqX (hz);
+            dragStartGain = drawn()->params[(size_t) b.gain].value;
+            repaint();
+            return;
+        }
 
         if (drawn() != nullptr)
         {
@@ -960,6 +1111,19 @@ namespace hs::ui
                 dragGroup (e);
                 return;
 
+            case Drag::eqPoint:
+            {
+                if (! isEq() || ! moved)
+                    return;
+                const float x = dragStartValue + (float) e.getDistanceFromDragStartX() / (curveX (1.0f) - curveX (0.0f));
+                const float perDb = curveY (eqY (0.0f)) - curveY (eqY (1.0f));
+                float gain = dragStartGain - (float) e.getDistanceFromDragStartY() / perDb;
+                if (e.mods.isShiftDown() || std::abs (gain) < 0.25f)   // 0 dB is easy to hit
+                    gain = std::round (gain);
+                setBand (dragIndex, eqHz (x), gain, "eq");
+                return;
+            }
+
             case Drag::curvePoint:
             {
                 auto at = curveAt (e.position);
@@ -1073,6 +1237,12 @@ namespace hs::ui
 
     void WaveEditor::mouseDoubleClick (const juce::MouseEvent& e)
     {
+        if (isEq())
+        {
+            if (const int band = bandAt (e.position); band >= 0)
+                setBand (band, drawn()->params[(size_t) eqBands()[(size_t) band].freq].value, 0.0f, {});
+            return;
+        }
         switch (handleAt (e.position))
         {
             case Handle::fadeIn:  setSample (sampleP::fadeIn, 0.0f, ""); break;
@@ -1085,6 +1255,14 @@ namespace hs::ui
 
     void WaveEditor::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel)
     {
+        if (isEq() && curvePlot().contains (e.position))
+        {
+            const auto& d = drawn()->def().params[(size_t) eqP::midQ];
+            const float q = d.fromNorm (d.toNorm (drawn()->params[(size_t) eqP::midQ].value) + wheel.deltaY * (e.mods.isShiftDown() ? 0.05f : 0.2f));
+            ui.change ({ ui.drawing, eqP::midQ }, [q] (Param& p) { p.value = q; }, "eq width");
+            refresh();
+            return;
+        }
         if (! plot().expanded (0.0f, stripHeight).contains (e.position))
             return;
         const double span = viewEnd - viewStart;

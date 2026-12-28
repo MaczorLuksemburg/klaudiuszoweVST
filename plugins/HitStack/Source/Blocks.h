@@ -28,7 +28,7 @@ namespace hs::ui
     private:
         static constexpr int headerHeight = 26;
         bool isSample() const { return module.type == ModuleType::sample; }
-        int pictureTop() const { return headerHeight + (menu != nullptr ? 29 : 0); }
+        int pictureTop() const { return headerHeight + (menu != nullptr || draw != nullptr ? 29 : 0); }
         void paintPicture (juce::Graphics&);
         void showMenu();
 
@@ -42,6 +42,7 @@ namespace hs::ui
         std::vector<std::pair<std::unique_ptr<ChoiceField>, int>> choiceFields;
         std::vector<juce::Component*> fieldOrder;
         std::unique_ptr<juce::ComboBox> menu;
+        std::unique_ptr<juce::TextButton> draw;   // EQ: opens its curve in the big display
         juce::TextButton remove { "x" };
     };
 

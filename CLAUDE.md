@@ -340,7 +340,8 @@ AI-made VST plugins for testing and fun.
   not on it, because pitch envelopes start in that corner. The edit bar (selected control, envelope, modulation)
   sits between the waveform and the blocks, near what it edits. Drawn curves take the left part of the big display, with the
   waveform still following next to them (`UiState::drawing`),
-  opened by "Draw..." in the block's menu; reuse that for any control that needs a curve.
+  opened by "Draw..." in the block's menu; reuse that for any control that needs a curve. The EQ's Draw button opens its
+  response there with three points to drag (frequency and gain, wheel = Q); it only moves the same knobs.
 - Waveform mouse: left click/drag = points, right click removes, right-drag frames a selection that then moves as a group
   (also on drawn curves; Delete removes it), middle-drag pans, wheel zooms, Ctrl-drag = start delay, Alt-drag bends.
 - `HitStack_Tests --window <seconds>` opens the real editor with sound running and prints every patch change: drive it with

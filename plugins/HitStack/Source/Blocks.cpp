@@ -56,6 +56,16 @@ namespace hs::ui
             };
             addAndMakeVisible (*menu);
         }
+        if (module.type == ModuleType::eq)
+        {
+            draw = std::make_unique<juce::TextButton> ("Draw");
+            draw->setTooltip ("Opens the curve in the big display: three points to drag");
+            draw->setColour (juce::TextButton::buttonColourId, colours::field.withAlpha (0.58f));
+            draw->setColour (juce::TextButton::buttonOnColourId, colours::edit);
+            draw->setColour (juce::TextButton::textColourOffId, palette().text);
+            draw->onClick = [this] { ui.draw (ui.drawing == module.id ? 0 : module.id); };
+            addAndMakeVisible (*draw);
+        }
         if (! isSample())
         {
             remove.setTooltip ("Remove this effect (undo brings it back)");
@@ -77,6 +87,8 @@ namespace hs::ui
             field->refresh (m.choices[(size_t) choice]);
         if (menu != nullptr)
             menu->setSelectedItemIndex (m.choices[(size_t) m.def().menu], juce::dontSendNotification);
+        if (draw != nullptr)
+            draw->setToggleState (ui.drawing == module.id, juce::dontSendNotification);
         repaint();
     }
 
@@ -112,7 +124,7 @@ namespace hs::ui
         };
         const auto value = [this] (int i) { return module.params[(size_t) i].value; };
         const auto hz = [] (float x) { return 20.0f * std::pow (1000.0f, x); };
-        constexpr float zero = 0.4215f;   // a flat 0 dB line runs between the knobs' names and the boxes
+        const float zero = 80.5f / area.getHeight();   // a flat 0 dB line runs between the knobs' names and the boxes
         const auto db = [] (float gain) { return juce::Decibels::gainToDecibels (gain, -90.0f); };
 
         // What the block did to the sound on screen, over its audible length.
@@ -170,14 +182,7 @@ namespace hs::ui
                 break;
             }
             case ModuleType::eq:
-                curve ([&] (float x)
-                {
-                    using C = dsp::SvfCoefs;
-                    using namespace eqP;
-                    return zero + db (C::magnitude (C::lowShelf, value (lowFreq), 0.7071f, value (lowGain), 48000.0f, hz (x))
-                                      * C::magnitude (C::bell, value (midFreq), value (midQ), value (midGain), 48000.0f, hz (x))
-                                      * C::magnitude (C::highShelf, value (highFreq), 0.7071f, value (highGain), 48000.0f, hz (x))) / 60.0f;
-                }, zero);
+                curve ([&] (float x) { return zero + eqResponse (module, hz (x)) / 60.0f; }, zero);
                 break;
             case ModuleType::compressor:   // gain reduction over the hit, hanging from the top: 24 dB to the bottom
                 if (trace != nullptr)
@@ -284,6 +289,8 @@ namespace hs::ui
         auto menuRow = r.removeFromTop (24);
         if (menu != nullptr)
             menu->setBounds (menuRow);
+        if (draw != nullptr)
+            draw->setBounds (menuRow);
 
         constexpr int fieldHeight = 34, fieldGap = 4;
         const int rows = ((int) fieldOrder.size() + 1) / 2;

@@ -56,6 +56,15 @@ namespace hs::ui
     }
 
     //==============================================================================
+    float eqResponse (const Module& m, float hz)
+    {
+        using C = dsp::SvfCoefs;
+        const auto v = [&m] (int i) { return m.params[(size_t) i].value; };
+        return juce::Decibels::gainToDecibels (C::magnitude (C::lowShelf,  v (eqP::lowFreq),  0.7071f,        v (eqP::lowGain),  48000.0f, hz)
+                                             * C::magnitude (C::bell,      v (eqP::midFreq),  v (eqP::midQ),  v (eqP::midGain),  48000.0f, hz)
+                                             * C::magnitude (C::highShelf, v (eqP::highFreq), 0.7071f,        v (eqP::highGain), 48000.0f, hz), -90.0f);
+    }
+
     void UiState::selectLayer (int newLayer)
     {
         const auto patch = processor.getPatch();
@@ -538,7 +547,17 @@ namespace hs::ui
         doneButton.onClick = [this] { ui.draw (0); };
         resetButton.onClick = [this]
         {
-            ui.processor.edit ([id = ui.drawing] (Patch& p) { if (auto* m = p.find (id)) m->shape = { { 0.0f, 0.0f }, { 1.0f, 1.0f } }; });
+            ui.processor.edit ([id = ui.drawing] (Patch& p)
+            {
+                auto* m = p.find (id);
+                if (m == nullptr)
+                    return;
+                if (m->type == ModuleType::eq)   // the knobs only: envelopes and modulation stay
+                    for (size_t i = 0; i < m->def().params.size(); ++i)
+                        m->params[i].value = m->def().params[i].def;
+                else
+                    m->shape = { { 0.0f, 0.0f }, { 1.0f, 1.0f } };
+            });
         };
         assignButton.onClick = [this]
         {
@@ -587,8 +606,9 @@ namespace hs::ui
         title = value = {};
         if (m != nullptr && drawing)
         {
-            title = juce::String (m->def().name) + " / Drawn curve";
-            value = "left is quiet, right is loud";
+            const bool eq = m->type == ModuleType::eq;
+            title = juce::String (m->def().name) + (eq ? " / Curve" : " / Drawn curve");
+            value = eq ? "mouse wheel: width of the middle point" : "left is quiet, right is loud";
         }
         else if (m != nullptr)
         {
