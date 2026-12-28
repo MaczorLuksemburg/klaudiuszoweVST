@@ -84,8 +84,9 @@ namespace hs::ui
     void ModuleBlock::paintPicture (juce::Graphics& g)
     {
         const bool busy = std::any_of (controls.begin(), controls.end(), [] (auto& k) { return k->isBusy(); });
-        const auto lineColour = juce::Colours::white.withAlpha (busy ? 0.7f : 0.38f);
-        const auto fillColour = juce::Colours::white.withAlpha (busy ? 0.13f : 0.075f);
+        const auto tint = groupColour (module.type);   // the family's colour: which kind of effect this is, at a glance
+        const auto lineColour = tint.withAlpha (busy ? 0.95f : 0.6f);
+        const auto fillColour = tint.withAlpha (busy ? 0.24f : 0.14f);
         // Below the title and the menu, so those stay a section of their own.
         const auto area = getLocalBounds().toFloat().reduced (1.0f).withTrimmedTop ((float) pictureTop());
         g.reduceClipRegion (area.toNearestInt());
@@ -111,6 +112,7 @@ namespace hs::ui
         };
         const auto value = [this] (int i) { return module.params[(size_t) i].value; };
         const auto hz = [] (float x) { return 20.0f * std::pow (1000.0f, x); };
+        constexpr float zero = 0.4215f;   // a flat 0 dB line runs between the knobs' names and the boxes
         const auto db = [] (float gain) { return juce::Decibels::gainToDecibels (gain, -90.0f); };
 
         // What the block did to the sound on screen, over its audible length.
@@ -172,10 +174,10 @@ namespace hs::ui
                 {
                     using C = dsp::SvfCoefs;
                     using namespace eqP;
-                    return 0.5f + db (C::magnitude (C::lowShelf, value (lowFreq), 0.7071f, value (lowGain), 48000.0f, hz (x))
+                    return zero + db (C::magnitude (C::lowShelf, value (lowFreq), 0.7071f, value (lowGain), 48000.0f, hz (x))
                                       * C::magnitude (C::bell, value (midFreq), value (midQ), value (midGain), 48000.0f, hz (x))
                                       * C::magnitude (C::highShelf, value (highFreq), 0.7071f, value (highGain), 48000.0f, hz (x))) / 60.0f;
-                }, 0.5f);
+                }, zero);
                 break;
             case ModuleType::compressor:   // gain reduction over the hit, hanging from the top: 24 dB to the bottom
                 if (trace != nullptr)
@@ -183,7 +185,7 @@ namespace hs::ui
                 break;
             case ModuleType::transient:    // gain over the hit around the middle
                 if (trace != nullptr)
-                    curve ([&] (float x) { return 0.5f + traced (x) / 34.0f; }, 0.5f);
+                    curve ([&] (float x) { return zero + traced (x) / 36.0f; }, zero);
                 break;
             case ModuleType::reverb:       // its own level over the hit, 60 dB high
                 if (trace != nullptr)

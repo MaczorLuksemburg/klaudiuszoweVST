@@ -330,11 +330,11 @@ AI-made VST plugins for testing and fun.
 - UI rules agreed with the user (after looking at Phase Plant and Serum 2): no walls of small knobs. Every block has the
   same fixed size and nothing expands; 8 fit in view, longer chains get a scroll bar whose room is always kept: 2 big knobs
   (EQ 3) for what is set by ear, value boxes for what is set by number (`ModuleDef::knobs` / `fields`), knob values only
-  under the mouse. A faint grey picture fills the block behind them, below the menu and never behind it, brighter while turning; compressor, transient and
+  under the mouse. A faint picture in the colour of the effect's family fills the block behind them, below the menu and never behind it, brighter while turning; compressor, transient and
   reverb draw what they really did to this sound (`Traces`, collected with the preview). Sample and Control have none.
   Blue = sound and values, violet = what is being edited, amber = modulation. Effects
-  have a colour per family (`EffectMenu.*`), used only in the menu that adds them and on a block's on/off square.
-  That menu is a big panel of tiles (picture, name, a few words) that opens to the lower right of the mouse and slides
+  have a colour per family (`EffectMenu.*`), used in the menu that adds them and on a block's picture and on/off square.
+  That menu is a panel of low tiles (name left, picture right, no descriptions: more effects will come) that opens to the lower right of the mouse and slides
   back where the screen ends; right-click on a block's background opens it to insert after that block.
   Modulation amounts are progress bars (`AmountBar`). Trim brackets and fade squares are on the strip above the waveform,
   not on it, because pitch envelopes start in that corner. The edit bar (selected control, envelope, modulation)

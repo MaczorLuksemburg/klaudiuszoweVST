@@ -5,7 +5,7 @@
 namespace hs::ui
 {
     // Effects come in families, each with a colour. It is used where effects are told apart: in the menu that adds them
-    // and on the small on/off square of a block. Values, envelopes and modulation keep their own three colours.
+    // and on a block's picture and on/off square. Values, envelopes and modulation keep their own three colours.
     enum class EffectGroup { distort, dynamics, tone, space, utility };
 
     struct EffectGroupInfo
@@ -22,7 +22,7 @@ namespace hs::ui
     // What the effect does, drawn small.
     void drawEffectIcon (juce::Graphics&, ModuleType, juce::Rectangle<float>, juce::Colour);
 
-    // The menu that adds an effect: a tile with a picture, name and a few words for each one, by family.
+    // The menu that adds an effect: a small tile with the name and a picture for each one, by family.
     class EffectMenu : public juce::PopupMenu::CustomComponent
     {
     public:
@@ -45,7 +45,7 @@ namespace hs::ui
             juce::Colour colour;
         };
 
-        static constexpr int margin = 12, columnGap = 12, tileWidth = 232, tileHeight = 54, tileGap = 5, titleHeight = 24, groupGap = 8;
+        static constexpr int margin = 10, columnGap = 10, tileWidth = 196, tileHeight = 36, tileGap = 4, titleHeight = 20, groupGap = 7;
 
         // Calls back with every group and every tile, and its place.
         void layOut (const std::function<void (const EffectGroupInfo&, juce::Rectangle<int>)>& title,

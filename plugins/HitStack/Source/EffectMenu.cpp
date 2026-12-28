@@ -22,26 +22,6 @@ namespace hs::ui
         return colours::wave;
     }
 
-    static const char* fewWords (ModuleType type)
-    {
-        switch (type)
-        {
-            case ModuleType::distortion: return "Soft, hard, fold or drawn";
-            case ModuleType::erode:      return "Digital grit and noise";
-            case ModuleType::ringMod:    return "Bells, metal, robots";
-            case ModuleType::compressor: return "Evens out, adds punch";
-            case ModuleType::transient:  return "Attack and body, up or down";
-            case ModuleType::filter:     return "Low, high, band, notch";
-            case ModuleType::eq:         return "Low, mid and high";
-            case ModuleType::allpass:    return "Zaps and laser kicks";
-            case ModuleType::reverb:     return "Room around the hit";
-            case ModuleType::control:    return "Volume, pan, width";
-            case ModuleType::sample:
-            case ModuleType::numTypes:   break;
-        }
-        return "";
-    }
-
     //==============================================================================
     void drawEffectIcon (juce::Graphics& g, ModuleType type, juce::Rectangle<float> r, juce::Colour colour)
     {
@@ -145,18 +125,14 @@ namespace hs::ui
         g.setColour (over ? colour : pal.panelOutline);
         g.drawRoundedRectangle (r, 5.0f, 1.0f);
 
-        const auto picture = r.removeFromLeft (76.0f).reduced (6.0f);
+        const auto picture = r.removeFromRight (74.0f).reduced (4.0f);
         g.setColour (colours::plot);
         g.fillRoundedRectangle (picture, 4.0f);
-        drawEffectIcon (g, type, picture.reduced (8.0f, 8.0f), colour);
+        drawEffectIcon (g, type, picture.reduced (8.0f, 5.0f), colour);
 
-        r = r.withTrimmedLeft (5.0f).withTrimmedRight (6.0f).withSizeKeepingCentre (r.getWidth() - 11.0f, 36.0f);
         g.setColour (pal.text);
         g.setFont (klaud::font (14.5f, true));
-        g.drawText (getName(), r.removeFromTop (19.0f), juce::Justification::centredLeft, false);
-        g.setColour (over ? pal.text : pal.textDim);
-        g.setFont (klaud::font (12.0f));
-        g.drawFittedText (fewWords (type), r.toNearestInt(), juce::Justification::centredLeft, 1, 0.85f);
+        g.drawText (getName(), r.withTrimmedLeft (11.0f), juce::Justification::centredLeft, false);
     }
 
     EffectMenu::EffectMenu (std::function<void (ModuleType)> onChosen) : CustomComponent (false)
@@ -213,7 +189,7 @@ namespace hs::ui
         {
             g.setColour (group.colour);
             g.setFont (klaud::font (12.5f, true));
-            g.drawText (group.name, r.withTrimmedBottom (4), juce::Justification::centredLeft, false);
+            g.drawText (group.name, r.withTrimmedBottom (3).withTrimmedLeft (2), juce::Justification::centredLeft, false);
         }, [] (auto, auto) {});
     }
 
