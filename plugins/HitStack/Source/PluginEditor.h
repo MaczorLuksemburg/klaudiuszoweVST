@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Blocks.h"
+#include "ChaosPanel.h"
 #include "DragOut.h"
 #include "WaveEditor.h"
 
@@ -22,6 +23,7 @@ public:
     hs::ui::WaveEditor& waveEditor() { return wave; }
     hs::ui::ChainView& chainView() { return chain; }
     hs::ui::DragOut& wavButton() { return dragOut; }
+    hs::ui::ChaosPanel& chaosPanel() { return chaos; }
 
 private:
     void dragOperationEnded (const juce::DragAndDropTarget::SourceDetails&) override
@@ -45,6 +47,7 @@ private:
     juce::ComboBox root;
     hs::ui::EditBar bar;
     hs::ui::WaveEditor wave;
+    hs::ui::ChaosPanel chaos;
     hs::ui::ChainView chain;
     std::vector<std::unique_ptr<hs::ui::LayerStrip>> strips;
     std::vector<std::unique_ptr<hs::ui::SourceTile>> sources;
@@ -52,6 +55,7 @@ private:
     int seenPatch = -1, seenSelection = -1, seenLayer = -2, seenPreview = -1, seenLayers = 0, laidOutLayers = 0;
     float seenOut = 1000.0f;
     double seenGate = -1.0;
+    juce::uint64 seenSound = 0;
     hs::HitKey seenHit;
     juce::String status;
     juce::TooltipWindow tooltips { this, 800 };

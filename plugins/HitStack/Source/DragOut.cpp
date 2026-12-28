@@ -5,11 +5,12 @@ namespace hs::ui
     DragOut::DragOut (UiState& s) : ui (s)
     {
         setTooltip ("Drag the finished sound into your DAW as a WAV: all layers and effects, macros as they are now, played like the Play button does. "
+                    "Ctrl-drag: all six chaos variants, a file each. "
                     "Right-click: save as, open the folder");
-        dragFile = [this] (const juce::File& f)
+        dragFiles = [this] (const juce::StringArray& paths)
         {
             const juce::Component::SafePointer<DragOut> self (this);
-            juce::DragAndDropContainer::performExternalDragDropOfFiles ({ f.getFullPathName() }, false, this, [self]
+            juce::DragAndDropContainer::performExternalDragDropOfFiles (paths, false, this, [self]
             {
                 if (self != nullptr)
                 {
@@ -35,14 +36,22 @@ namespace hs::ui
     bool DragOut::Job::sameAs (const Job& o) const
     {
         const auto equal = std::equal_to<double>();
-        return patch == o.patch && hit == o.hit && equal (gate, o.gate) && equal (rate, o.rate) && equal (gain, o.gain) && equal (velocity, o.velocity);
+        return patch == o.patch && hits == o.hits && equal (gate, o.gate) && equal (rate, o.rate) && equal (gain, o.gain) && equal (velocity, o.velocity);
     }
 
-    void DragOut::render()
+    bool DragOut::hasVariants() const { return PatchUsage::of (*ui.processor.getPatch()).chaos; }
+
+    void DragOut::render (bool allVariants)
     {
         auto next = std::make_shared<Job>();
         next->patch = ui.processor.getPatch();
-        next->hit = ui.processor.viewHit();
+        auto hit = ui.processor.viewHit();
+        if (! hasVariants())
+            hit.variant = 0;
+        else if (allVariants)
+            for (hit.variant = 0; hit.variant < Chaos::variants - 1; ++hit.variant)
+                next->hits.push_back (hit);
+        next->hits.push_back (hit);
         next->gate = ui.processor.viewGate();
         next->rate = ui.processor.exportRate();
         next->gain = ui.processor.apvts.getRawParameterValue ("out")->load();
@@ -54,14 +63,15 @@ namespace hs::ui
         job = next;
         pool.addJob ([next, &p = ui.processor]
         {
-            next->audio = p.renderForExport (next->patch, next->hit, next->gate, next->abort);
+            for (auto& h : next->hits)
+                next->audio.push_back (p.renderForExport (next->patch, h, next->gate, next->abort));
             next->done = true;
         });
     }
 
-    bool DragOut::write (const Job& j, const juce::File& to)
+    bool DragOut::write (const juce::AudioBuffer<float>& audio, double rate, const juce::File& to)
     {
-        if (j.audio.getNumSamples() == 0 || ! to.getParentDirectory().createDirectory())
+        if (audio.getNumSamples() == 0 || ! to.getParentDirectory().createDirectory())
             return false;
         juce::TemporaryFile temporary (to);
         {
@@ -69,40 +79,50 @@ namespace hs::ui
             if (stream == nullptr)
                 return false;
             juce::WavAudioFormat wav;
-            const auto writer = wav.createWriterFor (stream, juce::AudioFormatWriterOptions().withSampleRate (j.rate).withNumChannels (2).withBitsPerSample (32)
+            const auto writer = wav.createWriterFor (stream, juce::AudioFormatWriterOptions().withSampleRate (rate).withNumChannels (2).withBitsPerSample (32)
                                                                  .withSampleFormat (juce::AudioFormatWriterOptions::SampleFormat::floatingPoint));
-            if (writer == nullptr || ! writer->writeFromAudioSampleBuffer (j.audio, 0, j.audio.getNumSamples()))
+            if (writer == nullptr || ! writer->writeFromAudioSampleBuffer (audio, 0, audio.getNumSamples()))
                 return false;
         }
         return temporary.overwriteTargetFileWithTemporary();
     }
 
-    juce::File DragOut::makeFile (const juce::File& where)
+    juce::Array<juce::File> DragOut::makeFiles (const juce::File& where, bool allVariants)
     {
-        render();
+        render (allVariants);
         while (! job->done.load())
             juce::Thread::sleep (1);
         if (where != juce::File())
-            return write (*job, where) ? where : juce::File();
-        if (job->file.existsAsFile())
-            return job->file;
+            return write (job->audio.front(), job->rate, where) ? juce::Array<juce::File> { where } : juce::Array<juce::File>();
+        if (! job->files.isEmpty() && std::all_of (job->files.begin(), job->files.end(), [] (auto& f) { return f.existsAsFile(); }))
+            return job->files;
 
         // Named after the first sample you can hear, numbered so nothing is ever overwritten.
         juce::String name;
         const auto& p = *job->patch;
         for (int i = 0; i < (int) p.layers.size() && name.isEmpty(); ++i)
             if (p.audible (i))
-                name = juce::File::createLegalFileName (p.layers[(size_t) i].sample->name.upToLastOccurrenceOf (".", false, false).isNotEmpty()
-                                                            ? p.layers[(size_t) i].sample->name.upToLastOccurrenceOf (".", false, false) : p.layers[(size_t) i].sample->name).substring (0, 60).trim();
-        name = (name.isEmpty() ? juce::String ("Sound") : name) + " HitStack";
-        for (int n = 1; n < 100000; ++n)
-            if (const auto file = folder().getChildFile (name + " " + juce::String (n) + ".wav"); ! file.exists())
             {
-                if (write (*job, file))
-                    job->file = file;
-                break;
+                const auto& full = p.layers[(size_t) i].sample->name;
+                const auto plain = full.upToLastOccurrenceOf (".", false, false);
+                name = juce::File::createLegalFileName (plain.isNotEmpty() ? plain : full).substring (0, 60).trim();
             }
-        return job->file;
+        name = (name.isEmpty() ? juce::String ("Sound") : name) + " HitStack ";
+        const bool several = job->hits.size() > 1;
+        for (int n = 1; n < 100000; ++n)
+        {
+            juce::Array<juce::File> files;
+            for (int i = 0; i < (int) job->hits.size(); ++i)
+                files.add (folder().getChildFile (name + juce::String (n) + (several ? " v" + juce::String (i + 1) : juce::String()) + ".wav"));
+            if (std::any_of (files.begin(), files.end(), [] (auto& f) { return f.exists(); }))
+                continue;
+            job->files.clear();
+            for (int i = 0; i < files.size(); ++i)
+                if (write (job->audio[(size_t) i], job->rate, files[i]))
+                    job->files.add (files[i]);
+            break;
+        }
+        return job->files;
     }
 
     void DragOut::say (const juce::String& text)
@@ -139,7 +159,7 @@ namespace hs::ui
         if (ui.processor.getPatch()->layers.empty())
             say ("Nothing to drag yet: load a sample first");
         else
-            render();
+            render (e.mods.isCommandDown());
     }
 
     void DragOut::mouseDrag (const juce::MouseEvent& e)
@@ -171,13 +191,15 @@ namespace hs::ui
             return;
         stopTimer();
         wanted = false;
-        const auto file = makeFile ({});
-        if (file == juce::File())
-            say (job->audio.getNumSamples() == 0 ? juce::String ("The sound is silent") : "Can't write to " + folder().getFullPathName());
+        juce::StringArray paths;
+        for (auto& f : makeFiles ({}, job->hits.size() > 1))
+            paths.add (f.getFullPathName());
+        if (paths.isEmpty())
+            say (job->silent() ? juce::String ("The sound is silent") : "Can't write to " + folder().getFullPathName());
         else
         {
             dragging = true;
-            dragFile (file);
+            dragFiles (paths);
         }
         repaint();
     }
@@ -188,7 +210,7 @@ namespace hs::ui
         menu.setLookAndFeel (&getLookAndFeel());
         menu.addItem ("Save as...", ! ui.processor.getPatch()->layers.empty(), false, [this]
         {
-            render();
+            render (false);
             chooser = std::make_unique<juce::FileChooser> ("Save the sound", folder().getChildFile ("Sound.wav"), "*.wav");
             chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting,
                                   [this] (const juce::FileChooser& c)

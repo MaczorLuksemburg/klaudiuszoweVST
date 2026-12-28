@@ -9,7 +9,7 @@ namespace
 }
 
 HitStackMainView::HitStackMainView (HitStackProcessor& p, klaud::LookAndFeel& look)
-    : lookAndFeelSetter (*this, look), processor (p), ui (p), dragOut (ui), bar (ui), wave (ui), chain (ui)
+    : lookAndFeelSetter (*this, look), processor (p), ui (p), dragOut (ui), bar (ui), wave (ui), chaos (ui), chain (ui)
 {
     play.setTooltip ("Plays the root note at velocity 100. With an ADSR it is held up to the marker over the waveform");
     play.onClick = [this] { processor.audition(); };
@@ -46,6 +46,7 @@ HitStackMainView::HitStackMainView (HitStackProcessor& p, klaud::LookAndFeel& lo
         sources.push_back (std::make_unique<SourceTile> (ui, s));
         addAndMakeVisible (*sources.back());
     }
+    addChildComponent (chaos);
 
     setWantsKeyboardFocus (true);
     ui.selectLayer (processor.getPatch()->layers.empty() ? -1 : 0);
@@ -78,7 +79,9 @@ void HitStackMainView::update()
         undo.setEnabled (processor.canUndo());
         redo.setEnabled (processor.canRedo());
         seenSelection = -1;
-        seenHit.revision = ~(juce::uint64) 0;   // draw the sound again
+        if (std::exchange (seenSound, processor.getPatch()->sound) != processor.getPatch()->sound)
+            seenHit.revision = ~(juce::uint64) 0;   // draw the sound again
+        chaos.refresh();
     }
 
     if (seenSelection != ui.selectionSerial())
@@ -89,6 +92,12 @@ void HitStackMainView::update()
             wave.fitSoon();
             seenHit.revision = ~(juce::uint64) 0;
         }
+        if (chaos.isVisible() != ui.chaosOpen)
+        {
+            chaos.setVisible (ui.chaosOpen);
+            resized();
+        }
+        chaos.repaint();
         wave.refresh();
         bar.refresh();
         chain.refresh();
@@ -97,6 +106,9 @@ void HitStackMainView::update()
         for (auto& s : sources)
             s->refresh();
     }
+
+    if (chaos.isVisible())
+        chaos.follow();
 
     // Macros and tempo change the picture as well. Automation doesn't redraw it until it rests: the CPU is for the sound.
     const double gate = processor.viewGate();
@@ -146,6 +158,8 @@ bool HitStackMainView::keyPressed (const juce::KeyPress& key)
     const auto command = juce::ModifierKeys::commandModifier;
     if (key == juce::KeyPress (juce::KeyPress::escapeKey) && ui.drawing != 0)
         ui.draw (0);
+    else if (key == juce::KeyPress (juce::KeyPress::escapeKey) && ui.chaosOpen)
+        ui.openChaos (false);
     else if ((key == juce::KeyPress (juce::KeyPress::deleteKey) || key == juce::KeyPress (juce::KeyPress::backspaceKey)) && wave.deleteSelected())
         return true;
     else if (key == juce::KeyPress ('z', command, 0))
@@ -189,9 +203,14 @@ void HitStackMainView::resized()
     r.removeFromBottom (7);
     bar.setBounds (r.removeFromBottom (26));
     r.removeFromBottom (6);
+    if (chaos.isVisible())
+    {
+        chaos.setBounds (r.removeFromBottom (ChaosPanel::height));
+        r.removeFromBottom (6);
+    }
     wave.setBounds (r);
 
-    constexpr int tile = 84, gap = 6;
+    constexpr int tile = 78, gap = 6;
     for (int i = 0; i < (int) sources.size(); ++i)
         sources[(size_t) i]->setBounds (bottom.getRight() - ((int) sources.size() - i) * (tile + gap) + gap, bottom.getY(), tile, bottom.getHeight());
     bottom.removeFromRight ((int) sources.size() * (tile + gap) + 4);

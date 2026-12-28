@@ -41,7 +41,9 @@ public:
     int patchSerial() const { return serial.load(); }
 
     // Edits with the same non-empty gesture name in a row are one undo step (a knob drag, a moved point).
-    void edit (const std::function<void (hs::Patch&)>&, const juce::String& gesture = {});
+    void edit (const std::function<void (hs::Patch&)>& f, const juce::String& gesture = {}) { change (f, gesture, true); }
+    void editSequence (const std::function<void (hs::Chaos&)>& f, const juce::String& gesture = {})   // which variant plays when: no render gets old
+    { change ([&f] (hs::Patch& p) { f (p.chaos); }, gesture, false); }
     void endGesture() { currentGesture.clear(); }
     bool canUndo() const { return historyIndex > 0; }
     bool canRedo() const { return historyIndex + 1 < (int) history.size(); }
@@ -54,6 +56,7 @@ public:
     // The hit the editor shows and the Play button plays: root note, velocity 100, macros where they are now.
     hs::HitKey viewHit() const;
     void audition() { auditionPending = true; }
+    std::atomic<int> viewVariant { 0 };   // the chaos variant on screen, which Play and the WAV use as well
     // How long that key is held, for layers with an ADSR: the marker over the waveform. Saved with the project.
     std::atomic<float> gateMs { 250.0f };
     double viewGate() const { return usesKey.load() ? (double) gateMs.load() : -1.0; }   // -1 = no layer cares
@@ -67,8 +70,10 @@ public:
     std::atomic<int> uiWidth { 0 };
 
 private:
-    void setPatch (hs::PatchPtr, bool clearHistory);
+    void setPatch (std::shared_ptr<hs::Patch>);   // clears the history
     void publish (hs::PatchPtr);
+    void change (const std::function<void (hs::Patch&)>&, const juce::String& gesture, bool sound);
+    juce::uint64 sounds = 0, published = 0;
 
     mutable std::mutex patchMutex;
     hs::PatchPtr patch;

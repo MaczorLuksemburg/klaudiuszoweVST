@@ -50,7 +50,9 @@ HitStackProcessor::HitStackProcessor()
     triggerValue  = apvts.getRawParameterValue ("trigger");
     releaseValue  = apvts.getRawParameterValue ("release");
     midiWithAudition.ensureSize (4096);
-    setPatch (std::make_shared<hs::Patch>(), true);
+    auto fresh = std::make_shared<hs::Patch>();
+    fresh->chaos = hs::Chaos::random (juce::Random::getSystemRandom());   // two HitStacks don't take the same steps
+    setPatch (std::move (fresh));
 }
 
 bool HitStackProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
@@ -67,15 +69,20 @@ void HitStackProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
 {
     const juce::ScopedNoDenormals noDenormals;
 
+    hs::Engine::Settings settings;
     if (auto* head = getPlayHead())
         if (const auto position = head->getPosition())
         {
             playing = position->getIsPlaying();
             if (const auto tempo = position->getBpm())
                 bpm = *tempo;
+            if (const auto ppq = position->getPpqPosition())
+            {
+                settings.playing = playing.load();
+                settings.beat = *ppq;
+            }
         }
 
-    hs::Engine::Settings settings;
     for (size_t i = 0; i < settings.macros.size(); ++i)
         settings.macros[i] = macroValues[i]->load() * 0.01f;
     settings.outputGain = outValue->load() == 0.0f ? 1.0f : juce::Decibels::decibelsToGain (outValue->load());
@@ -92,10 +99,9 @@ void HitStackProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::Mi
         midiWithAudition.addEvents (midi, 0, buffer.getNumSamples(), 0);
         if (pressed)
         {
-            if (auditionLeft >= 0)
-                midiWithAudition.addEvent (juce::MidiMessage::noteOff (1, auditionNote), 0);
             auditionNote = rootNote.load();
-            midiWithAudition.addEvent (juce::MidiMessage::noteOn (1, auditionNote, (juce::uint8) 100), 0);
+            settings.press = auditionNote;
+            settings.pressVariant = viewVariant.load();
             auditionLeft = usesKey.load() ? (int) (gateMs.load() * 0.001 * getSampleRate()) : -1;
         }
         if (auditionLeft >= 0 && auditionLeft < buffer.getNumSamples())
@@ -130,27 +136,29 @@ void HitStackProcessor::publish (hs::PatchPtr p)
         const std::lock_guard lock (patchMutex);
         patch = p;
     }
+    engine.chaos.set (p->chaos);
     rootNote = p->rootNote;
     usesKey = std::any_of (p->layers.begin(), p->layers.end(), [] (auto& l) { return l.source.choices[hs::sampleP::amp] == 1; });
-    engine.setPatch (std::move (p));
+    if (std::exchange (published, p->sound) != p->sound)
+        engine.setPatch (std::move (p));
     ++serial;
 }
 
-void HitStackProcessor::setPatch (hs::PatchPtr p, bool clearHistory)
+void HitStackProcessor::setPatch (std::shared_ptr<hs::Patch> p)
 {
-    if (clearHistory)
-    {
-        history = { p };
-        historyIndex = 0;
-        currentGesture.clear();
-    }
+    p->sound = ++sounds;
+    history = { p };
+    historyIndex = 0;
+    currentGesture.clear();
     publish (std::move (p));
 }
 
-void HitStackProcessor::edit (const std::function<void (hs::Patch&)>& change, const juce::String& gesture)
+void HitStackProcessor::change (const std::function<void (hs::Patch&)>& f, const juce::String& gesture, bool sound)
 {
     auto next = std::make_shared<hs::Patch> (*getPatch());
-    change (*next);
+    f (*next);
+    if (sound)
+        next->sound = ++sounds;
 
     if (gesture.isNotEmpty() && gesture == currentGesture)
         history[(size_t) historyIndex] = next;
@@ -215,6 +223,7 @@ hs::HitKey HitStackProcessor::viewHit() const
     k.note = (juce::uint8) getPatch()->rootNote;
     k.velocity = (juce::uint8) juce::roundToInt (99.0f / 126.0f * (float) (hs::HitKey::velocitySteps - 1));
     k.bpm = (float) bpm.load();
+    k.variant = (juce::uint8) viewVariant.load();
     for (size_t i = 0; i < k.macros.size(); ++i)
         k.macros[i] = (juce::uint8) juce::roundToInt (macroValues[i]->load() * 2.55f);
     return k;
@@ -235,6 +244,7 @@ void HitStackProcessor::getStateInformation (juce::MemoryBlock& destData)
     state.removeChild (state.getChildWithName ("PATCH"), nullptr);
     state.setProperty ("uiWidth", uiWidth.load(), nullptr);
     state.setProperty ("gateMs", gateMs.load(), nullptr);
+    state.setProperty ("variant", viewVariant.load(), nullptr);
     state.appendChild (getPatch()->toTree(), nullptr);
     juce::MemoryOutputStream stream (destData, false);
     state.writeToStream (stream);   // binary: the samples are inside
@@ -248,11 +258,12 @@ void HitStackProcessor::setStateInformation (const void* data, int sizeInBytes)
 
     const auto patchTree = state.getChildWithName ("PATCH");
     uiWidth = (int) state["uiWidth"];
+    viewVariant = juce::jlimit (0, hs::Chaos::variants - 1, (int) state["variant"]);
     gateMs = juce::jlimit (1.0f, 20000.0f, (float) state.getProperty ("gateMs", 250.0f));
     auto loaded = std::make_shared<hs::Patch> (hs::Patch::fromTree (patchTree));
     state.removeChild (patchTree, nullptr);
     apvts.replaceState (state);
-    setPatch (std::move (loaded), true);
+    setPatch (std::move (loaded));
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()

@@ -93,7 +93,7 @@ namespace hs::ui
         const bool tape = l->source.choices[sampleP::stretch] == 0;
         const auto& d = defOf (ModuleType::sample).params[tape ? sampleP::pitch : sampleP::length];
         const auto& p = l->source.params[tape ? sampleP::pitch : sampleP::length];
-        const float base = modulatedNorm (d, p, ui.processor.viewHit().input (patch->rootNote).sources);
+        const float base = modulatedNorm (d, p, ui.processor.viewHit().input (*patch).sources);
         const auto speed = [&] (float norm) { return tape ? std::exp2 (d.fromNorm (norm) / 12.0) : 100.0 / d.fromNorm (norm); };
         constantSpeed = speed (base);
         if (! p.env.active())
@@ -639,7 +639,7 @@ namespace hs::ui
             g.drawText (text, box, juce::Justification::centred, false);
         }
 
-        const float base = modulatedNorm (*d, *p, ui.processor.viewHit().input (patch->rootNote).sources);
+        const float base = modulatedNorm (*d, *p, ui.processor.viewHit().input (*patch).sources);
         for (int i = 0; i < (int) env.points.size(); ++i)
         {
             const auto& q = env.points[(size_t) i];

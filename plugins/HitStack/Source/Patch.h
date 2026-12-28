@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Chaos.h"
+
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_data_structures/juce_data_structures.h>
 
@@ -24,8 +26,8 @@ namespace hs
     constexpr int maxParams  = 17;
     constexpr int numMacros  = 4;
 
-    // Modulation sources, read once per hit. Macros and velocity run 0..1, key -1..1 (two octaves around the root).
-    enum Source { sourceMacro1 = 0, sourceVelocity = numMacros, sourceKey, numSources };
+    // Modulation sources, read once per hit. Macros and velocity run 0..1, key (two octaves around the root) and chaos -1..1.
+    enum Source { sourceMacro1 = 0, sourceVelocity = numMacros, sourceKey, sourceChaos1, sourceChaos2, numSources };
     juce::String sourceName (int source);
     using SourceValues = std::array<float, numSources>;
 
@@ -198,6 +200,8 @@ namespace hs
         int rootNote = 60;
         std::array<juce::String, numMacros> macroNames;
         juce::uint32 nextId = 1;
+        Chaos chaos;
+        juce::uint64 sound = 0;     // changes with everything but the order of the variants, which needs no new renders
 
         Patch();
         Layer& addLayer (SamplePtr);

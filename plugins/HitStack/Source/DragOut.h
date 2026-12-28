@@ -22,28 +22,31 @@ namespace hs::ui
 
         static juce::File folder();
         // Renders if needed, waits for it, writes the file. An invalid file = nothing to export, or it can't be written.
-        juce::File makeFile (const juce::File& where);
+        juce::File makeFile (const juce::File& where) { const auto f = makeFiles (where, false); return f.isEmpty() ? juce::File() : f[0]; }
+        juce::Array<juce::File> makeFiles (const juce::File& where, bool allVariants);
 
-        std::function<void (const juce::File&)> dragFile;   // tests replace the real drag
+        std::function<void (const juce::StringArray&)> dragFiles;   // tests replace the real drag
 
     private:
         struct Job
         {
             PatchPtr patch;
-            HitKey hit;
+            std::vector<HitKey> hits;            // one, or all chaos variants
             double gate = -1.0, rate = 48000.0;
             float gain = 0.0f, velocity = 0.0f;
             std::atomic<bool> abort { false }, done { false };
-            juce::AudioBuffer<float> audio;
-            juce::File file;                 // where it has been written
+            std::vector<juce::AudioBuffer<float>> audio;
+            juce::Array<juce::File> files;       // where they have been written
+            bool silent() const { return std::all_of (audio.begin(), audio.end(), [] (auto& a) { return a.getNumSamples() == 0; }); }
             bool sameAs (const Job& o) const;
         };
 
-        void render();
+        void render (bool allVariants);
+        bool hasVariants() const;
         void timerCallback() override;
         void showMenu();
         void say (const juce::String&);
-        static bool write (const Job&, const juce::File&);
+        static bool write (const juce::AudioBuffer<float>&, double rate, const juce::File&);
 
         UiState& ui;
         std::shared_ptr<Job> job;

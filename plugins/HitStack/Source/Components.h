@@ -60,6 +60,9 @@ namespace hs::ui
         void selectLayer (int newLayer);
         void select (ParamRef);
         void draw (juce::uint32 module);
+        void openChaos (bool shouldBeOpen) { chaosOpen = shouldBeOpen; ++serial; }
+        void showVariant (int v) { processor.viewVariant = v; ++serial; }
+        bool chaosOpen = false;          // the six variants and their sequence, below the waveform
         void keepSelectionValid();       // after undo, removed blocks...
         void setPreview (PreviewPtr);
         int selectionSerial() const { return serial; }
@@ -239,7 +242,7 @@ namespace hs::ui
         juce::TextButton mute { "M" }, solo { "S" }, remove { "x" };
     };
 
-    // The six modulation sources: four macros, velocity and pitch. Drag a tile's title onto any control.
+    // The modulation sources: four macros, velocity, pitch and the two chaos values. Drag a tile's title onto any control.
     class SourceTile : public juce::Component, public juce::SettableTooltipClient
     {
     public:
@@ -248,6 +251,7 @@ namespace hs::ui
         void paint (juce::Graphics&) override;
         void resized() override;
         void mouseDrag (const juce::MouseEvent&) override;
+        void mouseUp (const juce::MouseEvent&) override;
         void mouseDoubleClick (const juce::MouseEvent&) override;
 
     private:

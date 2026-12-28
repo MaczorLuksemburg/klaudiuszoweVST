@@ -9,6 +9,7 @@ namespace hs
     {
         if (source == sourceVelocity) return "Velocity";
         if (source == sourceKey)      return "Pitch";   // of the played note
+        if (source >= sourceChaos1)   return "Chaos " + juce::String (source - sourceChaos1 + 1);
         return "Macro " + juce::String (source + 1);
     }
 
@@ -420,12 +421,15 @@ namespace hs
     {
         return source == sourceVelocity ? juce::Identifier ("mod_velocity")
              : source == sourceKey      ? juce::Identifier ("mod_key")
+             : source >= sourceChaos1   ? juce::Identifier ("mod_chaos" + juce::String (source - sourceChaos1 + 1))
                                         : juce::Identifier ("mod_macro" + juce::String (source + 1));
     }
 
     // Version 1 (the first prototype) had eight macros, numbered sources and a fixed Output block.
     static juce::var readSource (const juce::ValueTree& t, int source)
     {
+        if (source >= sourceChaos1)
+            return t.getProperty (sourceId (source), 0.0f);
         const int old = source == sourceVelocity ? 8 : source == sourceKey ? 9 : source;
         return t.getProperty (sourceId (source), t.getProperty ("mod" + juce::String (old), 0.0f));
     }
@@ -570,6 +574,18 @@ namespace hs
         for (int i = 0; i < numMacros; ++i)
             t.setProperty ("macro" + juce::String (i + 1), macroNames[(size_t) i], nullptr);
 
+        juce::ValueTree ct ("CHAOS");
+        ct.setProperty ("pages", chaos.pages, nullptr);
+        ct.setProperty ("rate", chaos.rate, nullptr);
+        juce::String order;
+        for (auto s : chaos.steps)
+            order << juce::String::charToString ((juce::juce_wchar) ('1' + s));
+        ct.setProperty ("steps", order, nullptr);
+        for (int v = 0; v < Chaos::variants; ++v)
+            for (int s = 0; s < Chaos::sources; ++s)
+                ct.setProperty ("v" + juce::String (v + 1) + "_" + juce::String (s + 1), chaos.values[(size_t) v][(size_t) s], nullptr);
+        t.appendChild (ct, nullptr);
+
         for (auto& l : layers)
         {
             juce::ValueTree lt ("LAYER");
@@ -601,12 +617,27 @@ namespace hs
     Patch Patch::fromTree (const juce::ValueTree& t)
     {
         Patch p;
+        if (! t.getChildWithName ("CHAOS").isValid())   // from before there was any
+            p.chaos = Chaos::random (juce::Random::getSystemRandom());
         p.rootNote = juce::jlimit (0, 127, (int) t.getProperty ("root", 60));
         for (int i = 0; i < numMacros; ++i)
             p.macroNames[(size_t) i] = t.getProperty ("macro" + juce::String (i + 1), p.macroNames[(size_t) i]).toString();
 
         for (auto child : t)
         {
+            if (child.hasType ("CHAOS"))
+            {
+                auto& c = p.chaos;
+                c.pages = juce::jlimit (1, Chaos::maxPages, (int) child["pages"]);
+                c.rate = juce::jlimit (0, (int) Chaos::rates().size() - 1, (int) child["rate"]);
+                const auto order = child["steps"].toString();
+                for (int i = 0; i < std::min (order.length(), Chaos::maxSteps); ++i)
+                    c.steps[(size_t) i] = (juce::uint8) juce::jlimit (0, Chaos::variants - 1, (int) (order[i] - '1'));
+                for (int v = 0; v < Chaos::variants; ++v)
+                    for (int s = 0; s < Chaos::sources; ++s)
+                        c.values[(size_t) v][(size_t) s] = juce::jlimit (-1.0f, 1.0f, finite (child["v" + juce::String (v + 1) + "_" + juce::String (s + 1)], 0.0f));
+            }
+
             if (child.hasType ("SUM"))
             {
                 Module last;

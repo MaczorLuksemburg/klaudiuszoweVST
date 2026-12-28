@@ -150,7 +150,15 @@ namespace hs::ui
     void UiState::assign (ParamRef ref, int source)
     {
         select (ref);
-        change (ref, [source] (Param& p) { if (p.mod[(size_t) source] == 0.0f) p.mod[(size_t) source] = 0.25f; });
+        const auto* m = module (ref.module);
+        if (m == nullptr)
+            return;
+        // Something you can hear without being thrown off: an octave for a macro, a little either way for chaos.
+        const auto& d = m->def().params[(size_t) ref.param];
+        const bool chaos = source >= sourceChaos1;
+        const float amount = d.unit == Unit::semitones ? d.unitsToRange (chaos ? 2.0f : 12.0f)
+                           : d.unit == Unit::dB && chaos ? d.unitsToRange (3.0f) : chaos ? 0.1f : 0.25f;
+        change (ref, [=] (Param& p) { if (p.mod[(size_t) source] == 0.0f) p.mod[(size_t) source] = amount; });
     }
 
     juce::String UiState::nameOf (int source) const
@@ -205,7 +213,7 @@ namespace hs::ui
             return 0.0;
         const auto& source = patch->layers[(size_t) layer].source;
         const auto& def = source.def().params[sampleP::delay];
-        const auto hit = processor.viewHit().input (patch->rootNote);
+        const auto hit = processor.viewHit().input (*patch);
         return def.fromNorm (modulatedNorm (def, source.params[sampleP::delay], hit.sources))
              + noteValueMs (source.choices[sampleP::sync], hit.bpm);
     }
@@ -324,7 +332,7 @@ namespace hs::ui
         if (! param.env.points.empty())
             menu.addItem ("Clear envelope", [this] { ui.change (ref, [] (Param& p) { p.env = {}; }); });
         menu.addSectionHeader ("Modulate with");
-        for (int s : { (int) sourceVelocity, (int) sourceKey, 0, 1, 2, 3 })
+        for (int s : { (int) sourceChaos1, (int) sourceChaos2, (int) sourceVelocity, (int) sourceKey, 0, 1, 2, 3 })
         {
             const bool assigned = param.mod[(size_t) s] != 0.0f;
             menu.addItem (ui.nameOf (s), true, assigned, [this, s, assigned]
@@ -533,6 +541,19 @@ namespace hs::ui
     }
 
     //==============================================================================
+    namespace
+    {
+        // Where an amount sits on its bar. Pitch reaches 96 semitones, and it is the first few that matter.
+        float barOf (const ParamDef& d, float amount) { return d.unit == Unit::semitones ? std::cbrt (amount) : amount; }
+        float amountOf (const ParamDef& d, float bar)
+        {
+            if (d.unit != Unit::semitones)
+                return bar;
+            const float whole = d.rangeToUnits (1.0f);
+            return std::round (bar * bar * bar * whole * 20.0f) / 20.0f / whole;
+        }
+    }
+
     EditBar::EditBar (UiState& s) : ui (s)
     {
         view.setOptions ({ "Both", "Original", "Wet" }, 0);
@@ -542,7 +563,7 @@ namespace hs::ui
         onButton.setTooltip ("Switches this envelope off without losing it");
         onButton.setColour (juce::TextButton::buttonOnColourId, colours::edit);
         clearButton.setTooltip ("Removes the envelope's points (undo brings them back)");
-        assignButton.setTooltip ("Lets a macro, the velocity or the pitch move this control. You can also drag a tile from below onto it");
+        assignButton.setTooltip ("Lets a macro, chaos, the velocity or the pitch move this control. You can also drag a tile from below onto it");
         assignButton.setColour (juce::TextButton::textColourOffId, colours::mod);
         for (auto* c : std::initializer_list<juce::Component*> { &view, &fit, &onButton, &clearButton, &assignButton, &doneButton, &resetButton, &range })
             addAndMakeVisible (c);
@@ -591,7 +612,7 @@ namespace hs::ui
             juce::PopupMenu menu;
             menu.setLookAndFeel (&getLookAndFeel());
             const auto* m = ui.module (shown.module);
-            for (int src : { (int) sourceVelocity, (int) sourceKey, 0, 1, 2, 3 })
+            for (int src : { (int) sourceChaos1, (int) sourceChaos2, (int) sourceVelocity, (int) sourceKey, 0, 1, 2, 3 })
                 if (m != nullptr && m->params[(size_t) shown.param].mod[(size_t) src] == 0.0f)
                     menu.addItem (ui.nameOf (src), [this, src] { ui.assign (shown, src); });
             menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (assignButton).withDeletionCheck (*this));
@@ -667,13 +688,25 @@ namespace hs::ui
             {
                 auto b = std::make_unique<SourceBar>();
                 b->source = s;
-                b->setTooltip ("How far this source moves the control, in % of its travel. Double-click removes it");
+                b->setTooltip ("How far this source moves the control. Shift is finer, double-click removes it");
                 b->text = [this, s, bar = b.get()]
                 {
+                    if (const auto* shownModule = ui.module (shown.module))
+                        if (const auto& d = shownModule->def().params[(size_t) shown.param]; d.unit == Unit::semitones || d.unit == Unit::dB)
+                        {
+                            const float units = d.rangeToUnits (shownModule->params[(size_t) shown.param].mod[(size_t) s]);
+                            const bool whole = std::abs (units - std::round (units)) < 0.005f;
+                            return ui.nameOf (s) + (s >= sourceChaos1 && units >= 0.0f ? juce::String (juce::CharPointer_UTF8 (" \xc2\xb1")) : juce::String (units > 0.0f ? " +" : " "))
+                                 + (whole ? juce::String (juce::roundToInt (units)) : juce::String (units, std::abs (units) < 10.0f ? 2 : 1)) + (d.unit == Unit::dB ? " dB" : " st");
+                        }
                     const int percent = juce::roundToInt (bar->getAmount() * 100.0f);
                     return ui.nameOf (s) + (percent > 0 ? " +" : " ") + juce::String (percent) + " %";
                 };
-                b->onChange = [this, s] (float a) { ui.change (shown, [=] (Param& p) { p.mod[(size_t) s] = a; }, "mod" + juce::String (s)); };
+                b->onChange = [this, s] (float a)
+                {
+                    if (const auto* shownModule = ui.module (shown.module))
+                        ui.change (shown, [s, amount = amountOf (shownModule->def().params[(size_t) shown.param], a)] (Param& p) { p.mod[(size_t) s] = amount; }, "mod" + juce::String (s));
+                };
                 b->onEnd = [this] { ui.processor.endGesture(); };
                 b->onReset = [this, s] { ui.change (shown, [s] (Param& p) { p.mod[(size_t) s] = 0.0f; }); };
                 addAndMakeVisible (*b);
@@ -683,7 +716,7 @@ namespace hs::ui
         if (m != nullptr && ! drawing)
             for (auto& b : bars)
             {
-                b->setAmount (m->params[(size_t) shown.param].mod[(size_t) b->source]);
+                b->setAmount (barOf (m->def().params[(size_t) shown.param], m->params[(size_t) shown.param].mod[(size_t) b->source]));
                 b->repaint();
             }
         resized();
@@ -929,7 +962,8 @@ namespace hs::ui
     SourceTile::SourceTile (UiState& s, int src) : ui (s), source (src)
     {
         setTooltip (juce::String (source < numMacros ? "Automate the knob from the DAW; hits follow it while they sound. "
-                                 : source == sourceVelocity ? "How hard the note is played. " : "The played note, up to two octaves either side of the root. ")
+                                 : source == sourceVelocity ? "How hard the note is played. "
+                                 : source >= sourceChaos1 ? "Six fixed values that take turns, so the sound never comes twice in a row. Click to open them and their sequence. " : "The played note, up to two octaves either side of the root. ")
                     + "Drag the title onto a control to assign it" + (source < numMacros ? ", double-click it to rename" : ""));
         setMouseCursor (juce::MouseCursor::DraggingHandCursor);
         if (source < numMacros)
@@ -990,7 +1024,7 @@ namespace hs::ui
         const auto r = getLocalBounds().toFloat().reduced (0.5f);
         g.setColour (pal.panel);
         g.fillRoundedRectangle (r, 6.0f);
-        g.setColour (isMouseOver() ? colours::mod : pal.panelOutline);
+        g.setColour (isMouseOver() || (source >= sourceChaos1 && ui.chaosOpen) ? colours::mod : pal.panelOutline);
         g.drawRoundedRectangle (r, 6.0f, 1.0f);
         g.setColour (targets > 0 ? colours::mod : pal.text);
         g.setFont (klaud::font (13.5f, true));
@@ -1005,6 +1039,19 @@ namespace hs::ui
             return;
         const auto box = r.withTrimmedTop (32.0f).withTrimmedBottom (32.0f).reduced (12.0f, 0.0f);
         g.setColour (colours::mod.withAlpha (0.8f));
+        if (source >= sourceChaos1)
+        {
+            const auto patch = ui.processor.getPatch();
+            const float w = box.getWidth() / (float) Chaos::variants, middle = box.getCentreY();
+            for (int v = 0; v < Chaos::variants; ++v)
+            {
+                const float h = patch->chaos.values[(size_t) v][(size_t) (source - sourceChaos1)] * box.getHeight() * 0.5f;
+                g.setColour (v == ui.processor.viewVariant.load() ? colours::wave : colours::mod.withAlpha (0.8f));
+                g.fillRoundedRectangle (juce::Rectangle<float>::leftTopRightBottom (box.getX() + (float) v * w + 1.5f, std::min (middle, middle - h) - 1.0f,
+                                                                                    box.getX() + (float) (v + 1) * w - 1.5f, std::max (middle, middle - h) + 1.0f), 1.5f);
+            }
+            return;
+        }
         if (source == sourceVelocity)
             for (int i = 0; i < 6; ++i)
             {
@@ -1037,6 +1084,12 @@ namespace hs::ui
             g.drawFittedText (ui.nameOf (source), 4, 0, 82, 24, juce::Justification::centred, 1, 0.75f);
         }
         container->startDragging (dragOf (source), this, juce::ScaledImage (image, 2.0), false);   // inside the editor, whatever the host does with windows
+    }
+
+    void SourceTile::mouseUp (const juce::MouseEvent& e)
+    {
+        if (source >= sourceChaos1 && e.getDistanceFromDragStart() < 5 && e.getNumberOfClicks() < 2)
+            ui.openChaos (! ui.chaosOpen);
     }
 
     void SourceTile::mouseDoubleClick (const juce::MouseEvent& e)

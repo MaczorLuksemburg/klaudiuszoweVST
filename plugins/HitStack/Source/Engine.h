@@ -22,16 +22,17 @@ namespace hs
         juce::uint8 note = 60, velocity = velocitySteps - 1;
         float bpm = 120.0f;
         int gate = -1;   // blocks of 64 samples until the key is let go, -1 = held
+        juce::uint8 variant = 0;   // which pair of chaos values
 
         static constexpr int velocitySteps = 32;
         bool operator== (const HitKey&) const = default;
-        HitInput input (int rootNote) const;
+        HitInput input (const Patch&) const;
     };
 
     // Which hit properties a patch listens to.
     struct PatchUsage
     {
-        bool note = false, velocity = false, tempo = false, gate = false;
+        bool note = false, velocity = false, tempo = false, gate = false, chaos = false;
         float releaseMs = 0.0f;   // the longest release
         std::array<bool, numMacros> macros {};
         bool everyHitDiffers() const { return note || velocity; }
@@ -94,6 +95,9 @@ namespace hs
             std::array<float, numMacros> macros {};
             float outputGain = 1.0f, velocityToLevel = 0.5f, releaseMs = 50.0f;
             bool mono = false, gate = false;
+            bool playing = false;          // the song, and where it is at the start of the block, in quarter notes
+            double beat = 0.0;
+            int press = -1, pressVariant = 0;   // the Play button: this key at velocity 100, always this variant
         };
 
         struct Stats { int liveVoices = 0, playingVoices = 0, stored = 0; size_t bytes = 0; bool rendering = false; };
@@ -118,6 +122,7 @@ namespace hs
         bool waitUntilIdle (int timeoutMs);                                          // tests
         bool macrosMoving() const { return moving.load(); }
         double getSampleRate() const { return sampleRate; }
+        ChaosPlayer chaos;
 
         // Audio thread. `offline` renders everything to the end first, so an export never depends on timing.
         void process (juce::AudioBuffer<float>&, const juce::MidiBuffer&, const Settings&, double bpm, bool offline);
@@ -178,7 +183,7 @@ namespace hs
             Handover* handover = nullptr;
             bool handedOver = false;
             std::unique_ptr<HitRenderer> own;   // offline only
-                HitKey played;
+            HitKey played;
             size_t position = 0;
             bool gated = false;          // the patch listens to when the key is let go
             float releaseMs = 0.0f;
@@ -206,8 +211,8 @@ namespace hs
         void collectGarbage();
         Stored* findStored (const HitKey&);            // call with storeLock held
 
-        void handle (const juce::MidiMessage&, const Settings&, double bpm, bool offline);
-        void noteOn (int note, int velocity, const Settings&, double bpm, bool offline);
+        void handle (const juce::MidiMessage&, int offset, const Settings&, double bpm, bool offline);
+        void noteOn (int note, int velocity, int variant, const Settings&, double bpm, bool offline);
         void renderVoices (float* left, float* right, int count);
         void renderVoice (Voice&, float* left, float* right, int count);
         void followMacros (const Settings&, int numSamples, bool offline);
@@ -232,6 +237,7 @@ namespace hs
         // play one from a moment ago.
         std::array<Compiled*, 5> earlier {};
         juce::uint32 ageCounter = 0;
+        juce::int64 samplesPlayed = 0;
         std::array<float, 512> tempL {}, tempR {};
         std::array<float, 64> tailL {}, tailR {};      // the last bit of a voice that had to give up its renderer
         int tailLeft = 0;
@@ -261,6 +267,7 @@ namespace hs
         PatchUsage latestUsage;
         std::atomic<juce::uint64> latestRevision { 0 };
         std::deque<HitKey> wanted;                     // reduced keys
+        void want (const HitKey&);                     // with `jobs` held: all variants of this one, as far as they are missing
         // Hits as they were played, newest first, and how often each came. Where the note or the velocity changes the
         // sound, a hit is only worth rendering once it has come back: one that never repeats stays live and costs nothing more.
         struct Heard { HitKey played; int times = 0; };

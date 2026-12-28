@@ -662,6 +662,216 @@ namespace
         expect (difference (play (*x1, 96000, notes), play (*x2, 96000, notes)) == 0.0f, "an export equals playback");
     }
 
+    // A song for the processor to play in: 120 BPM.
+    struct Song : juce::AudioPlayHead
+    {
+        bool playing = false;
+        double beat = 0.0;
+        juce::Optional<PositionInfo> getPosition() const override
+        {
+            PositionInfo i;
+            i.setIsPlaying (playing);
+            i.setBpm (120.0);
+            i.setPpqPosition (beat);
+            return i;
+        }
+    };
+
+    Buffer playSong (HitStackProcessor& p, Song& song, double fromBeat, int length, const std::vector<Note>& notes, int blockSize)
+    {
+        Buffer out (2, length);
+        song.playing = false;
+        play (p, 480, {});
+        song.playing = true;
+        for (int start = 0; start < length; start += blockSize)
+        {
+            song.beat = fromBeat + start / sr * 2.0;
+            const int n = std::min (blockSize, length - start);
+            std::vector<Note> here;
+            for (auto e : notes)
+                if (e.time >= start && e.time < start + n)
+                {
+                    e.time -= start;
+                    here.push_back (e);
+                }
+            const auto part = play (p, n, here, blockSize);
+            for (int ch = 0; ch < 2; ++ch)
+                out.copyFrom (ch, start, part, ch, 0, n);
+        }
+        song.playing = false;
+        return out;
+    }
+
+    void testChaos()
+    {
+        std::cout << "Chaos" << std::endl;
+        juce::Random r (4);
+        bool spread = true, fresh = true, even = true;
+        for (int i = 0; i < 50; ++i)
+        {
+            const auto c = Chaos::random (r);
+            for (size_t s = 0; s < Chaos::sources; ++s)
+            {
+                std::set<int> sixths;
+                for (auto& v : c.values)
+                    sixths.insert ((int) ((v[s] + 1.0f) * 3.0f));
+                spread = spread && sixths.size() == Chaos::variants;
+            }
+            std::array<int, Chaos::variants> count {};
+            for (int k = 0; k < Chaos::maxSteps; ++k)
+            {
+                fresh = fresh && (k == 0 || c.steps[(size_t) k] != c.steps[(size_t) k - 1]);
+                ++count[c.steps[(size_t) k]];
+            }
+            for (int n : count)
+                even = even && n > 60 && n < 112;
+        }
+        expect (spread, "six values, one from each sixth of the range");
+        expect (fresh && even, "a sequence never repeats a variant right away and uses all of them");
+
+        // The player on its own.
+        Chaos c = Chaos::random (r);
+        c.pages = 2;
+        const auto variants = [&] (double from, double to, double every, int note = 1)
+        {
+            ChaosPlayer player;
+            player.set (c);
+            std::vector<int> v;
+            juce::int64 time = 0;
+            player.follow (false, 0.0);
+            for (double beat = from; beat < to; beat += every, time += (juce::int64) (every * 24000.0))
+            {
+                player.follow (true, beat);
+                for (int i = 0; i < note; ++i)
+                    v.push_back (player.next (true, beat, time + i * 100, sr));
+            }
+            return v;
+        };
+        const auto quarters = variants (0.0, 128.0, 1.0);
+        bool asWritten = true;
+        for (int i = 0; i < 128; ++i)
+            asWritten = asWritten && quarters[(size_t) i] == c.steps[(size_t) (i % 64)];
+        expect (asWritten || c.steps[0] == c.steps[63], "one hit a bar plays the sequence as it is written, and starts over after two pages");
+        const auto sixteenths = variants (0.0, 64.0, 0.25);
+        bool twice = false, next = true;
+        for (size_t i = 1; i < sixteenths.size(); ++i)
+            twice = twice || sixteenths[i] == sixteenths[i - 1];
+        next = sixteenths[0] == c.steps[0] && sixteenths[1] == c.steps[1] && sixteenths[2] == c.steps[2] && sixteenths[3] == c.steps[3];
+        expect (! twice && next, "sixteenths in one bar take the bars after it, never the same variant twice in a row");
+        const auto later = variants (20.0, 64.0, 0.25);
+        int different = 0;
+        for (size_t i = 0; i < later.size(); ++i)
+            different += later[i] != sixteenths[i + 80] ? 1 : 0;
+        expect (different <= 4, "started in the middle it finds the same variants (" + juce::String (different) + " of " + juce::String ((int) later.size()) + " hits differ)");
+        const auto chord = variants (0.0, 32.0, 1.0, 3);
+        bool together = true;
+        for (size_t i = 0; i < chord.size(); i += 3)
+            together = together && chord[i] == chord[i + 1] && chord[i] == chord[i + 2];
+        expect (together, "the notes of a chord share one");
+        auto same = c;
+        same.steps.fill (3);
+        std::swap (c, same);
+        const auto constant = variants (0.0, 8.0, 0.25);
+        std::swap (c, same);
+        expect (std::all_of (constant.begin(), constant.end(), [] (int v) { return v == 3; }), "a sequence of one variant only is respected");
+
+        // In the plugin: live, stored and exported are the same song, to the bit.
+        const auto set = [&] (Patch& patch)
+        {
+            auto& l = patch.addLayer (kick());
+            l.source.choices[sampleP::keytrack] = 0;
+            l.source.params[sampleP::pitch].mod[sourceChaos1] = 0.03f;
+            patch.addEffect (0, 0, ModuleType::distortion).params[distP::drive].mod[sourceChaos2] = 0.3f;
+            patch.chaos = c;
+        };
+        std::vector<Note> beat;
+        for (int i = 0; i < 24; ++i)
+            beat.push_back ({ i * 6000, 60, 100 });
+        Song a, b, e;
+        auto live = make(), stored = make (true), exported = make();
+        for (auto& [q, song] : { std::pair { live.get(), &a }, { stored.get(), &b }, { exported.get(), &e } })
+        {
+            q->setPlayHead (song);
+            q->edit (set);
+        }
+        play (*stored, 480, { { 0, 60, 100 } });
+        stored->engine.waitUntilIdle (20000);
+        expect (stored->engine.stats().stored == Chaos::variants, "one hit is enough to have all six rendered (" + juce::String (stored->engine.stats().stored) + ")");
+        play (*stored, 48000, {});
+        exported->setNonRealtime (true);
+        const auto x = playSong (*live, a, 8.0, 160000, beat, 441), y = playSong (*stored, b, 8.0, 160000, beat, 512), z = playSong (*exported, e, 8.0, 160000, beat, 1000);
+        const float rounding = 1.0e-6f;   // overlapping hits are added up in another order
+        expect (difference (x, y) < rounding && difference (x, z) < rounding, "live = stored = exported");
+        std::set<int> sounds;   // how different the six are
+        for (int i = 0; i < 24; ++i)
+            sounds.insert ((int) (1.0e6f * std::abs (x.getSample (0, i * 6000 + 700))));
+        expect (sounds.size() >= 6, "and the hits do differ");
+
+        // Another bar for one place: no new renders.
+        stored->editSequence ([&] (Chaos& q)
+        {
+            const int now = q.steps[11], before = q.steps[10], after = q.steps[12];
+            for (int v = 0; v < Chaos::variants; ++v)
+                if (v != now && v != before && v != after)
+                    q.steps[11] = (juce::uint8) v;
+        });
+        const bool kept = stored->engine.stats().stored == Chaos::variants;
+        const auto moved = playSong (*stored, b, 8.0, 160000, beat, 512);
+        expect (kept && moved.getMagnitude (0, 1000) > 0.0f, "changing the sequence keeps every render");
+        stored->undo();
+        expect (stored->getPatch()->chaos == c && difference (playSong (*stored, b, 8.0, 160000, beat, 512), x) < rounding, "undo brings the sequence back, with the same sound");
+
+        // Quarter notes: exactly the changed bar changes.
+        std::vector<Note> slow;
+        for (int i = 0; i < 8; ++i)
+            slow.push_back ({ i * 24000, 60, 100 });
+        const auto was = playSong (*stored, b, 8.0, 192000, slow, 512);
+        stored->editSequence ([] (Chaos& q) { const int before = q.steps[10], now = q.steps[11], after = q.steps[12]; int v = 0; while (v == before || v == now || v == after) ++v; q.steps[11] = (juce::uint8) v; });
+        const auto is = playSong (*stored, b, 8.0, 192000, slow, 512);
+        std::vector<int> changed;
+        for (int i = 0; i < 8; ++i)
+        {
+            float d = 0.0f;
+            for (int k = i * 24000; k < i * 24000 + 9000; ++k)
+                d = std::max (d, std::abs (was.getSample (0, k) - is.getSample (0, k)));
+            if (d > 1.0e-6f)
+                changed.push_back (i);
+        }
+        expect (changed == std::vector<int> { 3 }, "a changed bar changes the hit at that place and no other");
+
+        // By hand, with the song stopped: one bar after the other.
+        std::set<int> played;
+        stored->viewVariant = 4;
+        for (int i = 0; i < 12; ++i)
+        {
+            play (*stored, 4800, { { 0, 60, 100 } });
+            played.insert (stored->engine.chaos.usedVariant.load());
+        }
+        expect (played.size() >= 5, "with the song stopped every key takes the next one");
+        const int hitsBefore = stored->engine.chaos.hits.load();
+        play (*stored, 48000, {});
+        stored->audition();
+        const auto four = play (*stored, 19200, {});
+        const auto alone = stored->renderForExport (stored->getPatch(), stored->viewHit(), -1.0, std::atomic<bool> { false });
+        float off = 0.0f;
+        for (int i = 0; i < std::min (alone.getNumSamples(), 19200); ++i)
+            off = std::max (off, std::abs (alone.getSample (0, i) - four.getSample (0, i)));
+        expect (stored->engine.chaos.hits.load() == hitsBefore && off < 1.0e-6f && alone.getNumSamples() > 1000, "Play and the WAV use the variant on screen and leave the sequence alone");
+
+        juce::MemoryBlock state;
+        stored->getStateInformation (state);
+        auto copy = make();
+        copy->setStateInformation (state.getData(), (int) state.getSize());
+        const auto want = stored->getPatch()->chaos, got = copy->getPatch()->chaos;
+        bool values = true;
+        for (size_t v = 0; v < Chaos::variants; ++v)
+            for (size_t k = 0; k < Chaos::sources; ++k)
+                values = values && want.values[v][k] == got.values[v][k];
+        expect (values && want.steps == got.steps && want.pages == got.pages && want.rate == got.rate && copy->viewVariant.load() == 4, "a project keeps the variants and the sequence");
+        for (auto& q : { live.get(), stored.get(), exported.get() })
+            q->setPlayHead (nullptr);
+    }
+
     void testEffects()
     {
         std::cout << "Effects" << std::endl;
@@ -1281,7 +1491,7 @@ namespace
             key.velocity = (juce::uint8) r.nextInt (HitKey::velocitySteps);
             for (auto& m : key.macros)
                 m = (juce::uint8) r.nextInt (256);
-            renderer.start (key.input (patch.rootNote));
+            renderer.start (key.input (patch));
             Buffer block (2, 512);
             for (int b = 0; b < 60 && ! renderer.finished(); ++b)
             {
@@ -1357,6 +1567,8 @@ namespace
             if (r.nextInt (3) == 0)
                 p->edit ([&] (Patch& patch) { randomEdit (patch, r); });
             p->apvts.getParameter ("macro" + juce::String (1 + r.nextInt (4)))->setValueNotifyingHost (r.nextFloat());
+            if (r.nextInt (4) == 0)
+                p->editSequence ([&] (Chaos& c) { c.newSteps (r); c.rate = r.nextInt (5); });
             if (r.nextInt (4) == 0)
                 p->engine.requestPreview (p->getPatch(), r.nextInt (3) - 1, p->viewHit());
             juce::Thread::sleep (r.nextInt (12));
@@ -1623,11 +1835,107 @@ namespace
             settle();
         }
 
+        // Chaos: a click on its tile opens the six variants and the sequence.
+        {
+            using hs::ui::ChaosPanel;
+            auto& panel = view.chaosPanel();
+            view.state().openChaos (true);
+            p->edit ([] (Patch& q)
+            {
+                juce::Random fixed (12);
+                q.chaos = Chaos::random (fixed);
+                q.layers[0].source.params[sampleP::pitch].mod[sourceChaos1] = 0.05f;
+                q.layers[0].effects[0].params[distP::drive].mod[sourceChaos2] = 0.3f;
+            });
+            view.state().selectLayer (0);
+            settle();
+            wave.fit();
+            settle();
+            const auto on = [&] (juce::Point<float> from, juce::Point<float> until, int button = juce::ModifierKeys::leftButtonModifier)
+            {
+                panel.mouseDown (mouse (panel, from, from, button));
+                if (from != until)
+                    panel.mouseDrag (mouse (panel, until, from, button));
+                panel.mouseUp (mouse (panel, until, from, button));
+                settle();
+            };
+            const auto chaos = [&] { return p->getPatch()->chaos; };
+            expect (panel.isVisible() && wave.getBottom() <= panel.getY() && wave.getHeight() > 150, "the chaos panel opens under a smaller waveform");
+            saveSnapshot (*editor, folder.getChildFile ("hitstack-chaos.png"));
+            on (panel.stepPosition (5, 4), panel.stepPosition (5, 4));
+            expect (chaos().steps[5] == 4, "a click sets a bar");
+            on (panel.stepPosition (8, 1), panel.stepPosition (12, 1));
+            const auto painted = chaos().steps;
+            expect (std::all_of (painted.begin() + 8, painted.begin() + 13, [] (auto v) { return v == 1; }), "dragging across paints them all");
+            p->undo();
+            expect (chaos().steps[5] == 4 && ! std::all_of (chaos().steps.begin() + 8, chaos().steps.begin() + 13, [] (auto v) { return v == 1; }), "in one undo step");
+            settle();
+            const auto old = chaos().steps;
+            on (panel.stepPosition (20, 0), panel.stepPosition (20, 0), juce::ModifierKeys::rightButtonModifier);
+            expect (chaos().steps[20] != old[20] && chaos().steps[20] != old[19] && chaos().steps[20] != old[21], "right-click picks another variant that isn't next door");
+            panel.showPage (2);
+            on (panel.stepPosition (0, 5), panel.stepPosition (0, 5));
+            expect (chaos().steps[64] == 5, "pages: the third one starts at bar 65");
+            panel.showPage (0);
+            on (panel.valuePosition (2, 1, 0.0f), panel.valuePosition (2, 1, -0.5f));
+            expect (std::abs (chaos().values[2][1] + 0.5f) < 0.02f, "a variant's value can be dragged (" + juce::String (chaos().values[2][1], 2) + ")");
+            const auto before3 = view.state().preview;
+            on (panel.numberPosition (3), panel.numberPosition (3));
+            expect (p->viewVariant.load() == 3 && view.state().preview != nullptr && view.state().preview != before3 && view.state().preview->left != before3->left, "a click on a number shows that variant's sound");
+            saveSnapshot (*editor, folder.getChildFile ("hitstack-chaos2.png"));
+
+            // While the song plays the page turns by itself, and the bar that was used lights up.
+            Song song;
+            p->setPlayHead (&song);
+            song.playing = true;
+            song.beat = 40.0;
+            play (*p, 512, { { 0, 60, 100 } });
+            view.update();
+            expect (panel.shownPage() == 1 && p->engine.chaos.step.load() == 40 && p->engine.chaos.usedStep.load() == 40, "while the song plays the page with its place is shown");
+            saveSnapshot (*editor, folder.getChildFile ("hitstack-chaos3.png"));
+            song.playing = false;
+            play (*p, 48000, {});
+            p->setPlayHead (nullptr);
+
+            // Assigned by hand: small steps, in semitones.
+            {
+                const hs::ui::ParamRef pitchRef { layer().source.id, sampleP::pitch };
+                const auto& d = defOf (ModuleType::sample).params[sampleP::pitch];
+                view.state().assign (pitchRef, sourceChaos2);
+                expect (std::abs (d.rangeToUnits (layer().source.params[sampleP::pitch].mod[sourceChaos2]) - 2.0f) < 0.001f, "chaos dropped on the pitch starts at two semitones either way");
+                view.state().change (pitchRef, [] (Param& q) { q.mod[sourceChaos2] = 0.0f; });
+                settle();
+            }
+
+            const auto files = view.wavButton().makeFiles ({}, true);
+            bool there = files.size() == Chaos::variants;
+            for (auto& f : files)
+                there = there && f.existsAsFile();
+            expect (there && files[0].getFileName().endsWith (" v1.wav"), "all six as WAVs at once (" + (files.isEmpty() ? juce::String() : files[0].getFileName()) + " ...)");
+            for (auto& f : files)
+                f.deleteFile();
+            view.state().openChaos (false);
+            settle();
+            expect (! panel.isVisible() && wave.getHeight() > 300, "and closes again");
+            p->edit ([] (Patch& q) { for (int i = 0; i < 3; ++i) q.addLayer (kick()); });
+            settle();
+            saveSnapshot (*editor, folder.getChildFile ("hitstack-layers.png"));
+            p->undo();
+            p->viewVariant = 0;
+            p->edit ([] (Patch& q)
+            {
+                q.layers[0].source.params[sampleP::pitch].mod[sourceChaos1] = 0.0f;
+                q.layers[0].effects[0].params[distP::drive].mod[sourceChaos2] = 0.0f;
+            });
+            settle();
+            wave.fit();
+        }
+
         // The WAV to drag out is what Play plays, to the bit.
         {
             auto& out = view.wavButton();
             juce::StringArray dragged;
-            out.dragFile = [&] (const juce::File& f) { dragged.add (f.getFullPathName()); };
+            out.dragFiles = [&] (const juce::StringArray& paths) { dragged.addArray (paths); };
             p->apvts.getParameter ("out")->setValueNotifyingHost (p->apvts.getParameter ("out")->convertTo0to1 (-3.0f));
             out.mouseDown (mouse (out, {}, {}));
             out.mouseUp (mouse (out, {}, {}));
@@ -1878,7 +2186,7 @@ namespace
                 HitRenderer r (part, sr);
                 HitKey key;
                 key.note = 60;
-                r.start (key.input (60));
+                r.start (key.input (part));
                 std::vector<float> a (4096), b (4096);
                 const auto t0 = juce::Time::getMillisecondCounterHiRes();
                 int length = 0;
@@ -2085,6 +2393,7 @@ int main (int argc, char* argv[])
     testSamplePart();
     testStretch();
     testAdsr();
+    testChaos();
     testEffects();
     testCreative();
     testMovingMacros();

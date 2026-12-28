@@ -3,8 +3,9 @@
 namespace hs
 {
     //==============================================================================
-    HitInput HitKey::input (int rootNote) const
+    HitInput HitKey::input (const Patch& patch) const
     {
+        const int rootNote = patch.rootNote;
         HitInput in;
         in.note = note;
         in.semitones = (float) (note - rootNote);
@@ -14,6 +15,8 @@ namespace hs
             in.sources[i] = (float) macros[i] / 255.0f;
         in.sources[sourceVelocity] = (float) velocity / (float) (velocitySteps - 1);
         in.sources[sourceKey] = juce::jlimit (-1.0f, 1.0f, (float) (note - rootNote) / 24.0f);
+        for (size_t i = 0; i < Chaos::sources; ++i)
+            in.sources[sourceChaos1 + i] = patch.chaos.values[variant][i];
         return in;
     }
 
@@ -31,6 +34,7 @@ namespace hs
                     u.macros[k] = u.macros[k] || mod[k] != 0.0f;
                 u.velocity = u.velocity || mod[sourceVelocity] != 0.0f;
                 u.note = u.note || mod[sourceKey] != 0.0f;
+                u.chaos = u.chaos || mod[sourceChaos1] != 0.0f || mod[sourceChaos2] != 0.0f;
             }
             u.note = u.note || (m.type == ModuleType::ringMod && m.choices[ringP::notes] == 1);
         };
@@ -63,6 +67,7 @@ namespace hs
         if (! velocity) key.velocity = HitKey::velocitySteps - 1;
         if (! tempo)    key.bpm = 120.0f;
         if (! gate)     key.gate = -1;
+        if (! chaos)    key.variant = 0;
         for (size_t i = 0; i < numMacros; ++i)
             if (! macros[i])
                 key.macros[i] = 0;
@@ -211,12 +216,14 @@ namespace hs
         lastEdit = now - lastPatch < restMs ? now : now - restMs;   // a single edit renders at once
         lastPatch = now;
         wanted.clear();
-        const int again = juce::jlimit (2, maxAgain, (int) (1200.0 / renderMs));   // long sounds: only the newest few
+        const int again = juce::jlimit (latestUsage.chaos ? Chaos::variants : 2, maxAgain, (int) (1200.0 / renderMs));   // long sounds: only the newest few
         for (auto& h : recent)
         {
             const auto key = latestUsage.reduce (h.played, revision, latest->rootNote);
-            if ((int) wanted.size() < again && std::find (wanted.begin(), wanted.end(), key) == wanted.end() && timesHeard (key) >= timesNeeded (key))
-                wanted.push_back (key);
+            if ((int) wanted.size() < again && timesHeard (key) >= timesNeeded (key))
+                for (auto k = key; k.variant < (latestUsage.chaos ? Chaos::variants : 1); ++k.variant)
+                    if (std::find (wanted.begin(), wanted.end(), k) == wanted.end())
+                        wanted.push_back (k);
         }
 
         // Whoever takes a patch out of `pending` takes over its first user: here when no block came in between.
@@ -229,13 +236,32 @@ namespace hs
     }
 
     // Called with `jobs` held. How often a hit that sounds like this one was played.
-    int Engine::timesHeard (const HitKey& key) const
+    int Engine::timesHeard (const HitKey& reduced) const
     {
+        auto key = reduced;
+        key.variant = 0;   // chance decides which one comes, so they count together
         int times = 0;
         for (auto& h : recent)
             if (latestUsage.reduce (h.played, key.revision, latest->rootNote) == key)
                 times += h.times;
         return times;
+    }
+
+    void Engine::want (const HitKey& first)
+    {
+        for (int v = latestUsage.chaos ? Chaos::variants : 1; --v >= 0;)
+        {
+            auto key = first;
+            key.variant = (juce::uint8) v;
+            if (std::find (wanted.begin(), wanted.end(), key) != wanted.end() || std::find (running.begin(), running.end(), key) != running.end())
+                continue;
+            {
+                const juce::SpinLock::ScopedLockType hold (storeLock);
+                if (findStored (key) != nullptr)
+                    continue;
+            }
+            wanted.push_front (key);
+        }
     }
 
     // Called with `jobs` held.
@@ -328,7 +354,7 @@ namespace hs
     std::unique_ptr<Engine::Stored> Engine::renderHit (const Patch& patch, const HitKey& key, double rate, bool abortWhenStale)
     {
         HitRenderer renderer (patch, rate);
-        renderer.start (key.input (patch.rootNote));
+        renderer.start (key.input (patch));
         auto result = std::make_unique<Stored>();
         result->key = key;
         result->ahead = renderer.ahead();
@@ -357,7 +383,7 @@ namespace hs
     juce::AudioBuffer<float> Engine::renderWhole (const Patch& patch, const HitKey& key, double gateMs, double rate, const std::atomic<bool>& abort)
     {
         HitRenderer renderer (patch, rate);
-        auto input = key.input (patch.rootNote);
+        auto input = key.input (patch);
         input.gate = gateMs < 0.0 ? -1 : HitRenderer::gateFor ((juce::int64) (gateMs * 0.001 * rate), renderer.ahead());
         renderer.start (input);
         std::vector<float> left, right;
@@ -408,7 +434,7 @@ namespace hs
         view.layer = job.layer;
         HitRenderer renderer (*job.patch, rate, job.layer);
         renderer.collect (&view.traces);
-        auto input = job.hit.input (job.patch->rootNote);
+        auto input = job.hit.input (*job.patch);
         if (job.gateMs >= 0.0)
             input.gate = HitRenderer::gateFor ((juce::int64) (job.gateMs * 0.001 * rate), renderer.ahead());
         renderer.start (input);
@@ -478,7 +504,8 @@ namespace hs
             const auto scope = requestFifo.read (requestFifo.getNumReady());
             scope.forEach ([this] (int index)
             {
-                const auto played = requests[(size_t) index];
+                auto played = requests[(size_t) index];
+                played.variant = 0;
                 if (latest == nullptr)
                     return;
                 const auto key = latestUsage.reduce (played, latestRevision.load(), latest->rootNote);
@@ -494,15 +521,7 @@ namespace hs
                     recent.pop_back();
                 if (timesHeard (key) < timesNeeded (key))
                     return;
-                bool known = std::find (wanted.begin(), wanted.end(), key) != wanted.end()
-                          || std::find (running.begin(), running.end(), key) != running.end();
-                if (! known)
-                {
-                    const juce::SpinLock::ScopedLockType hold (storeLock);
-                    known = findStored (key) != nullptr;
-                }
-                if (! known)
-                    wanted.push_front (key);
+                want (key);
             });
         }
 
@@ -611,7 +630,7 @@ namespace hs
         v.held = false;
     }
 
-    void Engine::noteOn (int note, int velocity, const Settings& settings, double bpm, bool offline)
+    void Engine::noteOn (int note, int velocity, int variant, const Settings& settings, double bpm, bool offline)
     {
         if (active == nullptr)
             return;
@@ -625,11 +644,12 @@ namespace hs
         played.note = (juce::uint8) note;
         played.velocity = (juce::uint8) juce::roundToInt ((float) (velocity - 1) / 126.0f * (float) (HitKey::velocitySteps - 1));
         played.bpm = (float) bpm;
+        played.variant = (juce::uint8) variant;
         for (size_t i = 0; i < numMacros; ++i)
             played.macros[i] = (juce::uint8) juce::roundToInt (juce::jlimit (0.0f, 1.0f, settings.macros[i]) * 255.0f);
         auto* from = active;   // the patch this note plays
         auto key = from->usage.reduce (played, from->revision, from->patch->rootNote);
-        auto input = key.input (from->patch->rootNote);
+        auto input = key.input (*from->patch);
 
         Voice* voice = nullptr;
         for (auto& v : voices)
@@ -692,7 +712,7 @@ namespace hs
                 {
                     from = e;
                     key = from->usage.reduce (played, from->revision, from->patch->rootNote);
-                    input = key.input (from->patch->rootNote);
+                    input = key.input (*from->patch);
                 }
             if (free < 0)
             {
@@ -797,7 +817,7 @@ namespace hs
         if (offline)
         {
             auto renderer = std::make_unique<HitRenderer> (*active->patch, sampleRate);
-            renderer->start (v.key.input (active->patch->rootNote));
+            renderer->start (v.key.input (*active->patch));
             for (size_t left = v.position; left > 0;)
             {
                 const auto n = std::min (left, tempL.size());
@@ -851,7 +871,7 @@ namespace hs
             if (ok)
             {
                 h.renderer = std::make_unique<HitRenderer> (*patch, rate);
-                h.renderer->start (h.key.input (patch->rootNote));
+                h.renderer->start (h.key.input (*patch));
                 h.position = 0;
                 std::array<float, 256> l, r;
                 const auto margin = (size_t) (0.012 * rate);
@@ -928,10 +948,13 @@ namespace hs
             fadeOut (v, v.releaseMs);
     }
 
-    void Engine::handle (const juce::MidiMessage& m, const Settings& settings, double bpm, bool offline)
+    void Engine::handle (const juce::MidiMessage& m, int offset, const Settings& settings, double bpm, bool offline)
     {
         if (m.isNoteOn())
-            noteOn (m.getNoteNumber(), m.getVelocity(), settings, bpm, offline);
+        {
+            const int variant = chaos.next (settings.playing, settings.beat + offset / sampleRate * bpm / 60.0, samplesPlayed + offset, sampleRate);
+            noteOn (m.getNoteNumber(), m.getVelocity(), variant, settings, bpm, offline);
+        }
         else if (m.isNoteOff())
         {
             for (auto& v : voices)
@@ -1171,12 +1194,21 @@ namespace hs
             }
         };
 
+        chaos.follow (settings.playing, settings.beat);
+        if (settings.press >= 0)
+        {
+            for (auto& v : voices)   // pressed again before it was let go
+                if (v.active && v.held && v.note == settings.press)
+                    letGo (v, offline);
+            noteOn (settings.press, 100, settings.pressVariant, settings, bpm, offline);
+        }
         for (const auto event : midi)
         {
             renderTo (juce::jlimit (0, buffer.getNumSamples(), event.samplePosition));
-            handle (event.getMessage(), settings, bpm, offline);
+            handle (event.getMessage(), event.samplePosition, settings, bpm, offline);
         }
         renderTo (buffer.getNumSamples());
+        samplesPlayed += buffer.getNumSamples();
 
         int live = 0, playing = 0;
         for (auto& v : voices)

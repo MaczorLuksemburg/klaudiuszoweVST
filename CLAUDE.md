@@ -285,12 +285,12 @@ AI-made VST plugins for testing and fun.
   shared by all instances (`RenderPool`) render the same hit in the background, and from then on it only plays that
   render. Not in README / INSTALL / the installers' lists until the user decides it joins the pack.
 - Files: `Patch.*` (the sound as plain values, saved as the state child `PATCH`), `Renderer.*` (patch -> audio for one
-  hit), `Stretch.*` (time stretching, no JUCE), `Engine.*` (voices, stored renders, threads), `Dsp.h`, `DragOut.*` (the WAV); UI in `Components` / `WaveEditor` / `Blocks` / `EffectMenu` /
+  hit), `Stretch.*` (time stretching, no JUCE), `Engine.*` (voices, stored renders, threads), `Dsp.h`, `Chaos.*` (variants and their sequence), `DragOut.*` (the WAV); UI in `Components` / `WaveEditor` / `Blocks` / `EffectMenu` /
   `PluginEditor`.
 - Core promise: live and stored are bit-identical, so a sounding hit can switch from one to the other. Both run
   `HitRenderer`, which always works in the same 64-sample steps from the hit's start. Never make anything depend on the
   host's block size, on time, or on state shared between hits. `HitStack_Tests` compares them to the bit.
-- `HitKey` = what a hit depends on (note, velocity in 32 steps, 4 macros in 256, tempo, length of the note). `PatchUsage::reduce` drops what
+- `HitKey` = what a hit depends on (note, velocity in 32 steps, 4 macros in 256, tempo, length of the note, chaos variant). `PatchUsage::reduce` drops what
   the patch doesn't use, so hits share renders. Velocity > Level, output, Gate
   release and Mono are applied after the render and cost nothing.
 - Where the note or the velocity changes the sound (Notes = Follow counts), a hit is rendered only once it has come back
@@ -309,6 +309,16 @@ AI-made VST plugins for testing and fun.
   render yet fades by itself (`Voice::interim`) until a live renderer takes over (`Handover`, 256-sample crossfade); renders per
   note length are only made for lengths that come back. The key's length for Play, the picture and the WAV is
   `HitStackProcessor::gateMs` (flag over the waveform, dashed line), saved with the project.
+- Chaos (`Chaos.*`, `ChaosPanel.*`): the user wanted chance without real randomness. Two sources, Chaos 1 and 2 (-1..1), with
+  six variants = fixed pairs of values, all six rendered as soon as one was heard (`Engine::want`, `HitKey::variant`). A sequence
+  (up to 16 pages of 32 bars, default 4 pages of quarters = 32 bars of song; new instances start with a random one) says which
+  variant plays at which place in the song. More hits inside one bar take the bars after it, a variant that has just played
+  is passed over, hits within 20 ms are one chord, and with the song stopped every hit takes the next bar. Only the
+  song position and the hits since the start decide, so live, stored and exported agree.
+  Values are part of the sound (`edit`), the sequence isn't (`editSequence`, `Patch::sound` stays): changing it keeps every
+  render. `viewVariant` is what the waveform, Play and Drag WAV use (Ctrl-drag exports all six). Clicking a Chaos tile opens
+  the panel between waveform and edit bar.
+- Modulation amounts on pitch and dB controls are shown in st / dB; the bar for pitch is cubic, so small detunes can be set.
 - Drag WAV (`DragOut`): renders on mouse down, writes on drag: 32-bit float, host rate, what Play plays (root, velocity 100,
   Output, macros now), into Documents/Maki Plugins/HitStack/Renders, never overwriting. Unchanged sound = same file.
 - CPU under load (measure with `--bench-heavy`: long allpass + reverb, overlapping notes, a knob being turned):
