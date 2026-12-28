@@ -21,6 +21,7 @@ namespace hs
         std::array<juce::uint8, numMacros> macros {};   // 0..255
         juce::uint8 note = 60, velocity = velocitySteps - 1;
         float bpm = 120.0f;
+        int gate = -1;   // blocks of 64 samples until the key is let go, -1 = held
 
         static constexpr int velocitySteps = 32;
         bool operator== (const HitKey&) const = default;
@@ -30,7 +31,8 @@ namespace hs
     // Which hit properties a patch listens to.
     struct PatchUsage
     {
-        bool note = false, velocity = false, tempo = false;
+        bool note = false, velocity = false, tempo = false, gate = false;
+        float releaseMs = 0.0f;   // the longest release
         std::array<bool, numMacros> macros {};
         bool everyHitDiffers() const { return note || velocity; }
         static PatchUsage of (const Patch&);
@@ -103,8 +105,11 @@ namespace hs
         void prepare (double sampleRate);               // audio stopped
         void setPatch (PatchPtr);
         // What is on screen comes first and is shown at once; the rest follows if nothing newer is asked for meanwhile.
-        void requestPreview (PatchPtr, int layer, const HitKey& hit, double visibleMs = 1.0e9);
+        void requestPreview (PatchPtr, int layer, const HitKey& hit, double visibleMs = 1.0e9, double gateMs = -1.0);   // gate: how long the key is held, -1 = to the end
         PreviewPtr getPreview() const;
+
+        // The whole hit as a file would have it, silence at the end cut off. Any thread; empty when aborted.
+        static juce::AudioBuffer<float> renderWhole (const Patch&, const HitKey&, double gateMs, double sampleRate, const std::atomic<bool>& abort);
         int previewCount() const { return previewSerial.load(); }
         Stats stats() const;
         void setBackgroundRendering (bool shouldRun) { backgroundOn = shouldRun; }   // tests and benchmarks
@@ -112,18 +117,20 @@ namespace hs
         void setLoadLimit (float share) { loadLimit = share; }                       // tests; 0 = none
         bool waitUntilIdle (int timeoutMs);                                          // tests
         bool macrosMoving() const { return moving.load(); }
+        double getSampleRate() const { return sampleRate; }
 
         // Audio thread. `offline` renders everything to the end first, so an export never depends on timing.
         void process (juce::AudioBuffer<float>&, const juce::MidiBuffer&, const Settings&, double bpm, bool offline);
 
     private:
-        static constexpr int numVoices = 24, liveRenderers = 8, numHandovers = 8, maxStored = 384, maxRecent = 128, maxAgain = 24;
+        static constexpr int numVoices = 24, liveRenderers = 8, numHandovers = 8, crossLength = 256, maxStored = 384, maxRecent = 128, maxAgain = 24;
         static constexpr size_t maxBytes = (size_t) 256 * 1024 * 1024;
 
         struct Stored
         {
             HitKey key;
             std::vector<float> left, right;
+            int ahead = 0;           // HitRenderer::ahead
             std::atomic<int> users { 0 };
             std::atomic<juce::uint32> lastUse { 0 };
             size_t bytes() const { return (left.capacity() + right.capacity()) * sizeof (float); }
@@ -170,8 +177,15 @@ namespace hs
             Handover* handover = nullptr;
             bool handedOver = false;
             std::unique_ptr<HitRenderer> own;   // offline only
-            HitKey played;
+                HitKey played;
             size_t position = 0;
+            bool gated = false;          // the patch listens to when the key is let go
+            float releaseMs = 0.0f;
+            // Let go while playing from a render, and there is none yet for this note length: it fades until the live
+            // renderer that knows about it takes over.
+            float interim = 1.0f, interimStep = 0.0f;
+            Stored* leaving = nullptr;
+            int crossLeft = 0;
             float gain = 1.0f, fade = 1.0f, fadeStep = 0.0f;
             float level = 1.0f;          // recent peak
             juce::uint32 age = 0;
@@ -183,7 +197,7 @@ namespace hs
             }
         };
 
-        struct PreviewJob { PatchPtr patch; int layer; HitKey hit; double visibleMs; };
+        struct PreviewJob { PatchPtr patch; int layer; HitKey hit; double visibleMs, gateMs; };
         bool renderSomething() override;
         void renderPreview (const PreviewJob&, double sampleRate);
         std::unique_ptr<Stored> renderHit (const Patch&, const HitKey&, double sampleRate, bool abortWhenStale);
@@ -202,6 +216,7 @@ namespace hs
         void ask (Voice&);
         bool serveHandovers();
         void release (Voice&);
+        void letGo (Voice&, bool offline);
         void fadeOut (Voice&, float ms);
         void adoptPatch();
 
@@ -248,7 +263,7 @@ namespace hs
         std::vector<Heard> recent;
         std::atomic<int> repeatsNeeded { 2 };
         int timesHeard (const HitKey& reduced) const;
-        int timesNeeded() const { return latestUsage.everyHitDiffers() ? repeatsNeeded.load() : 1; }
+        int timesNeeded (const HitKey& k) const { return latestUsage.everyHitDiffers() || k.gate >= 0 ? repeatsNeeded.load() : 1; }
         std::vector<HitKey> running;
         std::unique_ptr<PreviewJob> previewJob;
         static constexpr juce::uint32 restMs = 200;

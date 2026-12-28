@@ -6,7 +6,8 @@ namespace hs::ui
 {
     // The big display. Usually the waveform with the selected control's envelope on top: the original stays put, the
     // rendered sound follows every change, and the envelope stays exactly where it was drawn, whatever the knob does
-    // (its middle line is the knob). The strip above holds the trim and fade handles. While a block's curve is being
+    // (its middle line is the knob). The strip above holds the trim handles and those of the level: the two fades, or the
+    // ADSR and the end of the example note (dashed line). While a block's curve is being
     // drawn (UiState::drawing), the curve takes the left part and the sound it makes stays in view next to it. An EQ
     // opens there as its response with a point for each band.
     class WaveEditor : public juce::Component, public juce::FileDragAndDropTarget, public juce::SettableTooltipClient
@@ -36,7 +37,7 @@ namespace hs::ui
         void fileDragExit (const juce::StringArray&) override            { dropping = false; repaint(); }
         void filesDropped (const juce::StringArray&, int, int) override;
 
-        enum class Handle { none, start, end, fadeIn, fadeOut };
+        enum class Handle { none, start, end, fadeIn, fadeOut, attack, decay, release, gate };
 
         // For tests: where things are on screen.
         juce::Point<float> pointPosition (double ms, float offset) const { return { xOf (ms + delayMs), yOf (offset) }; }
@@ -97,6 +98,13 @@ namespace hs::ui
         void drawWave (juce::Graphics&, const float* left, const float* right, int length, double samplesPerMs, double startMs, juce::Colour, bool reversed);
         void drawStrip (juce::Graphics&);
         void drawFades (juce::Graphics&);
+        void drawAdsr (juce::Graphics&);
+        void drawHandleValue (juce::Graphics&);                   // next to the handle under the mouse
+        bool usesKey() const { const auto* l = layer(); return l != nullptr && l->source.choices[sampleP::amp] == 1; }
+        Adsr adsr() const;                                        // in ms
+        double gateMs() const { return std::max (0.0, ui.processor.viewGate() - delayMs); }   // from the layer's start
+        const std::vector<Handle>& handles() const;               // the ones in use, topmost first
+        static int curveOf (Handle);                              // the shape a right-drag bends, -1 = none
         void drawEnvelope (juce::Graphics&);
         void drawCurve (juce::Graphics&);
 

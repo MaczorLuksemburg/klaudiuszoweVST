@@ -128,7 +128,13 @@ namespace hs::ui
         processor.edit ([&] (Patch& p)
         {
             if (auto* m = p.find (ref.module))
+            {
                 f (m->params[(size_t) ref.param]);
+                // Tape has no length of its own: whoever turns the knob wants one that does.
+                if (m->type == ModuleType::sample && ref.param == sampleP::length && m->choices[sampleP::stretch] == 0
+                    && ! (m->params[(size_t) ref.param] == Module::create (ModuleType::sample, 0).params[(size_t) ref.param]))
+                    m->choices[sampleP::stretch] = 1;
+            }
         }, gesture);
     }
 

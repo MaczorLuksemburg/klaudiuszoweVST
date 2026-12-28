@@ -21,7 +21,7 @@ namespace hs
 {
     constexpr int maxLayers  = 8;
     constexpr int maxModules = 24;   // effects per layer
-    constexpr int maxParams  = 9;
+    constexpr int maxParams  = 17;
     constexpr int numMacros  = 4;
 
     // Modulation sources, read once per hit. Macros and velocity run 0..1, key -1..1 (two octaves around the root).
@@ -84,7 +84,9 @@ namespace hs
     const ModuleDef& defOf (ModuleType);
 
     // Parameter and choice positions inside each module.
-    namespace sampleP { enum { pitch, gain, delay, start, end, fadeIn, fadeOut, fadeInCurve, fadeOutCurve };  enum { reverse, keytrack, sync }; }
+    namespace sampleP { enum { pitch, gain, delay, start, end, fadeIn, fadeOut, fadeInCurve, fadeOutCurve,
+                                     length, attack, decay, sustain, release, attackCurve, decayCurve, releaseCurve };
+                              enum { reverse, keytrack, sync, amp, stretch }; }
     namespace ctrlP   { enum { volume, pan, width };                              enum { polarity }; }
     namespace distP   { enum { drive, bias, lowKeep, tone, out, mix };            enum { mode }; }
     namespace compP   { enum { threshold, ratio, attack, release, makeup, mix };  enum { lookahead }; }
@@ -98,6 +100,15 @@ namespace hs
 
     // Straight at 0, bent either way towards -1 and 1.
     float bend (float x, float curve);
+
+    // The level of a note: attack, decay and sustain while the key is held, release from the level it was let go at.
+    // Times in any unit.
+    struct Adsr
+    {
+        float attack = 0.0f, decay = 0.0f, sustain = 1.0f, release = 1.0f, attackCurve = 0.0f, decayCurve = 0.0f, releaseCurve = 0.0f;
+        float held (float time) const;
+        float releasing (float from, float time) const { return time < release ? from * bend (1.0f - time / release, releaseCurve) : 0.0f; }
+    };
 
     // An envelope is an offset from the knob, in the knob's own travel (so semitones, dB or octaves): turning the
     // knob never touches these points, and the drawing on screen stays where it is. A point at 1 adds `range`, one
@@ -142,7 +153,7 @@ namespace hs
         juce::uint32 id = 0;      // unique in a patch, so the editor can follow a block when it moves
         bool on = true;
         std::array<Param, maxParams> params;
-        std::array<int, 3> choices {};
+        std::array<int, 5> choices {};
         std::vector<ShapePoint> shape;   // distortion "Draw" curve, 0..1 both ways, mirrored for negative input
 
         static Module create (ModuleType, juce::uint32 id);
@@ -158,6 +169,7 @@ namespace hs
         juce::String name, path;
         juce::MemoryBlock fileBytes;          // the original file, saved inside the project when it is small enough
         int length() const { return audio.getNumSamples(); }
+        std::vector<int> onsets;              // where sounds start in it, for stretching
 
         static constexpr double maxSeconds = 60.0;
         static constexpr size_t maxEmbeddedBytes = 12 * 1024 * 1024;

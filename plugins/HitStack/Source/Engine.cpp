@@ -9,6 +9,7 @@ namespace hs
         in.note = note;
         in.semitones = (float) (note - rootNote);
         in.bpm = bpm;
+        in.gate = gate;
         for (size_t i = 0; i < numMacros; ++i)
             in.sources[i] = (float) macros[i] / 255.0f;
         in.sources[sourceVelocity] = (float) velocity / (float) (velocitySteps - 1);
@@ -44,6 +45,11 @@ namespace hs
                 look (m);
             u.note = u.note || l.source.choices[sampleP::keytrack] == 1;
             u.tempo = u.tempo || l.source.choices[sampleP::sync] != 0;
+            if (l.source.choices[sampleP::amp] == 1)
+            {
+                u.gate = true;
+                u.releaseMs = std::max (u.releaseMs, l.source.params[sampleP::release].value);
+            }
         }
         for (auto& m : patch.sumEffects)
             look (m);
@@ -56,6 +62,7 @@ namespace hs
         if (! note)     key.note = (juce::uint8) rootNote;
         if (! velocity) key.velocity = HitKey::velocitySteps - 1;
         if (! tempo)    key.bpm = 120.0f;
+        if (! gate)     key.gate = -1;
         for (size_t i = 0; i < numMacros; ++i)
             if (! macros[i])
                 key.macros[i] = 0;
@@ -207,7 +214,7 @@ namespace hs
         for (auto& h : recent)
         {
             const auto key = latestUsage.reduce (h.played, revision, latest->rootNote);
-            if ((int) wanted.size() < again && std::find (wanted.begin(), wanted.end(), key) == wanted.end() && timesHeard (key) >= timesNeeded())
+            if ((int) wanted.size() < again && std::find (wanted.begin(), wanted.end(), key) == wanted.end() && timesHeard (key) >= timesNeeded (key))
                 wanted.push_back (key);
         }
 
@@ -269,11 +276,11 @@ namespace hs
         }
     }
 
-    void Engine::requestPreview (PatchPtr patch, int layer, const HitKey& hit, double visibleMs)
+    void Engine::requestPreview (PatchPtr patch, int layer, const HitKey& hit, double visibleMs, double gateMs)
     {
         {
             const std::lock_guard lock (jobs);
-            previewJob = std::make_unique<PreviewJob> (PreviewJob { std::move (patch), layer, hit, visibleMs });
+            previewJob = std::make_unique<PreviewJob> (PreviewJob { std::move (patch), layer, hit, visibleMs, gateMs });
         }
         pool->wake();
     }
@@ -323,6 +330,7 @@ namespace hs
         renderer.start (key.input (patch.rootNote));
         auto result = std::make_unique<Stored>();
         result->key = key;
+        result->ahead = renderer.ahead();
         constexpr size_t chunk = 4096;
         size_t size = 0;
         while (! renderer.finished())
@@ -343,6 +351,33 @@ namespace hs
         result->left.shrink_to_fit();
         result->right.shrink_to_fit();
         return result;
+    }
+
+    juce::AudioBuffer<float> Engine::renderWhole (const Patch& patch, const HitKey& key, double gateMs, double rate, const std::atomic<bool>& abort)
+    {
+        HitRenderer renderer (patch, rate);
+        auto input = key.input (patch.rootNote);
+        input.gate = gateMs < 0.0 ? -1 : HitRenderer::gateFor ((juce::int64) (gateMs * 0.001 * rate), renderer.ahead());
+        renderer.start (input);
+        std::vector<float> left, right;
+        size_t end = 0;
+        while (! renderer.finished())
+        {
+            if (abort.load())
+                return {};
+            constexpr size_t chunk = 4096;
+            const auto from = left.size();
+            left.resize (from + chunk);
+            right.resize (from + chunk);
+            renderer.render (left.data() + from, right.data() + from, (int) chunk);
+            for (auto i = from; i < from + chunk; ++i)
+                if (std::abs (left[i]) > 1.0e-5f || std::abs (right[i]) > 1.0e-5f)
+                    end = i + 1;
+        }
+        juce::AudioBuffer<float> out (2, (int) end);
+        out.copyFrom (0, 0, left.data(), (int) end);
+        out.copyFrom (1, 0, right.data(), (int) end);
+        return out;
     }
 
     void Engine::store (std::unique_ptr<Stored> hit)
@@ -372,7 +407,10 @@ namespace hs
         view.layer = job.layer;
         HitRenderer renderer (*job.patch, rate, job.layer);
         renderer.collect (&view.traces);
-        renderer.start (job.hit.input (job.patch->rootNote));
+        auto input = job.hit.input (job.patch->rootNote);
+        if (job.gateMs >= 0.0)
+            input.gate = HitRenderer::gateFor ((juce::int64) (job.gateMs * 0.001 * rate), renderer.ahead());
+        renderer.start (input);
 
         const auto publish = [&] (std::shared_ptr<Preview> p)
         {
@@ -453,7 +491,7 @@ namespace hs
                 recent.insert (recent.begin(), heard);
                 if ((int) recent.size() > maxRecent)
                     recent.pop_back();
-                if (timesHeard (key) < timesNeeded())
+                if (timesHeard (key) < timesNeeded (key))
                     return;
                 bool known = std::find (wanted.begin(), wanted.end(), key) != wanted.end()
                           || std::find (running.begin(), running.end(), key) != running.end();
@@ -546,6 +584,8 @@ namespace hs
     {
         if (v.stored != nullptr)
             --v.stored->users;
+        if (v.leaving != nullptr)
+            --v.leaving->users;
         if (v.compiled != nullptr)
         {
             v.compiled->busy[(size_t) v.renderer] = false;
@@ -667,6 +707,8 @@ namespace hs
         voice->played = played;
         voice->sources = input.sources;
         voice->uses = active->usage.macros;
+        voice->gated = active->usage.gate;
+        voice->releaseMs = std::max (5.0f, active->usage.releaseMs);
         voice->gain = 1.0f - settings.velocityToLevel * (1.0f - (float) velocity / 127.0f);
         voice->age = ++ageCounter;
         if (! onTheMove)
@@ -810,6 +852,53 @@ namespace hs
         return false;
     }
 
+    // The key of this voice was let go. The release belongs to the layers, before their effects, so it needs a render (or a
+    // renderer) that knows about it. Up to this block that one is the same as the held sound, to the bit.
+    void Engine::letGo (Voice& v, bool offline)
+    {
+        v.held = false;
+        if (! v.gated || v.key.gate >= 0)
+            return;
+        if (auto* renderer = v.live())
+        {
+            v.key.gate = v.played.gate = renderer->letGo();
+            if (! v.moved)
+                ask (v);
+            return;
+        }
+        if (v.stored == nullptr)
+            return;
+        v.key.gate = v.played.gate = HitRenderer::gateFor ((juce::int64) v.position, v.stored->ahead);
+
+        bool locked = true;
+        if (offline)
+            storeLock.enter();
+        else
+            locked = storeLock.tryEnter();
+        if (locked)
+        {
+            if (auto* found = findStored (v.key))
+            {
+                ++found->users;
+                found->lastUse = ++useCounter;
+                --v.stored->users;
+                v.stored = found;
+                storeLock.exit();
+                ask (v);
+                return;
+            }
+            storeLock.exit();
+        }
+        ask (v);
+        goLive (v, offline);
+        if (v.live() != nullptr)
+            return;
+        if (v.handover != nullptr)
+            v.interimStep = 1.0f / (v.releaseMs * 0.001f * (float) sampleRate);
+        else
+            fadeOut (v, v.releaseMs);
+    }
+
     void Engine::handle (const juce::MidiMessage& m, const Settings& settings, double bpm, bool offline)
     {
         if (m.isNoteOn())
@@ -819,15 +908,20 @@ namespace hs
             for (auto& v : voices)
                 if (v.active && v.held && v.note == m.getNoteNumber())
                 {
-                    v.held = false;
+                    letGo (v, offline);
                     if (settings.gate)
                         fadeOut (v, settings.releaseMs);
                 }
         }
         else if (m.isAllNotesOff() || m.isAllSoundOff())
             for (auto& v : voices)
-                if (v.active && (settings.gate || m.isAllSoundOff()))
-                    fadeOut (v, 10.0f);
+                if (v.active)
+                {
+                    if (settings.gate || m.isAllSoundOff())
+                        fadeOut (v, 10.0f);
+                    else if (v.held)
+                        letGo (v, offline);
+                }
     }
 
     void Engine::renderVoices (float* left, float* right, int count)
@@ -871,7 +965,14 @@ namespace hs
                         else if (h->position == v.position)
                         {
                             v.handedOver = v.moved = true;
-                            if (v.stored != nullptr)
+                            if (v.key.gate >= 0 && h->key.gate < 0)
+                                h->renderer->letGo();
+                            if (v.interimStep > 0.0f && v.stored != nullptr)
+                            {
+                                v.leaving = v.stored;
+                                v.crossLeft = crossLength;
+                            }
+                            else if (v.stored != nullptr)
                                 --v.stored->users;
                             v.stored = nullptr;
                             for (size_t i = 0; i < numMacros; ++i)
@@ -922,12 +1023,41 @@ namespace hs
             sourceL = v.stored->left.data() + from;
             sourceR = v.stored->right.data() + from;
             last = from + (size_t) available >= size;
+            if (v.interimStep > 0.0f)
+            {
+                for (int i = 0; i < available; ++i)
+                {
+                    v.interim = std::max (0.0f, v.interim - v.interimStep);
+                    tempL[(size_t) i] = sourceL[i] * v.interim;
+                    tempR[(size_t) i] = sourceR[i] * v.interim;
+                }
+                sourceL = tempL.data();
+                sourceR = tempR.data();
+            }
         }
         else
         {
             auto& r = *v.live();
             r.render (tempL.data(), tempR.data(), count);
             last = r.finished();
+            if (v.leaving != nullptr)
+            {
+                const auto& old = *v.leaving;
+                for (int i = 0; i < count && v.crossLeft > 0; ++i, --v.crossLeft)
+                {
+                    const float a = (float) v.crossLeft / (float) crossLength;
+                    const auto at = v.position + (size_t) i;
+                    v.interim = std::max (0.0f, v.interim - v.interimStep);
+                    const float g = at < old.left.size() ? a * v.interim : 0.0f;
+                    tempL[(size_t) i] = tempL[(size_t) i] * (1.0f - a) + (g > 0.0f ? old.left[at] * g : 0.0f);
+                    tempR[(size_t) i] = tempR[(size_t) i] * (1.0f - a) + (g > 0.0f ? old.right[at] * g : 0.0f);
+                }
+                if (v.crossLeft == 0)
+                {
+                    --v.leaving->users;
+                    v.leaving = nullptr;
+                }
+            }
         }
 
         if (v.stored == nullptr)

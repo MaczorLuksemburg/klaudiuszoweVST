@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Blocks.h"
+#include "DragOut.h"
 #include "WaveEditor.h"
 
 // Everything is laid out at a fixed base size and scaled as a whole when the window resizes.
@@ -20,6 +21,7 @@ public:
     hs::ui::UiState& state() { return ui; }
     hs::ui::WaveEditor& waveEditor() { return wave; }
     hs::ui::ChainView& chainView() { return chain; }
+    hs::ui::DragOut& wavButton() { return dragOut; }
 
 private:
     void dragOperationEnded (const juce::DragAndDropTarget::SourceDetails&) override
@@ -39,6 +41,7 @@ private:
     HitStackProcessor& processor;
     hs::ui::UiState ui;
     juce::TextButton play { "Play" }, undo { "Undo" }, redo { "Redo" }, playback { "Playback" };
+    hs::ui::DragOut dragOut;
     juce::ComboBox root;
     hs::ui::EditBar bar;
     hs::ui::WaveEditor wave;
@@ -48,6 +51,7 @@ private:
 
     int seenPatch = -1, seenSelection = -1, seenLayer = -2, seenPreview = -1, seenLayers = 0, laidOutLayers = 0;
     float seenOut = 1000.0f;
+    double seenGate = -1.0;
     hs::HitKey seenHit;
     juce::String status;
     juce::TooltipWindow tooltips { this, 800 };

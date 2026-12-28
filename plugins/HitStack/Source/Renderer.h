@@ -2,6 +2,7 @@
 
 #include "Dsp.h"
 #include "Patch.h"
+#include "Stretch.h"
 
 #include <map>
 
@@ -16,6 +17,7 @@ namespace hs
         float semitones = 0.0f;   // from the root
         SourceValues sources {};
         double bpm = 120.0;
+        int gate = -1;            // the key is let go after this many blocks of 64 samples; -1 = it is held
     };
 
     // One parameter during a hit: a constant, or a value per sample when an envelope is drawn or a macro is moving.
@@ -110,6 +112,7 @@ namespace hs
         bool add (float* left, float* right, int count, juce::int64 time);   // mixes in; false once it has ended
         bool ended() const { return done; }
         void moveTo (const SourceValues&);
+        void letGo (juce::int64 time);   // the key: a layer with an ADSR goes into its release, or never starts
         void collect (Traces* t) { traces = t; }
 
     private:
@@ -119,7 +122,8 @@ namespace hs
         Layer layer;
         int root;
         double sampleRate;
-        ParamPlayer pitch, gain;
+        ParamPlayer pitch, gain, length;
+        std::unique_ptr<Stretcher> stretcher;     // null with Tape
         std::vector<std::unique_ptr<Effect>> effects;
         ChainEnd chainEnd;
         Traces* traces = nullptr;
@@ -129,9 +133,17 @@ namespace hs
         juce::int64 startTime = 0, clock = 0;
         double position = 0.0, first = 0.0, last = 0.0, baseRatio = 1.0;
         float fadeIn = 0.0f, fadeOut = 0.0f, fadeInCurve = 0.0f, fadeOutCurve = 0.0f;
+        // Level: the fades, or an ADSR that follows the key.
+        bool usesKey = false;
+        Adsr adsr;                                // in samples
+        juce::int64 releasedAt = -1;
+        float releasedFrom = 0.0f;
+
+        bool stretching = false;
+        double stretched = 0.0;                   // position in the stretcher's output
         bool reverse = false, sourceEnded = false, done = false;
         int silent = 0;
-        std::array<float, Effect::maxBlock> pitchBuffer {}, gainBuffer {}, tempL {}, tempR {};
+        std::array<float, Effect::maxBlock> pitchBuffer {}, gainBuffer {}, lengthBuffer {}, tempL {}, tempR {};
     };
 
     class HitRenderer
@@ -146,6 +158,10 @@ namespace hs
         void start (const HitInput&);
         void moveTo (const SourceValues&);   // macros turned while the hit sounds; such a hit can't be stored
         void render (float* left, float* right, int count);   // overwrites
+        int letGo();   // the key, now. Returns the gate that gives the same sound from the start, to the bit
+        // Gates count blocks as they are worked out, which is `ahead()` samples before they are heard.
+        int ahead() const { return latency; }
+        static int gateFor (juce::int64 samples, int ahead) { return (int) ((samples + ahead + block - 1) / block); }
         bool finished() const { return ended && fifoRead >= fifoSize; }
         void collect (Traces*);   // of the solo layer, or of the sum effects
 
@@ -160,6 +176,8 @@ namespace hs
         Traces* traces = nullptr;
         int latency = 0, silenceNeeded = 0, silent = 0;
         juce::int64 clock = 0, maxLength;
+        int gate = -1, blocks = 0;
+        bool released = false;
         bool ended = true;
         int fifoRead = 0, fifoSize = 0;
         std::array<float, block> bufferL {}, bufferR {};

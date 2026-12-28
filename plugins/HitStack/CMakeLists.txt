@@ -24,6 +24,8 @@ set_target_properties(HitStackFonts PROPERTIES POSITION_INDEPENDENT_CODE TRUE)
 
 target_sources(HitStack PRIVATE
     Source/Patch.cpp
+    Source/Stretch.cpp
+    Source/DragOut.cpp
     Source/Renderer.cpp
     Source/Engine.cpp
     Source/PluginProcessor.cpp

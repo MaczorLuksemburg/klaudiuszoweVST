@@ -1,4 +1,5 @@
 #include "Patch.h"
+#include "Stretch.h"
 
 #include <cmath>
 
@@ -117,7 +118,7 @@ namespace hs
         static const std::array<ModuleDef, (size_t) ModuleType::numTypes> defs
         {{
             { "sample", "Sample", "Where the sound starts. Trim and fades are on the strip above the waveform",
-              { { "pitch",   "Pitch",    -48.0f, 48.0f,   0.0f,   S::linear, U::semitones, true,  "Pitch in semitones, resampled: lower is also longer" },
+              { { "pitch",   "Pitch",    -48.0f, 48.0f,   0.0f,   S::linear, U::semitones, true,  "Pitch in semitones. With Tape lower is also longer, with the other modes the length stays" },
                 { "gain",    "Gain",     -48.0f, 24.0f,   0.0f,   S::linear, U::dB,        true,  "Level into the effects (how hard distortion and compressors are hit)" },
                 { "delay",   "Delay",      0.0f, 2000.0f, 0.0f,   S::cubic,  U::ms,        false, "Start delay of this layer (added to Sync)" },
                 { "start",   "Start",      0.0f, 100.0f,  0.0f,   S::linear, U::percent,   false, "Where in the file playback starts" },
@@ -125,12 +126,22 @@ namespace hs
                 { "fadein",  "Fade in",    0.0f, 5000.0f, 0.0f,   S::cubic,  U::ms,        false, "Fade at the start" },
                 { "fadeout", "Fade out",   0.0f, 5000.0f, 0.0f,   S::cubic,  U::ms,        false, "Fade before the end point" },
                 { "fadeincurve",  "Fade in shape",  -1.0f, 1.0f, 0.0f, S::linear, U::plain, false, "Shape of the fade in" },
-                { "fadeoutcurve", "Fade out shape", -1.0f, 1.0f, 0.0f, S::linear, U::plain, false, "Shape of the fade out" } },
+                { "fadeoutcurve", "Fade out shape", -1.0f, 1.0f, 0.0f, S::linear, U::plain, false, "Shape of the fade out" },
+                { "length",  "Length",    10.0f, 1000.0f, 100.0f, S::log,    U::percent,   true,  "Length without changing the pitch. Touching it switches Tape to Clean" },
+                { "attack",  "Attack",     0.0f, 5000.0f, 0.0f,   S::cubic,  U::ms,        false, "Time to full level" },
+                { "decay",   "Decay",      0.0f, 5000.0f, 150.0f, S::cubic,  U::ms,        false, "Time from full level down to Sustain" },
+                { "sustain", "Sustain",    0.0f, 100.0f,  100.0f, S::linear, U::percent,   false, "Level while the key is held" },
+                { "release", "Release",    0.0f, 5000.0f, 80.0f,  S::cubic,  U::ms,        false, "Time to silence once the key is let go" },
+                { "attackcurve",  "Attack shape",  -1.0f, 1.0f, 0.0f,  S::linear, U::plain, false, "Shape of the attack" },
+                { "decaycurve",   "Decay shape",   -1.0f, 1.0f, 0.35f, S::linear, U::plain, false, "Shape of the decay" },
+                { "releasecurve", "Release shape", -1.0f, 1.0f, 0.35f, S::linear, U::plain, false, "Shape of the release" } },
               { { "reverse",  "Direction", { "Forward", "Reverse" }, 0 },
                 { "keytrack", "Notes", { "Fixed", "Follow" }, 1 },
-                { "sync",     "Sync", { "Off", "1/64", "1/32", "1/16T", "1/16", "1/8T", "1/8", "1/4" }, 0 } },
-              sampleP::reverse, { sampleP::pitch, sampleP::gain },
-              { { false, sampleP::delay }, { true, sampleP::sync }, { true, sampleP::keytrack } } },
+                { "sync",     "Sync", { "Off", "1/64", "1/32", "1/16T", "1/16", "1/8T", "1/8", "1/4" }, 0 },
+                { "amp",      "Level", { "Fades", "ADSR" }, 0 },
+                { "stretch",  "Length", { "Tape", "Clean", "Smooth", "Grains short", "Grains long" }, 0 } },
+              sampleP::stretch, { sampleP::pitch, sampleP::length, sampleP::gain },
+              { { false, sampleP::delay }, { true, sampleP::sync }, { true, sampleP::keytrack }, { true, sampleP::amp } } },
             { "control", "Control", "Level, position and width, wherever you need them in the chain",
               { { "volume",  "Volume",   -60.0f, 12.0f,   0.0f,   S::linear, U::dB,        true,  "Level" },
                 { "pan",     "Pan",     -100.0f, 100.0f,  0.0f,   S::linear, U::pan,       true,  "Left / right balance" },
@@ -233,6 +244,15 @@ namespace hs
         return (std::exp (k * x) - 1.0f) / (std::exp (k) - 1.0f);
     }
 
+    float Adsr::held (float time) const
+    {
+        if (time < attack)
+            return bend (time / attack, attackCurve);
+        if (time < attack + decay)
+            return sustain + (1.0f - sustain) * bend (1.0f - (time - attack) / decay, decayCurve);
+        return sustain;
+    }
+
     float Envelope::offsetAt (float ms) const
     {
         if (points.empty())
@@ -305,6 +325,7 @@ namespace hs
         data->path = path;
         if (bytes.getSize() <= maxEmbeddedBytes)
             data->fileBytes = bytes;
+        data->onsets = findOnsets (data->audio.getReadPointer (0), data->audio.getReadPointer (1), data->length(), data->sampleRate);
         return data;
     }
 

@@ -12,6 +12,10 @@
 #endif
 
 // Small building blocks shared by the effects and by the editor's response curves.
+#if JUCE_INTEL
+ #include <emmintrin.h>
+#endif
+
 namespace hs::dsp
 {
     inline float dbToGain (float db) { return std::pow (10.0f, db * 0.05f); }
@@ -248,6 +252,78 @@ namespace hs::dsp
                 return v;
             }();
             return t;
+        }
+    };
+
+    // The kernel samples are pitched with: 128 points, closing just below half the sample rate. Mirror images and
+    // aliasing stay under -100 dB (48 points closing right at half the rate let -20 dB through near the top).
+    class PitchKernel
+    {
+    public:
+        static constexpr int halfWidth = 64, resolution = 1024;
+        static const float* table()
+        {
+            static const std::vector<float> t = []
+            {
+                std::vector<float> v ((size_t) ((halfWidth + 4) * resolution), 0.0f);   // zeros at the end, so nobody has to check
+                constexpr double cutoff = 0.955, beta = 9.5;
+                double sum = 0.0;
+                for (int i = 0; i <= halfWidth * resolution; ++i)
+                {
+                    const double x = (double) i / resolution, r = x / halfWidth, y = juce::MathConstants<double>::pi * cutoff * x;
+                    v[(size_t) i] = (float) (cutoff * (i == 0 ? 1.0 : std::sin (y) / y) * besselI0 (beta * std::sqrt (std::max (0.0, 1.0 - r * r))) / besselI0 (beta));
+                }
+                for (int k = -halfWidth; k <= halfWidth; ++k)
+                    sum += v[(size_t) (std::abs (k) * resolution)];
+                for (auto& x : v)
+                    x = (float) (x / sum);
+                return v;
+            }();
+            return t.data();
+        }
+
+        // Up to 2 * maxReach neighbours. left/right point at the first of them, `x` is its place from the wanted moment (so
+        // negative), `squeeze` below 1 lowers the cutoff when going up in pitch.
+        static constexpr int maxReach = 1024;
+        static void read (const float* left, const float* right, int count, float x, float squeeze, float& outLeft, float& outRight)
+        {
+            const float* t = table();
+            const float scale = squeeze * (float) resolution;
+            int k = 0;
+            float l = 0.0f, r = 0.0f;
+           #if JUCE_INTEL
+            const __m128 step = _mm_set1_ps (4.0f), scale4 = _mm_set1_ps (scale), sign = _mm_set1_ps (-0.0f);
+            __m128 at = _mm_add_ps (_mm_set1_ps (x), _mm_setr_ps (0.0f, 1.0f, 2.0f, 3.0f)), sumL = _mm_setzero_ps(), sumR = _mm_setzero_ps();
+            for (; k + 4 <= count; k += 4)
+            {
+                const __m128 p = _mm_mul_ps (_mm_andnot_ps (sign, at), scale4);
+                const __m128i i = _mm_cvttps_epi32 (p);
+                alignas (16) int index[4];
+                _mm_store_si128 (reinterpret_cast<__m128i*> (index), i);
+                const __m128 ab = _mm_loadh_pi (_mm_loadl_pi (_mm_setzero_ps(), reinterpret_cast<const __m64*> (t + index[0])), reinterpret_cast<const __m64*> (t + index[1]));
+                const __m128 cd = _mm_loadh_pi (_mm_loadl_pi (_mm_setzero_ps(), reinterpret_cast<const __m64*> (t + index[2])), reinterpret_cast<const __m64*> (t + index[3]));
+                const __m128 here = _mm_shuffle_ps (ab, cd, _MM_SHUFFLE (2, 0, 2, 0)), next = _mm_shuffle_ps (ab, cd, _MM_SHUFFLE (3, 1, 3, 1));
+                const __m128 w = _mm_add_ps (here, _mm_mul_ps (_mm_sub_ps (next, here), _mm_sub_ps (p, _mm_cvtepi32_ps (i))));
+                sumL = _mm_add_ps (sumL, _mm_mul_ps (w, _mm_loadu_ps (left + k)));
+                sumR = _mm_add_ps (sumR, _mm_mul_ps (w, _mm_loadu_ps (right + k)));
+                at = _mm_add_ps (at, step);
+            }
+            alignas (16) float parts[8];
+            _mm_store_ps (parts, sumL);
+            _mm_store_ps (parts + 4, sumR);
+            l = parts[0] + parts[1] + parts[2] + parts[3];
+            r = parts[4] + parts[5] + parts[6] + parts[7];
+           #endif
+            for (; k < count; ++k)
+            {
+                const float p = std::abs (x + (float) k) * scale;
+                const int i = (int) p;
+                const float w = t[i] + (t[i + 1] - t[i]) * (p - (float) i);
+                l += w * left[k];
+                r += w * right[k];
+            }
+            outLeft = l * squeeze;
+            outRight = r * squeeze;
         }
     };
 

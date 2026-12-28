@@ -9,9 +9,9 @@ namespace
 }
 
 HitStackMainView::HitStackMainView (HitStackProcessor& p, klaud::LookAndFeel& look)
-    : lookAndFeelSetter (*this, look), processor (p), ui (p), bar (ui), wave (ui), chain (ui)
+    : lookAndFeelSetter (*this, look), processor (p), ui (p), dragOut (ui), bar (ui), wave (ui), chain (ui)
 {
-    play.setTooltip ("Plays the root note at velocity 100");
+    play.setTooltip ("Plays the root note at velocity 100. With an ADSR it is held up to the marker over the waveform");
     play.onClick = [this] { processor.audition(); };
     undo.onClick = [this] { processor.undo(); };
     redo.onClick = [this] { processor.redo(); };
@@ -33,7 +33,7 @@ HitStackMainView::HitStackMainView (HitStackProcessor& p, klaud::LookAndFeel& lo
     };
     bar.fit.onClick = [this] { wave.fit(); };
     bar.view.onChange = [this] (int v) { wave.setView (v); };
-    for (auto* c : std::initializer_list<juce::Component*> { &play, &undo, &redo, &playback, &root, &bar, &wave, &chain })
+    for (auto* c : std::initializer_list<juce::Component*> { &play, &dragOut, &undo, &redo, &playback, &root, &bar, &wave, &chain })
         addAndMakeVisible (c);
     for (int i = 0; i <= maxLayers; ++i)
     {
@@ -99,11 +99,14 @@ void HitStackMainView::update()
     }
 
     // Macros and tempo change the picture as well. Automation doesn't redraw it until it rests: the CPU is for the sound.
-    if (const auto hit = processor.viewHit(); ! (hit == seenHit)
+    const double gate = processor.viewGate();
+    if (const auto hit = processor.viewHit(); ! (hit == seenHit && std::equal_to<double>() (gate, seenGate))
         && ! (processor.isPlaying() && processor.engine.macrosMoving() && hit.revision == seenHit.revision))
     {
         seenHit = hit;
-        processor.engine.requestPreview (processor.getPatch(), ui.layer, hit, wave.visibleMs());
+        seenGate = gate;
+        // The layer is drawn from its own start, so its start delay comes off the length of the note.
+        processor.engine.requestPreview (processor.getPatch(), ui.layer, hit, wave.visibleMs(), gate < 0.0 ? -1.0 : std::max (0.0, gate - ui.layerDelayMs()));
         wave.refresh();
     }
     if (const int now = processor.engine.previewCount(); now != seenPreview)
@@ -165,7 +168,7 @@ void HitStackMainView::paint (juce::Graphics& g)
     g.setFont (klaud::font (13.0f));
     g.drawText ("Maki Plugins", 124, 9, 100, 30, juce::Justification::centredLeft, false);
     g.setColour (ui.message.isNotEmpty() ? juce::Colour (0xffef8a75) : pal.textDim);
-    g.drawText (status, 420, 9, 420, 28, juce::Justification::centredRight, true);
+    g.drawText (status, 330, 9, 404, 28, juce::Justification::centredRight, true);
 }
 
 void HitStackMainView::resized()
@@ -177,6 +180,7 @@ void HitStackMainView::resized()
     place (redo, 56);
     place (undo, 56);
     header.removeFromRight (10);
+    place (dragOut, 98);
     place (play, 76);
 
     auto r = getLocalBounds().reduced (margin, 0).withTrimmedTop (headerHeight).withTrimmedBottom (margin);

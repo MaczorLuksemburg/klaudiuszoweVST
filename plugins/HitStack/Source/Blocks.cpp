@@ -36,7 +36,10 @@ namespace hs::ui
             constexpr int drawItem = 100;
             if (module.type == ModuleType::distortion)
                 menu->addItem ("Draw...", drawItem);
-            menu->setTooltip (module.type == ModuleType::distortion ? "Draw... opens the curve in the big display, Drawn uses it" : def.choices[(size_t) def.menu].name);
+            menu->setTooltip (module.type == ModuleType::distortion ? "Draw... opens the curve in the big display, Drawn uses it"
+                            : isSample() ? "Tape: pitch and length together, no processing. The others change the length on its own.\n"
+                                           "Clean keeps attacks sharp, Smooth suits pads and tails, Grains are meant to be heard"
+                                         : def.choices[(size_t) def.menu].name);
             menu->setColour (juce::ComboBox::backgroundColourId, colours::field.withAlpha (0.58f));
             menu->onChange = [this]
             {
@@ -66,7 +69,15 @@ namespace hs::ui
             draw->onClick = [this] { ui.draw (ui.drawing == module.id ? 0 : module.id); };
             addAndMakeVisible (*draw);
         }
-        if (! isSample())
+        if (isSample())
+        {
+            backwards = std::make_unique<juce::TextButton> ("Reverse");
+            backwards->setTooltip ("Plays the sample backwards");
+            backwards->setColour (juce::TextButton::buttonOnColourId, colours::wave);
+            backwards->onClick = [this] { ui.setChoice (module.id, sampleP::reverse, 1 - module.choices[sampleP::reverse]); };
+            addAndMakeVisible (*backwards);
+        }
+        else
         {
             remove.setTooltip ("Remove this effect (undo brings it back)");
             remove.onClick = [this]
@@ -87,6 +98,8 @@ namespace hs::ui
             field->refresh (m.choices[(size_t) choice]);
         if (menu != nullptr)
             menu->setSelectedItemIndex (m.choices[(size_t) m.def().menu], juce::dontSendNotification);
+        if (backwards != nullptr)
+            backwards->setToggleState (m.choices[sampleP::reverse] == 1, juce::dontSendNotification);
         if (draw != nullptr)
             draw->setToggleState (ui.drawing == module.id, juce::dontSendNotification);
         repaint();
@@ -285,6 +298,8 @@ namespace hs::ui
     {
         auto r = getLocalBounds();
         remove.setBounds (r.getRight() - 24, 4, 19, 19);
+        if (backwards != nullptr)
+            backwards->setBounds (r.getRight() - 65, 4, 58, 19);
         r = r.withTrimmedTop (headerHeight + 1).reduced (7, 0).withTrimmedBottom (7);
         auto menuRow = r.removeFromTop (24);
         if (menu != nullptr)

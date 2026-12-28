@@ -285,16 +285,32 @@ AI-made VST plugins for testing and fun.
   shared by all instances (`RenderPool`) render the same hit in the background, and from then on it only plays that
   render. Not in README / INSTALL / the installers' lists until the user decides it joins the pack.
 - Files: `Patch.*` (the sound as plain values, saved as the state child `PATCH`), `Renderer.*` (patch -> audio for one
-  hit), `Engine.*` (voices, stored renders, threads), `Dsp.h`; UI in `Components` / `WaveEditor` / `Blocks` / `EffectMenu` /
+  hit), `Stretch.*` (time stretching, no JUCE), `Engine.*` (voices, stored renders, threads), `Dsp.h`, `DragOut.*` (the WAV); UI in `Components` / `WaveEditor` / `Blocks` / `EffectMenu` /
   `PluginEditor`.
 - Core promise: live and stored are bit-identical, so a sounding hit can switch from one to the other. Both run
   `HitRenderer`, which always works in the same 64-sample steps from the hit's start. Never make anything depend on the
   host's block size, on time, or on state shared between hits. `HitStack_Tests` compares them to the bit.
-- `HitKey` = what a hit depends on (note, velocity in 32 steps, 4 macros in 256, tempo). `PatchUsage::reduce` drops what
+- `HitKey` = what a hit depends on (note, velocity in 32 steps, 4 macros in 256, tempo, length of the note). `PatchUsage::reduce` drops what
   the patch doesn't use, so hits share renders. Velocity > Level, output, Gate
   release and Mono are applied after the render and cost nothing.
 - Where the note or the velocity changes the sound (Notes = Follow counts), a hit is rendered only once it has come back
   a second time (`timesHeard` / `repeatsNeeded`): loops get cheap, humanised or melodic one-offs just play live.
+- Pitch: `dsp::PitchKernel`, 128-point Kaiser sinc (cutoff 0.955, images and aliasing under -100 dB), SSE2 by hand because
+  compilers don't vectorise float sums. `SincTable` (48 points) is only for Erode's moving delay now.
+- Length (Sample block's menu): Tape = pitch and length together, plain resampling. Clean / Smooth / Grains stretch first
+  (`Stretcher` reads the sample at will: no latency) and the resampler then pitches the result, so pitch envelopes stay exact
+  to the sample. Clean and Smooth are phase-locked overlap-add per frequency band (Clean 4096/1024 split at 4 kHz with
+  detected attacks played 1:1, Smooth 8192/4096/2048). Window sizes come from measurements against sounds with a known
+  stretched version (log-spectral distance at 2x: Clean 3.9, Smooth 4.0, Rubber Band R3 5.4, R2 7.8). At 100 % and 0 st with nothing
+  modulating them the stretcher is bypassed, bit-exact. Turning Length on Tape switches to Clean.
+- Level of a layer = Fades or ADSR (last box of the Sample block; both sets of values are kept). The ADSR sits before the
+  effects, so a reverb rings out after the key. Letting go counts in the renderer's own 64-sample blocks
+  (`HitKey::gate`, `HitRenderer::letGo` / `gateFor`), so live = stored holds. A stored hit let go at a length that has no
+  render yet fades by itself (`Voice::interim`) until a live renderer takes over (`Handover`, 256-sample crossfade); renders per
+  note length are only made for lengths that come back. The key's length for Play, the picture and the WAV is
+  `HitStackProcessor::gateMs` (flag over the waveform, dashed line), saved with the project.
+- Drag WAV (`DragOut`): renders on mouse down, writes on drag: 32-bit float, host rate, what Play plays (root, velocity 100,
+  Output, macros now), into Documents/Maki Plugins/HitStack/Renders, never overwriting. Unchanged sound = same file.
 - CPU under load (measure with `--bench-heavy`: long allpass + reverb, overlapping notes, a knob being turned):
   - `ChainEnd`: once the sample is over, blocks that have fallen silent are skipped, front to back; deterministic, so
     live and stored stay identical. A long tail costs only the block that makes it.
@@ -336,7 +352,7 @@ AI-made VST plugins for testing and fun.
   have a colour per family (`EffectMenu.*`), used in the menu that adds them and on a block's picture and on/off square.
   That menu is a panel of low tiles (name left, picture right, no descriptions: more effects will come) that opens to the lower right of the mouse and slides
   back where the screen ends; right-click on a block's background opens it to insert after that block.
-  Modulation amounts are progress bars (`AmountBar`). Trim brackets and fade squares are on the strip above the waveform,
+  Modulation amounts are progress bars (`AmountBar`). Trim brackets, fade squares and the ADSR's squares (decay/sustain alone sits in the plot) are on the strip above the waveform,
   not on it, because pitch envelopes start in that corner. The edit bar (selected control, envelope, modulation)
   sits between the waveform and the blocks, near what it edits. Drawn curves take the left part of the big display, with the
   waveform still following next to them (`UiState::drawing`),

@@ -54,6 +54,11 @@ public:
     // The hit the editor shows and the Play button plays: root note, velocity 100, macros where they are now.
     hs::HitKey viewHit() const;
     void audition() { auditionPending = true; }
+    // How long that key is held, for layers with an ADSR: the marker over the waveform. Saved with the project.
+    std::atomic<float> gateMs { 250.0f };
+    double viewGate() const { return usesKey.load() ? (double) gateMs.load() : -1.0; }   // -1 = no layer cares
+    juce::AudioBuffer<float> renderForExport (hs::PatchPtr, const hs::HitKey&, double gateMs, const std::atomic<bool>& abort) const;
+    double exportRate() const { return engine.getSampleRate(); }
     double currentBpm() const { return bpm.load(); }
     bool isPlaying() const { return playing.load(); }   // the host's transport
 
@@ -80,7 +85,8 @@ private:
     std::atomic<float>* releaseValue = nullptr;
     std::atomic<double> bpm { 120.0 };
     std::atomic<bool> playing { false };
-    std::atomic<bool> auditionPending { false };
+    std::atomic<bool> auditionPending { false }, usesKey { false };
+    int auditionLeft = -1, auditionNote = 60;   // audio thread: samples until the played key is let go
     std::atomic<int> rootNote { 60 };
     juce::MidiBuffer midiWithAudition;
 

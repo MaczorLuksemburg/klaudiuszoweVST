@@ -34,6 +34,7 @@ namespace
                 s->audio.setSample (ch, i, f (ch, i));
         s->sampleRate = rate;
         s->name = "test";
+        s->onsets = findOnsets (s->audio.getReadPointer (0), s->audio.getReadPointer (1), length, rate);
 
         // A real WAV inside, so state tests can save and reload it.
         juce::WavAudioFormat wav;
@@ -391,6 +392,228 @@ namespace
         p->edit ([&] (Patch& patch) { patch.addLayer (s).source.choices[sampleP::reverse] = 1; });
         const auto back = play (*p, 9600, { { 0, 60, 127 } });
         expect (back.getSample (0, 0) == s->audio.getSample (0, 9599) && back.getSample (1, 9599) == s->audio.getSample (1, 0), "reverse");
+    }
+
+    double lengthOf (const Buffer& b)   // samples until it stays silent
+    {
+        for (int i = b.getNumSamples(); --i >= 0;)
+            if (std::abs (b.getSample (0, i)) > 1.0e-4f)
+                return i + 1;
+        return 0;
+    }
+
+    void testStretch()
+    {
+        std::cout << "Stretching" << std::endl;
+        enum { tape, clean, smooth, grainShort, grainLong };
+        const auto rendered = [] (SamplePtr s, int mode, float percent, float semitones, const std::function<void (Layer&)>& more = {})
+        {
+            auto p = make();
+            p->edit ([&] (Patch& patch)
+            {
+                auto& l = patch.addLayer (s);
+                l.source.choices[sampleP::stretch] = mode;
+                l.source.params[sampleP::length].value = percent;
+                l.source.params[sampleP::pitch].value = semitones;
+                if (more)
+                    more (l);
+            });
+            return play (*p, 120000, { { 0, 60, 127 } });
+        };
+        const char* names[] { "Tape", "Clean", "Smooth", "Grains short", "Grains long" };
+        const auto tone = sine (440.0);
+        const auto plain = rendered (tone, tape, 100.0f, 0.0f);
+        expect (difference (rendered (tone, tape, 300.0f, 0.0f), plain) == 0.0f, "Tape ignores Length");
+        for (int mode = clean; mode <= grainLong; ++mode)
+        {
+            const juce::String name = names[mode];
+            expect (difference (rendered (tone, mode, 100.0f, 0.0f), plain) == 0.0f, name + " at 100 % and 0 st changes nothing, to the bit");
+            const auto twice = rendered (tone, mode, 200.0f, 0.0f), half = rendered (tone, mode, 50.0f, 0.0f), up = rendered (tone, mode, 100.0f, 12.0f);
+            const double off = mode > smooth ? 400 : 50;   // the last grains run out of sound a little early
+            expect (std::abs (lengthOf (twice) - 48000) < off && std::abs (lengthOf (half) - 12000) < off && std::abs (lengthOf (up) - 24000) < off,
+                    name + " has the length on the knob (" + juce::String (lengthOf (twice), 0) + ", " + juce::String (lengthOf (half), 0) + ", " + juce::String (lengthOf (up), 0) + ")");
+            if (mode > smooth)
+                continue;
+            expect (std::abs (frequency (twice, 6000, 36000) - 440.0) < 0.3 && std::abs (frequency (half, 2000, 8000) - 440.0) < 1.0
+                    && std::abs (frequency (up, 3000, 18000) - 880.0) < 0.6, name + " keeps the pitch (" + juce::String (frequency (twice, 6000, 36000), 2) + " Hz)");
+            const float level = rmsDb (twice, 6000, 36000) - rmsDb (plain, 1000, 20000);
+            expect (std::abs (level) < 0.3f, "and the level (" + juce::String (level, 2) + " dB)");
+        }
+
+        // Attacks: the first one is on time and untouched, a later one lands where stretching puts it, still sharp.
+        const auto k = kick();
+        const auto dry = rendered (k, tape, 100.0f, 0.0f), slow = rendered (k, clean, 200.0f, 0.0f);
+        Buffer a (2, 400), b (2, 400);
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            a.copyFrom (ch, 0, dry, ch, 0, 400);
+            b.copyFrom (ch, 0, slow, ch, 0, 400);
+        }
+        expect (difference (a, b) < 0.02f, "a stretched kick starts like the kick (" + juce::String (difference (a, b), 4) + ")");
+        const auto two = makeSample (24000, [&] (int ch, int i) { return (i < 9600 ? 0.0f : k->audio.getSample (ch, i - 9600)) + 0.6f * k->audio.getSample (ch, std::min (i, 19199)) * (i < 19200 ? 1.0f : 0.0f); });
+        const auto stretchedTwo = rendered (two, clean, 200.0f, 0.0f);
+        const auto rise = [&] (const Buffer& x, int from, int to)   // where the level jumps the most
+        {
+            int best = from;
+            float most = 0.0f;
+            for (int i = from; i < to; i += 8)
+                if (const float d = x.getRMSLevel (0, i, 96) - x.getRMSLevel (0, i - 96, 96); d > most)
+                {
+                    most = d;
+                    best = i;
+                }
+            return best;
+        };
+        const int at = rise (stretchedTwo, 15000, 23000), was = rise (rendered (two, tape, 100.0f, 0.0f), 7500, 11500);
+        expect (std::abs (at - 2 * was) < 400, "the second attack is twice as late (" + juce::String (was) + " -> " + juce::String (at) + ")");
+
+        // Pitch envelopes act on the finished stretch, exact to the sample.
+        const auto step = [] (Layer& l) { l.source.params[sampleP::pitch].env = { { { 0.0f, 0.0f }, { 500.0f, 0.0f }, { 500.0f, 12.0f / 96.0f } }, 1.0f, true }; };
+        const float octave = defOf (ModuleType::sample).params[sampleP::pitch].toNorm (12.0f) - defOf (ModuleType::sample).params[sampleP::pitch].toNorm (0.0f);
+        const auto jumped = rendered (tone, clean, 200.0f, 0.0f, [&] (Layer& l) { step (l); l.source.params[sampleP::pitch].env.points[2].offset = octave; });
+        expect (std::abs (frequency (jumped, 4000, 19000) - 440.0) < 0.3 && std::abs (frequency (jumped, 25000, 18000) - 880.0) < 0.6 && std::abs (lengthOf (jumped) - 48000) < 50,
+                "a pitch envelope changes the pitch and not the length");
+
+        // An envelope on the length: normal speed first, then four times slower.
+        const auto& d = defOf (ModuleType::sample).params[sampleP::length];
+        const auto slowing = rendered (tone, smooth, 100.0f, 0.0f, [&] (Layer& l)
+            { l.source.params[sampleP::length].env = { { { 0.0f, 0.0f }, { 250.0f, 0.0f }, { 250.0f, d.toNorm (400.0f) - d.toNorm (100.0f) } }, 1.0f, true }; });
+        expect (std::abs (lengthOf (slowing) - 60000) < 60, "Length has an envelope (" + juce::String (lengthOf (slowing), 0) + ")");
+
+        bool fine = true;
+        for (const float percent : { 10.0f, 1000.0f })
+            for (const float st : { -48.0f, 48.0f })
+                for (int mode = clean; mode <= grainLong; ++mode)
+                    for (int reversed = 0; reversed < 2; ++reversed)
+                        fine = fine && sane (rendered (two, mode, percent, st, [=] (Layer& l) { l.source.choices[sampleP::reverse] = reversed; }), 3.0f);
+        expect (fine, "the ends of both knobs, forwards and backwards, stay in bounds");
+
+        // Live and stored are one sound here too, at any block size.
+        for (int mode = clean; mode <= grainLong; ++mode)
+        {
+            const auto set = [&] (Patch& patch)
+            {
+                auto& l = patch.addLayer (two);
+                l.source.choices[sampleP::stretch] = mode;
+                l.source.params[sampleP::length].value = 170.0f;
+                l.source.params[sampleP::pitch].env = { { { 0.0f, 0.3f }, { 120.0f, 0.0f } }, 0.5f, true };
+            };
+            auto live = make(), stored = make (true);
+            live->edit (set);
+            stored->edit (set);
+            play (*stored, 512, { { 0, 60, 127 } });
+            play (*stored, 96000, {});
+            stored->engine.waitUntilIdle (20000);
+            const int ready = stored->engine.stats().stored;
+            const auto x = play (*live, 60000, { { 37, 60, 127 } }, 333), y = play (*stored, 60000, { { 37, 60, 127 } }, 512);
+            expect (ready == 1 && difference (x, y) == 0.0f, juce::String (names[mode]) + ": live = stored");
+        }
+    }
+
+    void testAdsr()
+    {
+        std::cout << "ADSR" << std::endl;
+        const auto dc = makeSample (96000, [] (int, int) { return 0.5f; });
+        const auto set = [&] (Patch& patch)
+        {
+            auto& s = patch.addLayer (dc).source;
+            s.choices[sampleP::amp] = 1;
+            s.choices[sampleP::keytrack] = 0;
+            s.params[sampleP::fadeIn].value = 300.0f;   // the fades wait, unused
+            for (auto [i, v] : { std::pair { (int) sampleP::attack, 10.0f }, { sampleP::decay, 100.0f }, { sampleP::sustain, 50.0f }, { sampleP::release, 200.0f },
+                                 { sampleP::attackCurve, 0.0f }, { sampleP::decayCurve, 0.0f }, { sampleP::releaseCurve, 0.0f } })
+                s.params[(size_t) i].value = v;
+        };
+        const std::vector<Note> held { { 0, 60, 127 } }, let { { 0, 60, 127 }, { 24000, 60, 0, false } };
+        auto p = make();
+        p->edit (set);
+        const auto near = [] (float a, float b) { return std::abs (a - b) < 0.002f; };
+        const auto hold = play (*p, 96000, held);
+        expect (near (hold.getSample (0, 240), 0.25f) && near (hold.getSample (0, 480), 0.5f) && near (hold.getSample (0, 480 + 2400), 0.375f)
+                && near (hold.getSample (0, 6000), 0.25f) && near (hold.getSample (0, 90000), 0.25f), "attack, decay and sustain are what the knobs say");
+        p = make();
+        p->edit (set);
+        const auto off = play (*p, 96000, let);
+        expect (near (off.getSample (0, 23990), 0.25f) && near (off.getSample (0, 24000 + 4800), 0.125f) && off.getMagnitude (24000 + 9700, 20000) == 0.0f,
+                "letting go starts the release, 200 ms to silence");
+        const auto attackCut = [&]
+        {
+            auto q = make();
+            q->edit (set);
+            return play (*q, 9600 + 2000, { { 0, 60, 127 }, { 240, 60, 0, false } });
+        }();
+        expect (attackCut.getMagnitude (0, 11600) < 0.28f, "a key let go during the attack releases from where the level was");
+
+        {
+            auto q = make();
+            q->edit (set);
+            q->edit ([] (Patch& patch) { patch.layers[0].source.params[sampleP::delay].value = 50.0f; });
+            const auto out = play (*q, 48000, { { 0, 60, 127 }, { 1200, 60, 0, false } });
+            expect (out.getMagnitude (0, 48000) == 0.0f, "a key let go before the start delay is over plays nothing");
+        }
+
+        // The release comes before the effects: a reverb rings out.
+        auto wet = make();
+        wet->edit (set);
+        wet->edit ([] (Patch& patch) { patch.addEffect (0, 0, ModuleType::reverb).params[revP::mix].value = 50.0f; });
+        const auto room = play (*wet, 96000, { { 0, 60, 127 }, { 4800, 60, 0, false } });
+        expect (room.getMagnitude (4800 + 9700, 4800) > 1.0e-3f, "a reverb behind it rings on");
+
+        // A stored render per note length: the same samples as live. The first time a length comes up, live takes over.
+        const auto rich = [&] (Patch& patch)
+        {
+            fillRichPatch (patch);
+            for (auto& l : patch.layers)
+            {
+                l.source.choices[sampleP::amp] = 1;
+                l.source.params[sampleP::release].value = 120.0f;
+            }
+        };
+        const std::vector<Note> notes { { 100, 60, 100 }, { 5000, 60, 0, false } };
+        auto live = make(), stored = make (true);
+        live->edit (rich);
+        stored->edit (rich);
+        play (*stored, 96000, notes);
+        play (*stored, 96000, {});
+        stored->engine.waitUntilIdle (20000);
+        const auto x = play (*live, 96000, notes), y = play (*stored, 96000, notes);
+        expect (stored->engine.stats().stored >= 1 && difference (x, y) == 0.0f, "live = stored with a key that is let go");
+
+        auto other = make (true);
+        other->edit (set);
+        play (*other, 2000, held);
+        play (*other, 96000, { { 0, 60, 0, false } });
+        other->edit ([] (Patch& patch) { patch.layers[0].volume = -1.0e-6f; });
+        play (*other, 480, held);
+        for (int i = 0; i < 100; ++i)
+            play (*other, 960, {});
+        other->engine.waitUntilIdle (20000);
+        // Real time from here: the render thread needs a moment to take over.
+        Buffer heard (2, 48000);
+        for (int start = 0; start < 48000; start += 480)
+        {
+            const auto part = play (*other, 480, start == 0 ? held : start == 9600 ? std::vector<Note> { { 0, 60, 0, false } } : std::vector<Note> {});
+            for (int ch = 0; ch < 2; ++ch)
+                heard.copyFrom (ch, start, part, ch, 0, 480);
+            juce::Thread::sleep (start >= 9600 && start < 19200 ? 5 : 0);
+        }
+        float jump = 0.0f;
+        for (int i = 7000; i < 47000; ++i)
+            jump = std::max (jump, std::abs (heard.getSample (0, i) - heard.getSample (0, i - 1)));
+        expect (jump < 0.01f && heard.getMagnitude (9600 + 10500, 20000) == 0.0f, "a note length never heard before releases without a click (" + juce::String (jump, 4) + ")");
+
+        // Fades ignore the key.
+        auto fades = make();
+        fades->edit (set);
+        fades->edit ([] (Patch& patch) { patch.layers[0].source.choices[sampleP::amp] = 0; });
+        expect (near (play (*fades, 96000, let).getSample (0, 60000), 0.5f), "with Fades the key only starts the sound");
+
+        // Exports know the key as well.
+        auto x1 = make(), x2 = make();
+        x1->edit (rich);
+        x2->edit (rich);
+        x1->setNonRealtime (true);
+        expect (difference (play (*x1, 96000, notes), play (*x2, 96000, notes)) == 0.0f, "an export equals playback");
     }
 
     void testEffects()
@@ -1057,6 +1280,7 @@ namespace
         std::cout << "Stress" << std::endl;
         auto p = make (true);
         p->edit (fillRichPatch);
+        p->edit ([] (Patch& patch) { patch.layers[0].source.choices[sampleP::amp] = 1; });
         std::atomic<bool> stop { false }, ok { true };
         std::atomic<float> loudest { 0.0f };
         std::thread audio ([&]
@@ -1068,6 +1292,10 @@ namespace
                 juce::MidiBuffer midi;
                 if (r.nextInt (6) == 0)
                     midi.addEvent (juce::MidiMessage::noteOn (1, 40 + r.nextInt (40), (juce::uint8) (1 + r.nextInt (127))), r.nextInt (256));
+                if (r.nextInt (6) == 0)   // the same few again and again, so stored ones are let go too
+                    midi.addEvent (juce::MidiMessage::noteOn (1, 60 + r.nextInt (2), (juce::uint8) 100), 0);
+                if (r.nextInt (4) == 0)
+                    midi.addEvent (juce::MidiMessage::noteOff (1, 60 + r.nextInt (2)), 128);
                 p->processBlock (block, midi);
                 if (! sane (block, 1.0e9f))
                     ok = false;
@@ -1256,6 +1484,91 @@ namespace
         saveSnapshot (*editor, folder.getChildFile ("hitstack-trim.png"));
         for (int i = 0; i < 4; ++i)
             p->undo();
+
+        // The same place with an ADSR: a square for each part, and the end of the note.
+        {
+            const auto original1 = second1();
+            view.state().setChoice (original1.id, sampleP::amp, 1);
+            settle();
+            wave.fit();
+            settle();
+            const float ms1 = wave.pointPosition (1.0, 0.0f).x - wave.pointPosition (0.0, 0.0f).x;
+            pull (Handle::attack, ms1 * 40.0f, 0.0f);
+            const auto now = [&] (int i) { return second1().params[(size_t) i].value; };
+            expect (std::abs (now (sampleP::attack) - 40.0f) < 10.0f, "ADSR: the first square is the attack (" + juce::String (now (sampleP::attack), 1) + " ms)");
+            pull (Handle::decay, ms1 * -60.0f, 90.0f);
+            expect (std::abs (now (sampleP::decay) - 90.0f) < 2.0f && now (sampleP::sustain) < 75.0f && now (sampleP::sustain) > 20.0f,
+                    "the one over the waveform is decay and sustain (" + juce::String (now (sampleP::decay), 1) + " ms, " + juce::String (now (sampleP::sustain), 0) + " %)");
+            pull (Handle::gate, ms1 * -50.0f, 0.0f);
+            expect (std::abs (p->gateMs.load() - 200.0f) < 2.0f, "the flag is the end of the note (" + juce::String (p->gateMs.load(), 1) + " ms)");
+            pull (Handle::release, ms1 * 30.0f, 0.0f);
+            expect (std::abs (now (sampleP::release) - 110.0f) < 10.0f, "the last square is the release (" + juce::String (now (sampleP::release), 1) + " ms)");
+            pull (Handle::decay, 0.0f, 40.0f, juce::ModifierKeys::rightButtonModifier);
+            expect (now (sampleP::decayCurve) > 0.6f, "right-dragging one bends its part");
+            const double end = p->gateMs.load() + now (sampleP::release);
+            expect (view.state().audibleMs < end + 3.0, "the picture ends with the release (" + juce::String (view.state().audibleMs, 1) + " of " + juce::String (end, 1) + " ms)");
+            expect (second1().params[sampleP::fadeIn].value == original1.params[sampleP::fadeIn].value, "the fades are kept for later");
+            saveSnapshot (*editor, folder.getChildFile ("hitstack-adsr.png"));
+
+            // Length: turning it on Tape picks a mode that has one.
+            view.state().change ({ original1.id, sampleP::length }, [] (Param& q) { q.value = 200.0f; });
+            settle();
+            expect (second1().choices[sampleP::stretch] == 1, "turning Length switches Tape to Clean");
+            view.state().setChoice (original1.id, sampleP::amp, 0);
+            settle();
+            wave.fit();
+            settle();
+            const float shown = (wave.handlePosition (Handle::end).x - wave.handlePosition (Handle::start).x) / (wave.pointPosition (1.0, 0.0f).x - wave.pointPosition (0.0, 0.0f).x);
+            const auto& file = *p->getPatch()->layers[1].sample;
+            expect (std::abs (shown - 2000.0 * file.length() / file.sampleRate) < 12.0, "and the end bracket sits where the stretched sound ends (" + juce::String (shown, 0) + " ms)");
+            saveSnapshot (*editor, folder.getChildFile ("hitstack-stretch.png"));
+
+            p->edit ([&] (Patch& q) { q.layers[1].source = original1; });
+            p->gateMs = 250.0f;
+            settle();
+        }
+
+        // The WAV to drag out is what Play plays, to the bit.
+        {
+            auto& out = view.wavButton();
+            juce::StringArray dragged;
+            out.dragFile = [&] (const juce::File& f) { dragged.add (f.getFullPathName()); };
+            p->apvts.getParameter ("out")->setValueNotifyingHost (p->apvts.getParameter ("out")->convertTo0to1 (-3.0f));
+            out.mouseDown (mouse (out, {}, {}));
+            out.mouseUp (mouse (out, {}, {}));
+            expect (dragged.isEmpty(), "a click on Drag WAV writes nothing");
+            const auto file = out.makeFile ({});
+            juce::WavAudioFormat wav;
+            std::unique_ptr<juce::AudioFormatReader> reader (wav.createReaderFor (file.createInputStream().release(), true));
+            bool same = reader != nullptr && reader->usesFloatingPointData && reader->sampleRate == sr;
+            if (same)
+            {
+                Buffer content (2, (int) reader->lengthInSamples);
+                reader->read (&content, 0, content.getNumSamples(), 0, true, true);
+                auto player = make();
+                juce::MemoryBlock state;
+                p->getStateInformation (state);
+                player->setStateInformation (state.getData(), (int) state.getSize());
+                player->audition();
+                const auto heard = play (*player, content.getNumSamples() + 4800, {});
+                float most = 0.0f;
+                for (int ch = 0; ch < 2; ++ch)
+                    for (int i = 0; i < heard.getNumSamples(); ++i)
+                        most = std::max (most, std::abs (heard.getSample (ch, i) - (i < content.getNumSamples() ? content.getSample (ch, i) : 0.0f)));
+                same = content.getNumSamples() > 1000 && most < 2.0e-5f;
+                expect (same, "the WAV is the sound of the Play button (" + file.getFileName() + ", " + juce::String (content.getNumSamples()) + " samples, off by " + juce::String (juce::Decibels::gainToDecibels (most, -200.0f), 0) + " dB)");
+            }
+            else
+                expect (false, "the WAV can be read");
+            expect (out.makeFile ({}) == file, "dragging it again gives the same file");
+            p->edit ([] (Patch& q) { q.layers[0].volume = -2.0f; });
+            const auto second = out.makeFile ({});
+            expect (second != file && second.existsAsFile() && file.existsAsFile(), "a changed sound gets a new one, the old one stays");
+            file.deleteFile();
+            second.deleteFile();
+            p->undo();
+            p->apvts.getParameter ("out")->setValueNotifyingHost (p->apvts.getParameter ("out")->convertTo0to1 (0.0f));
+        }
         view.state().selectLayer (0);
         settle();
 
@@ -1583,6 +1896,19 @@ namespace
             p->edit ([=] (Patch& patch) { patch.addLayer (kick()); patch.addEffect (0, 0, ModuleType::allpass).params[apP::stages].value = stages; });
             measure (*p, stages > 100.0f ? "Allpass, 128 stages       " : "Allpass, 30 stages        ", 1);
         }
+        const char* modes[] { "Tape, +5 st               ", "Clean, 150 %, +5 st       ", "Smooth, 150 %, +5 st      ", "Grains short, 150 %, +5 st", "Grains long, 150 %, +5 st " };
+        for (int mode = 0; mode < 5; ++mode)
+        {
+            auto p = make (false);
+            p->edit ([=] (Patch& patch)
+            {
+                auto& s = patch.addLayer (noise (48000)).source;
+                s.choices[sampleP::stretch] = mode;
+                s.params[sampleP::length].value = 150.0f;
+                s.params[sampleP::pitch].value = 5.0f;
+            });
+            measure (*p, modes[mode], 1);
+        }
         for (auto t : { ModuleType::ringMod, ModuleType::erode })
         {
             auto p = make (false);
@@ -1662,6 +1988,8 @@ int main (int argc, char* argv[])
     testPlayback();
     testEnvelopes();
     testSamplePart();
+    testStretch();
+    testAdsr();
     testEffects();
     testCreative();
     testMovingMacros();
