@@ -30,7 +30,7 @@ namespace hs::ui
         measureSpeed();
         setTooltip (isEq() ? "Drag a point: frequency and gain (Shift: whole dB). Mouse wheel: width of the middle one. Right-click or double-click: back to 0 dB"
                     : drawn() != nullptr ? "Click: add a point. Drag: move it. Right-click: remove it. Right-drag: select several to move together"
-                                       : "Click: add a point. Drag: move it (Shift snaps). Right-click: remove it. Right-drag: select several to move together. "
+                                       : "Click: add a point. Drag: move it (sticks to the knob's own value, Alt: freely, Shift: whole steps). Right-click: remove it. Right-drag: select several to move together. "
                                          "Alt-drag: bend the line. Ctrl-drag: start delay. Middle-drag: move the view");
         // A selection belongs to the points it was made on.
         if (! (chosenOf == ui.selected) || chosenDrawing != ui.drawing || chosen.size() != pointValues().size())
@@ -201,10 +201,12 @@ namespace hs::ui
         return 5000.0;
     }
 
-    float WaveEditor::snapped (float offset, bool on) const
+    float WaveEditor::snapped (float offset, const juce::ModifierKeys& mods) const
     {
-        if (! on)
+        if (mods.isAltDown())
             return offset;
+        if (! mods.isShiftDown())
+            return std::abs (yOf (offset) - yOf (0.0f)) < 7.0f ? 0.0f : offset;
         const auto& d = *def();
         const float range = param()->env.points.empty() ? d.defaultRange() : param()->env.range;
         if (d.unit == Unit::semitones || d.unit == Unit::dB)
@@ -585,7 +587,9 @@ namespace hs::ui
         middle.startNewSubPath (r.getX(), yOf (0.0f));
         middle.lineTo (r.getRight(), yOf (0.0f));
         juce::PathStrokeType (1.2f).createDashedStroke (dashed, middle, dashes, 2);
-        g.setColour (colours::edit.withAlpha (empty ? 0.7f : 0.4f));
+        const bool atZero = (drag == Drag::point || drag == Drag::group) && dragIndex >= 0 && dragIndex < (int) env.points.size()
+                         && std::abs (env.points[(size_t) dragIndex].offset) < 1.0e-6f;
+        g.setColour (colours::edit.withAlpha (atZero ? 1.0f : empty ? 0.7f : 0.4f));   // lights up when a point sits on it
         g.fillPath (dashed);
         if (empty)
         {
@@ -974,7 +978,7 @@ namespace hs::ui
         {
             dx = (float) (msAt (e.position.x) - msAt (e.position.x - (float) e.getDistanceFromDragStartX()));
             const float to = grabbed.y + offsetAt (yOf (0.0f) + (float) e.getDistanceFromDragStartY());
-            dy = snapped (juce::jlimit (-1.0f, 1.0f, to), e.mods.isShiftDown()) - grabbed.y;
+            dy = snapped (juce::jlimit (-1.0f, 1.0f, to), e.mods) - grabbed.y;
         }
 
         float left = -unbounded, right = unbounded, down = -unbounded, up = unbounded;
@@ -1165,7 +1169,7 @@ namespace hs::ui
         }
 
         const float ms = (float) std::max (0.0, msAt (e.position.x) - delayMs);
-        if (e.mods.isAltDown())
+        if (e.mods.isAltDown() && hit < 0)
         {
             for (int i = 0; i + 1 < (int) p->env.points.size(); ++i)
                 if (ms >= p->env.points[(size_t) i].ms && ms < p->env.points[(size_t) i + 1].ms)
@@ -1187,7 +1191,7 @@ namespace hs::ui
             return;
         }
 
-        const float offset = snapped (offsetAt (e.position.y), e.mods.isShiftDown());
+        const float offset = snapped (offsetAt (e.position.y), e.mods);
         const float end = (float) std::max (contentMs() - delayMs, (double) ms + 1.0);
         ui.change (ui.selected, [&] (Param& q)
         {
@@ -1340,7 +1344,7 @@ namespace hs::ui
         }
         else
         {
-            const float offset = snapped (offsetAt (e.position.y), e.mods.isShiftDown());
+            const float offset = snapped (offsetAt (e.position.y), e.mods);
             float at = (float) std::max (0.0, ms);
             const auto& points = p->env.points;
             if (dragIndex > 0)

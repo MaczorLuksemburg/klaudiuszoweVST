@@ -5,6 +5,7 @@
 #include "../Source/EffectMenu.h"
 #include "../Source/PluginProcessor.h"
 
+#include <set>
 #include <iostream>
 #include <thread>
 
@@ -601,6 +602,51 @@ namespace
         for (int i = 7000; i < 47000; ++i)
             jump = std::max (jump, std::abs (heard.getSample (0, i) - heard.getSample (0, i - 1)));
         expect (jump < 0.01f && heard.getMagnitude (9600 + 10500, 20000) == 0.0f, "a note length never heard before releases without a click (" + juce::String (jump, 4) + ")");
+
+        // A chord while a knob is being turned: every note of it sounds, held to the end, and lets go with the knob's
+        // latest release.
+        {
+            auto q = make (true);
+            q->edit ([&] (Patch& patch)
+            {
+                set (patch);
+                patch.layers[0].sample = sine (440.0, 192000);
+                patch.layers[0].source.choices[sampleP::keytrack] = 1;
+                patch.layers[0].source.params[sampleP::sustain].value = 100.0f;
+            });
+            for (int i = 0; i < 12; ++i)
+            {
+                q->edit ([i] (Patch& patch) { patch.layers[0].source.params[sampleP::release].value = 300.0f + (float) i; }, "knob");
+                play (*q, 480, {});
+            }
+            std::vector<Note> chord, up;
+            const int keys[] { 48, 52, 55, 60, 64, 67 };
+            for (int k : keys)
+            {
+                chord.push_back ({ 0, k, 127 });
+                up.push_back ({ 0, k, 0, false });
+            }
+            play (*q, 480, chord);
+            for (int i = 0; i < 12; ++i)
+            {
+                q->edit ([i] (Patch& patch) { patch.layers[0].source.params[sampleP::release].value = 400.0f + 50.0f * (float) i; }, "knob");
+                play (*q, 480, {});
+            }
+            const auto sound = play (*q, 9600, {});
+            int sounding = 0;
+            for (int k : keys)
+            {
+                std::complex<double> sum = 0.0;
+                const double hz = 440.0 * std::exp2 ((k - 60) / 12.0);
+                for (int i = 0; i < 9600; ++i)
+                    sum += (double) sound.getSample (0, i) * std::polar (0.5 - 0.5 * std::cos (juce::MathConstants<double>::twoPi * i / 9600.0), -juce::MathConstants<double>::twoPi * hz * i / sr);
+                sounding += std::abs (sum) * 4.0 / 9600.0 > 0.3 ? 1 : 0;
+            }
+            const auto tail = play (*q, 72000, up);
+            expect (sounding == 6, "a chord while a knob turns: all of its notes sound (" + juce::String (sounding) + " of 6)");
+            expect (tail.getMagnitude (36000, 4800) > 0.001f && tail.getMagnitude (48000, 24000) == 0.0f, "and they let go with the release the knob has by then ("
+                    + juce::String (lengthOf (tail) / 48.0, 0) + " of 950 ms)");
+        }
 
         // Fades ignore the key.
         auto fades = make();
@@ -1441,6 +1487,55 @@ namespace
         expect (wave.deleteSelected() && drive().env.points.size() == 2 && ! wave.deleteSelected(), "Delete removes the selected ones");
         view.state().change ({ layer().effects[0].id, distP::drive }, [&] (Param& q) { q.env = original; });
         settle();
+
+        // The knob's own value pulls points in, Alt lets them go anywhere.
+        {
+            const int left = juce::ModifierKeys::leftButtonModifier, alt = left | juce::ModifierKeys::altModifier;
+            view.state().change ({ layer().effects[0].id, distP::drive }, [] (Param& q) { q.env.points = { { 0.0f, 0.4f }, { 100.0f, 0.6f }, { 300.0f, 0.2f } }; });
+            settle();
+            const auto close = wave.pointPosition (200.0, 0.0f) - juce::Point<float> (0.0f, 5.0f);
+            gesture (wave.pointPosition (300.0, 0.2f), close, left);
+            expect (drive().env.points[2].offset == 0.0f, "a point near the middle line sticks to it");
+            gesture (wave.pointPosition (200.0, 0.0f), close, alt);
+            expect (drive().env.points.size() == 3 && drive().env.points[2].offset > 0.01f && drive().env.points[2].offset < 0.1f, "with Alt it doesn't");
+            gesture (wave.pointPosition (50.0, 0.8f), wave.pointPosition (50.0, 0.6f), alt);
+            expect (drive().env.points.size() == 3 && drive().env.points[0].curve != 0.0f, "Alt on the line still bends it");
+            view.state().change ({ layer().effects[0].id, distP::drive }, [&] (Param& q) { q.env = original; });
+            settle();
+        }
+
+        // Ctrl on a knob: whole semitones.
+        {
+            const hs::ui::ParamRef pitchRef { layer().source.id, sampleP::pitch };
+            const auto pitchNow = [&] { return layer().source.params[sampleP::pitch].value; };
+            const auto pitchBefore = layer().source.params[sampleP::pitch];
+            view.state().change (pitchRef, [] (Param& q) { q.value = 0.37f; });
+            hs::ui::KnobControl knob (view.state(), pitchRef, defOf (ModuleType::sample).params[sampleP::pitch]);
+            knob.setSize (50, 80);
+            const int ctrl = juce::ModifierKeys::leftButtonModifier | juce::ModifierKeys::commandModifier | juce::ModifierKeys::ctrlModifier;
+            const juce::Point<float> middle { 25.0f, 40.0f };
+            knob.refresh (layer().source.params[sampleP::pitch]);
+            knob.mouseDown (mouse (knob, middle, middle, ctrl));
+            std::set<float> values;
+            for (int i = 1; i <= 40; ++i)
+            {
+                knob.mouseDrag (mouse (knob, middle - juce::Point<float> (0.0f, (float) i), middle, ctrl));
+                knob.refresh (layer().source.params[sampleP::pitch]);
+                values.insert (pitchNow());
+            }
+            knob.mouseUp (mouse (knob, middle, middle, ctrl));
+            expect (pitchNow() == 5.0f && std::all_of (values.begin(), values.end(), [] (float v) { return v == std::round (v) || v == 0.37f; }),
+                    "Ctrl-dragging Pitch goes through whole semitones, 8 pixels each (" + juce::String (pitchNow(), 2) + ")");
+            view.state().change (pitchRef, [] (Param& q) { q.value = 1.5f; });
+            for (int i = 0; i < 2; ++i)
+            {
+                knob.refresh (layer().source.params[sampleP::pitch]);
+                knob.mouseWheelMove (mouse (knob, middle, middle, juce::ModifierKeys::commandModifier | juce::ModifierKeys::ctrlModifier), { 0.0f, 0.25f, false, false, false });
+            }
+            expect (pitchNow() == 3.0f, "Ctrl and the wheel: one semitone a notch, from the next whole one (" + juce::String (pitchNow(), 2) + ")");
+            view.state().change (pitchRef, [&] (Param& q) { q = pitchBefore; });
+            settle();
+        }
 
         const auto zoomAt = wave.pointPosition (100.0, 0.0f);
         juce::MouseWheelDetails wheel { 0.0f, 1.0f, false, false, false };

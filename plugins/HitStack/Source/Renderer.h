@@ -113,6 +113,7 @@ namespace hs
         bool ended() const { return done; }
         void moveTo (const SourceValues&);
         void letGo (juce::int64 time);   // the key: a layer with an ADSR goes into its release, or never starts
+        void takeRelease (const Patch&);   // of the same layer in a newer patch
         void collect (Traces* t) { traces = t; }
 
     private:
@@ -135,6 +136,7 @@ namespace hs
         float fadeIn = 0.0f, fadeOut = 0.0f, fadeInCurve = 0.0f, fadeOutCurve = 0.0f;
         // Level: the fades, or an ADSR that follows the key.
         bool usesKey = false;
+        SourceValues hitSources {};
         Adsr adsr;                                // in samples
         juce::int64 releasedAt = -1;
         float releasedFrom = 0.0f;
@@ -158,6 +160,7 @@ namespace hs
         void start (const HitInput&);
         void moveTo (const SourceValues&);   // macros turned while the hit sounds; such a hit can't be stored
         void render (float* left, float* right, int count);   // overwrites
+        void takeRelease (const Patch& newer) { for (auto& l : layers) l->takeRelease (newer); }
         int letGo();   // the key, now. Returns the gate that gives the same sound from the start, to the bit
         // Gates count blocks as they are worked out, which is `ahead()` samples before they are heard.
         int ahead() const { return latency; }

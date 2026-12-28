@@ -83,7 +83,7 @@ namespace hs::ui
         void limitView();
         double contentMs() const;
         double gridStep() const;
-        float snapped (float offset, bool on) const;
+        float snapped (float offset, const juce::ModifierKeys&) const;   // Shift: whole units. Near the knob's own value: that. Alt: free
 
         // The file and the sound you hear run at different speeds when the pitch changes. "Travelled" is how much of
         // the file (in its own ms) has been played at a moment of the sound.

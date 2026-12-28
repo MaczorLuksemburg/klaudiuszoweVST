@@ -123,7 +123,8 @@ namespace hs::ui
         const ParamDef& def;
         Param param;
         bool dragging = false;
-        float dragNorm = 0.0f;
+        bool hasSteps() const { return def.unit == Unit::semitones || def.unit == Unit::dB; }   // Ctrl: whole ones
+        float dragNorm = 0.0f, wheelRest = 0.0f;
         juce::Point<float> lastDrag;
         std::unique_ptr<juce::TextEditor> editor;
     };

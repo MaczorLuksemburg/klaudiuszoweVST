@@ -213,7 +213,8 @@ namespace hs::ui
     //==============================================================================
     ParamControl::ParamControl (UiState& s, ParamRef r, const ParamDef& d) : ui (s), ref (r), def (d)
     {
-        setTooltip (juce::String (def.tip) + (def.envelope ? "\nClick to edit its envelope. Double-click resets, Shift is finer, right-click for more"
+        const juce::String steps = def.unit == Unit::semitones ? "\nCtrl (drag or wheel): whole semitones" : def.unit == Unit::dB ? "\nCtrl (drag or wheel): whole dB" : "";
+        setTooltip (juce::String (def.tip) + steps + (def.envelope ? "\nClick to edit its envelope. Double-click resets, Shift is finer, right-click for more"
                                                            : "\nDouble-click resets, Shift is finer, right-click for more"));
     }
 
@@ -261,10 +262,18 @@ namespace hs::ui
             return;
         const auto moved = e.position - lastDrag;
         lastDrag = e.position;
+        const auto gesture = "value" + juce::String (ref.module) + "." + juce::String (ref.param);
+        if (e.mods.isCommandDown() && hasSteps())
+        {
+            // Eight pixels a step; the hand's exact place is kept, so slow drags get there too.
+            dragNorm = def.toNorm (juce::jlimit (def.min, def.max, def.fromNorm (dragNorm) + (moved.x - moved.y) / 8.0f));
+            if (const float whole = juce::jlimit (std::ceil (def.min), std::floor (def.max), std::round (def.fromNorm (dragNorm))); whole != param.value)
+                setValue (whole, gesture);
+            return;
+        }
         dragNorm = juce::jlimit (0.0f, 1.0f, dragNorm + (moved.x - moved.y) / (e.mods.isShiftDown() ? 1600.0f : 200.0f));
         if (moved.x != 0.0f || moved.y != 0.0f)
-            setValue (std::abs (dragNorm - def.toNorm (def.def)) < 1.0e-6f ? def.def : def.fromNorm (dragNorm),
-                      "value" + juce::String (ref.module) + "." + juce::String (ref.param));
+            setValue (std::abs (dragNorm - def.toNorm (def.def)) < 1.0e-6f ? def.def : def.fromNorm (dragNorm), gesture);
     }
 
     void ParamControl::mouseUp (const juce::MouseEvent&)
@@ -283,6 +292,18 @@ namespace hs::ui
 
     void ParamControl::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w)
     {
+        if (e.mods.isCommandDown() && hasSteps())
+        {
+            // One step a notch; touchpads send many small moves instead, which add up.
+            const float d = w.isReversed ? -w.deltaY : w.deltaY;
+            wheelRest = d * wheelRest < 0.0f ? d : wheelRest + d;
+            if (std::abs (wheelRest) < 0.15f)
+                return;
+            const float now = param.value, whole = wheelRest > 0.0f ? std::floor (now + 1.001f) : std::ceil (now - 1.001f);
+            wheelRest = 0.0f;
+            setValue (juce::jlimit (def.min, def.max, whole), "wheel" + juce::String (ref.module) + "." + juce::String (ref.param));
+            return;
+        }
         const float step = (w.isReversed ? -w.deltaY : w.deltaY) * (e.mods.isShiftDown() ? 0.02f : 0.12f);
         setValue (def.fromNorm (def.toNorm (param.value) + step), "wheel" + juce::String (ref.module) + "." + juce::String (ref.param));
     }

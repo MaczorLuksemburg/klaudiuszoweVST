@@ -145,7 +145,8 @@ namespace hs
             std::array<std::unique_ptr<HitRenderer>, liveRenderers> renderers;
             std::atomic<int> ready { 0 };              // how many renderers there are; a patch that stays gets the rest later
             std::array<bool, liveRenderers> busy {};   // audio thread only
-            void addRenderer (double sampleRate);
+            void addRenderer();
+            double rate = 0.0;
             std::atomic<int> users { 1 };              // voices, plus one while it is pending or active
         };
 
@@ -227,6 +228,9 @@ namespace hs
         // Audio thread.
         std::array<Voice, numVoices> voices;
         Compiled* active = nullptr;
+        // The patches before it. While a knob turns each one has only a few renderers, so the other notes of a chord
+        // play one from a moment ago.
+        std::array<Compiled*, 5> earlier {};
         juce::uint32 ageCounter = 0;
         std::array<float, 512> tempL {}, tempR {};
         std::array<float, 64> tailL {}, tailR {};      // the last bit of a voice that had to give up its renderer

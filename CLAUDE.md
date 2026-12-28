@@ -316,7 +316,9 @@ AI-made VST plugins for testing and fun.
     live and stored stay identical. A long tail costs only the block that makes it.
   - `Engine::limitLoad`: when live playback takes over half of real time, the quietest live voices (old tails) fade out;
     never the newest, never in an export. Tests switch it off (`setLoadLimit (0)`).
-  - While a knob turns a patch gets 2 live renderers instead of 8; the rest is added when it rests.
+  - While a knob turns a patch gets 2 live renderers instead of 8; the rest is added when it rests. The other notes of a chord
+    play one of the last five patches meanwhile (`Engine::earlier`): with 2 alone chords lost notes. A key held through an
+    edit lets go with the release the knob shows by then (`takeRelease`).
   - The picture: the part on screen is rendered and shown first with the old tail behind it (`Preview::complete`), the
     rest follows unless something newer was asked for.
   - Patches reach the audio thread through one atomic pointer (`pending`), no lock: a low-priority thread stopped by the
@@ -359,7 +361,9 @@ AI-made VST plugins for testing and fun.
   opened by "Draw..." in the block's menu; reuse that for any control that needs a curve. The EQ's Draw button opens its
   response there with three points to drag (frequency and gain, wheel = Q); it only moves the same knobs.
 - Waveform mouse: left click/drag = points, right click removes, right-drag frames a selection that then moves as a group
-  (also on drawn curves; Delete removes it), middle-drag pans, wheel zooms, Ctrl-drag = start delay, Alt-drag bends.
+  (also on drawn curves; Delete removes it), middle-drag pans, wheel zooms, Ctrl-drag = start delay, Alt-drag bends
+  the line. Points stick to the knob's own value (7 px); Alt on a point moves it freely, Shift in whole units. On knobs Shift is
+  finer, Ctrl goes in whole semitones or dB (also with the wheel).
 - `HitStack_Tests --window <seconds>` opens the real editor with sound running and prints every patch change: drive it with
   xdotool (needs Xvfb and a window manager such as openbox) to test what synthetic mouse events miss. That is how dropping
   modulation tiles was found to work for Macro 1 only.

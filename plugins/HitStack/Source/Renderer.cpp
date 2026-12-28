@@ -1096,6 +1096,7 @@ namespace hs
                  std::max (1.0f, fixed (sampleP::release)) * perMs,   // never a click
                  fixed (sampleP::attackCurve), fixed (sampleP::decayCurve), fixed (sampleP::releaseCurve) };
         releasedAt = -1;
+        hitSources = hit.sources;
 
         // At its own pitch and length a sample needs no stretching, unless something could still move it.
         const auto fixedForGood = [&] (const ParamPlayer& p, int i)
@@ -1137,6 +1138,21 @@ namespace hs
         length.moveTo (sources);
         for (auto& e : effects)
             e->moveTo (sources);
+    }
+
+    void LayerRenderer::takeRelease (const Patch& newer)
+    {
+        for (auto& l : newer.layers)
+            if (l.source.id == layer.source.id && l.source.choices[sampleP::amp] == 1)
+            {
+                const auto value = [&] (int i)
+                {
+                    const auto& d = defOf (ModuleType::sample).params[(size_t) i];
+                    return d.fromNorm (modulatedNorm (d, l.source.params[(size_t) i], hitSources));
+                };
+                adsr.release = std::max (1.0f, value (sampleP::release)) * 0.001f * (float) sampleRate;
+                adsr.releaseCurve = value (sampleP::releaseCurve);
+            }
     }
 
     void LayerRenderer::letGo (int64 time)

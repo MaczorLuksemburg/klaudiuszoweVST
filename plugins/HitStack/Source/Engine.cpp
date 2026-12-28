@@ -176,7 +176,7 @@ namespace hs
             setPatch (patch);   // a new revision: renders at the old rate are dropped
     }
 
-    void Engine::Compiled::addRenderer (double rate)
+    void Engine::Compiled::addRenderer()
     {
         const int i = ready.load();
         renderers[(size_t) i] = std::make_unique<HitRenderer> (*patch, rate);
@@ -192,12 +192,13 @@ namespace hs
             rate = sampleRate;
         }
         next->patch = patch;
+        next->rate = rate;
         next->usage = PatchUsage::of (*patch);
         // While a knob is being turned the next patch is only a moment away, and one note at most will play this one.
         const auto now = juce::Time::getMillisecondCounter();
         const bool turning = now - lastPatch < restMs && backgroundOn.load();
         for (int i = 0; i < (turning ? 2 : liveRenderers); ++i)
-            next->addRenderer (rate);
+            next->addRenderer();
 
         const std::lock_guard lock (jobs);
         const auto revision = latestRevision.load() + 1;
@@ -523,7 +524,7 @@ namespace hs
         if (rested && ! compiledPatches.empty())
             if (auto& c = *compiledPatches.back(); c.revision == latestRevision.load() && c.ready.load() < liveRenderers)
             {
-                c.addRenderer (sampleRate);
+                c.addRenderer();
                 return true;
             }
 
@@ -563,10 +564,17 @@ namespace hs
     {
         if (auto* next = pending.exchange (nullptr))
         {
-            if (active != nullptr)
-                --active->users;
+            if (earlier.back() != nullptr)
+                --earlier.back()->users;
+            std::move_backward (earlier.begin(), earlier.end() - 1, earlier.end());
+            earlier.front() = active;   // with its user
             active = next;
         }
+        // Not needed once the knob rests and this patch has all of its own, or when the sample rate has changed.
+        const bool complete = active != nullptr && active->ready.load() >= liveRenderers;
+        for (auto& e : earlier)
+            if (e != nullptr && (complete || std::abs (e->rate - active->rate) > 1.0e-6))
+                --std::exchange (e, nullptr)->users;
     }
 
     void Engine::leave (Handover& h)
@@ -619,8 +627,9 @@ namespace hs
         played.bpm = (float) bpm;
         for (size_t i = 0; i < numMacros; ++i)
             played.macros[i] = (juce::uint8) juce::roundToInt (juce::jlimit (0.0f, 1.0f, settings.macros[i]) * 255.0f);
-        const auto key = active->usage.reduce (played, active->revision, active->patch->rootNote);
-        const auto input = key.input (active->patch->rootNote);
+        auto* from = active;   // the patch this note plays
+        auto key = from->usage.reduce (played, from->revision, from->patch->rootNote);
+        auto input = key.input (from->patch->rootNote);
 
         Voice* voice = nullptr;
         for (auto& v : voices)
@@ -670,10 +679,21 @@ namespace hs
         }
         else if (! ready)
         {
-            int free = -1;
-            for (int i = 0; i < active->ready.load(); ++i)
-                if (! active->busy[(size_t) i])
-                    free = i;
+            const auto idle = [] (const Compiled& c)
+            {
+                for (int i = c.ready.load(); --i >= 0;)
+                    if (! c.busy[(size_t) i])
+                        return i;
+                return -1;
+            };
+            int free = idle (*active);
+            for (auto* e : earlier)
+                if (free < 0 && e != nullptr && (free = idle (*e)) >= 0)
+                {
+                    from = e;
+                    key = from->usage.reduce (played, from->revision, from->patch->rootNote);
+                    input = key.input (from->patch->rootNote);
+                }
             if (free < 0)
             {
                 // The oldest live voice of this patch gives its renderer up, with a very short fade.
@@ -694,11 +714,11 @@ namespace hs
                 }
                 release (*oldest);
             }
-            active->busy[(size_t) free] = true;
-            ++active->users;
-            voice->compiled = active;
+            from->busy[(size_t) free] = true;
+            ++from->users;
+            voice->compiled = from;
             voice->renderer = free;
-            active->renderers[(size_t) free]->start (input);
+            from->renderers[(size_t) free]->start (input);
         }
 
         voice->active = voice->held = true;
@@ -706,9 +726,9 @@ namespace hs
         voice->key = key;
         voice->played = played;
         voice->sources = input.sources;
-        voice->uses = active->usage.macros;
-        voice->gated = active->usage.gate;
-        voice->releaseMs = std::max (5.0f, active->usage.releaseMs);
+        voice->uses = from->usage.macros;
+        voice->gated = from->usage.gate;
+        voice->releaseMs = std::max (5.0f, from->usage.releaseMs);
         voice->gain = 1.0f - settings.velocityToLevel * (1.0f - (float) velocity / 127.0f);
         voice->age = ++ageCounter;
         if (! onTheMove)
@@ -859,8 +879,17 @@ namespace hs
         v.held = false;
         if (! v.gated || v.key.gate >= 0)
             return;
+        // Held while the patch was edited: the release is the one the knob shows now.
+        const bool edited = active != nullptr && v.key.revision != active->revision && active->usage.gate;
+        if (edited)
+            v.releaseMs = std::max (5.0f, active->usage.releaseMs);
         if (auto* renderer = v.live())
         {
+            if (edited)
+            {
+                renderer->takeRelease (*active->patch);
+                v.moved = true;   // no longer what its key says
+            }
             v.key.gate = v.played.gate = renderer->letGo();
             if (! v.moved)
                 ask (v);
