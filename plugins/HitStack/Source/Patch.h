@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Chaos.h"
+#include "Waves.h"
 
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_data_structures/juce_data_structures.h>
@@ -23,7 +24,7 @@ namespace hs
 {
     constexpr int maxLayers  = 8;
     constexpr int maxModules = 24;   // effects per layer
-    constexpr int maxParams  = 17;
+    constexpr int maxParams  = 18;
     constexpr int numMacros  = 4;
 
     // Modulation sources, read once per hit. Macros and velocity run 0..1, key (two octaves around the root) and chaos -1..1.
@@ -88,7 +89,7 @@ namespace hs
 
     // Parameter and choice positions inside each module.
     namespace sampleP { enum { pitch, gain, delay, start, end, fadeIn, fadeOut, fadeInCurve, fadeOutCurve,
-                                     length, attack, decay, sustain, release, attackCurve, decayCurve, releaseCurve };
+                                     length, attack, decay, sustain, release, attackCurve, decayCurve, releaseCurve, phase };
                               enum { reverse, keytrack, sync, amp, stretch }; }
     namespace ctrlP   { enum { volume, pan, width };                              enum { polarity }; }
     namespace distP   { enum { drive, bias, lowKeep, tone, out, mix };            enum { mode }; }
@@ -187,6 +188,9 @@ namespace hs
         juce::String name, path;
         juce::MemoryBlock fileBytes;          // the original file, saved inside the project when it is small enough
         int length() const { return audio.getNumSamples(); }
+        Wave wave = Wave::none;               // generated: `audio` is only for the eye, the renderer works the wave out itself
+        double frequency = 0.0;               // of that wave at the root note
+        double lengthMs() const { return length() * 1000.0 / sampleRate; }
         std::vector<int> onsets;              // where sounds start in it, for stretching
         Peaks peaks;
         void analyse();                       // both of these
@@ -203,6 +207,7 @@ namespace hs
         static std::shared_ptr<const SampleData> fromFile (const juce::File&, juce::String& error);
         static std::shared_ptr<const SampleData> fromMemory (const juce::MemoryBlock&, const juce::String& name,
                                                              const juce::String& path);
+        static std::shared_ptr<const SampleData> generate (Wave, double ms, int rootNote);
 
     private:
         juce::AudioBuffer<float> once;
@@ -233,6 +238,10 @@ namespace hs
 
         Patch();
         Layer& addLayer (SamplePtr);
+        // A generated wave, in a new layer (-1) or instead of what a layer plays. It gets as long as the longest of the others.
+        Layer& addWave (Wave, int layer = -1);
+        double longestMs (int except = -1) const;                  // of all layers, trimmed and stretched as they are; 0 = there are none
+        void setRoot (int note);                                   // waves stay in tune with their key
         Module& addEffect (int layer, int position, ModuleType);   // layer -1 = the sum
         std::vector<Module>& effectsOf (int layer);
         const std::vector<Module>& effectsOf (int layer) const;

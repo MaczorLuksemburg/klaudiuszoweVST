@@ -77,6 +77,7 @@ namespace hs::ui
         juce::String nameOf (int source) const;
         void loadFiles (const juce::StringArray&, int layer);   // -1 = new layers
         void chooseFile (int layer);
+        void addWave (Wave, int layer);                         // -1 = a new layer
         double layerDelayMs() const;
 
         static bool isAudioFile (const juce::String& path);
@@ -236,7 +237,7 @@ namespace hs::ui
         Kind kind = Kind::empty;
         bool dropping = false;
         SamplePtr sample;
-        std::vector<float> peaks;
+        std::vector<float> peaks;              // of a file
         juce::String name;
         AmountBar level;
         juce::TextButton mute { "M" }, solo { "S" }, remove { "x" };

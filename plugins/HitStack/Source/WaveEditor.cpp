@@ -126,8 +126,8 @@ namespace hs::ui
         if (l == nullptr || l->sample == nullptr)
             return;
 
-        // With Tape the pitch sets the speed, otherwise Length does.
-        const bool tape = l->source.choices[sampleP::stretch] == 0;
+        // With Tape the pitch sets the speed, otherwise Length does, as it does for waves.
+        const bool tape = l->sample->wave == Wave::none && l->source.choices[sampleP::stretch] == 0;
         const auto& d = defOf (ModuleType::sample).params[tape ? sampleP::pitch : sampleP::length];
         const auto& p = l->source.params[tape ? sampleP::pitch : sampleP::length];
         const float base = modulatedNorm (d, p, ui.processor.viewHit().input (*patch).sources);
@@ -336,7 +336,8 @@ namespace hs::ui
                 g.fillRect (xOf (t), r.getY(), 1.0f, r.getHeight());
 
             const auto* l = layer();
-            if (l != nullptr && l->sample != nullptr && view != 2)
+            // Behind the sound of a wave the wave itself says nothing: it only shows when asked for.
+            if (l != nullptr && l->sample != nullptr && (view == 1 || (view == 0 && l->sample->wave == Wave::none)))
             {
                 const auto& s = *l->sample;
                 drawWave (g, s.audio.getReadPointer (0), s.audio.getReadPointer (1), s.peaks, s.length(), s.sampleRate * 0.001, delayMs - trimmedBefore(),

@@ -3,16 +3,19 @@
 
 namespace hs::ui
 {
-    ModuleBlock::ModuleBlock (UiState& s, const Module& m, ChainView& c) : ui (s), chain (c), module (m)
+    ModuleBlock::ModuleBlock (UiState& s, const Module& m, ChainView& c) : ui (s), chain (c), module (m), forWave (wave() != Wave::none)
     {
         const auto& def = module.def();
+        auto fields = def.fields;
+        if (forWave)   // where in its cycle it starts, instead of a start in note values
+            std::replace_if (fields.begin(), fields.end(), [] (auto& f) { return f.isChoice && f.index == sampleP::sync; }, ModuleDef::Field { false, sampleP::phase });
         for (int p : def.knobs)
         {
             controls.push_back (std::make_unique<KnobControl> (ui, ParamRef { module.id, p }, def.params[(size_t) p]));
             controlParams.push_back (p);
         }
         numKnobs = controls.size();
-        for (auto& f : def.fields)
+        for (auto& f : fields)
         {
             if (f.isChoice)
             {
@@ -29,7 +32,30 @@ namespace hs::ui
         for (auto& k : controls)     addAndMakeVisible (*k);
         for (auto& f : choiceFields) addAndMakeVisible (*f.first);
 
-        if (def.menu >= 0)
+        if (forWave)
+        {
+            menu = std::make_unique<juce::ComboBox>();
+            for (int i = 1; i < numWaves; ++i)
+            {
+                if ((Wave) i == Wave::white)
+                    menu->addSeparator();
+                menu->addItem (waveName ((Wave) i), i);
+            }
+            menu->setTooltip ("Which wave this layer makes. Pitch, envelopes and effects stay as they are");
+            menu->setColour (juce::ComboBox::backgroundColourId, colours::field.withAlpha (0.58f));
+            menu->onChange = [this]
+            {
+                if (const int id = menu->getSelectedId(); id > 0 && id != (int) wave())
+                    ui.processor.edit ([id, module = module.id, root = ui.processor.getPatch()->rootNote] (Patch& p)
+                    {
+                        for (auto& l : p.layers)
+                            if (l.source.id == module && l.sample != nullptr)
+                                l.sample = SampleData::generate ((Wave) id, l.sample->lengthMs(), root);
+                    });
+            };
+            addAndMakeVisible (*menu);
+        }
+        else if (def.menu >= 0)
         {
             menu = std::make_unique<juce::ComboBox>();
             menu->addItemList (def.choices[(size_t) def.menu].options, 1);
@@ -62,11 +88,22 @@ namespace hs::ui
         if (module.canListen())
         {
             menu = std::make_unique<juce::ComboBox>();
-            menu->setTooltip ("Whose sound moves this one: Self, or another layer. It works with muted layers too, so a sound can be there for this alone");
+            menu->setTooltip ("Whose sound moves this one: Self, or another layer. It works with muted layers too, so a sound can be there for this alone.\nNew wave: adds a muted layer with that wave and listens to it");
             menu->setColour (juce::ComboBox::backgroundColourId, colours::field.withAlpha (0.58f));
             menu->onChange = [this]
             {
-                if (const int i = menu->getSelectedId() - 1; i >= 0 && i < (int) sounds.size())
+                if (const int w = menu->getSelectedId() - newWave; w > 0 && w < numWaves)
+                    ui.processor.edit ([id = module.id, w] (Patch& p)
+                    {
+                        if ((int) p.layers.size() >= maxLayers)
+                            return;
+                        auto& l = p.addWave ((Wave) w);
+                        l.mute = true;       // only there for this block
+                        l.volume = 0.0f;
+                        if (auto* q = p.find (id))
+                            q->listensTo = l.source.id;
+                    });
+                else if (const int i = menu->getSelectedId() - 1; i >= 0 && i < (int) sounds.size())
                     ui.processor.edit ([id = module.id, from = sounds[(size_t) i].first] (Patch& p)
                     {
                         if (auto* q = p.find (id))
@@ -88,7 +125,7 @@ namespace hs::ui
         if (isSample())
         {
             backwards = std::make_unique<juce::TextButton> ("Reverse");
-            backwards->setTooltip ("Plays the sample backwards");
+            backwards->setTooltip ("Plays it backwards");
             backwards->setColour (juce::TextButton::buttonOnColourId, colours::wave);
             backwards->onClick = [this] { ui.setChoice (module.id, sampleP::reverse, 1 - module.choices[sampleP::reverse]); };
             addAndMakeVisible (*backwards);
@@ -114,6 +151,8 @@ namespace hs::ui
             field->refresh (m.choices[(size_t) choice]);
         if (module.canListen())
             refreshSounds();
+        else if (forWave)
+            menu->setSelectedId ((int) wave(), juce::dontSendNotification);
         else if (menu != nullptr)
             menu->setSelectedItemIndex (m.choices[(size_t) m.def().menu], juce::dontSendNotification);
         if (backwards != nullptr)
@@ -121,6 +160,15 @@ namespace hs::ui
         if (draw != nullptr)
             draw->setToggleState (ui.drawing == module.id, juce::dontSendNotification);
         repaint();
+    }
+
+    Wave ModuleBlock::wave() const
+    {
+        if (isSample())
+            for (auto& l : ui.processor.getPatch()->layers)
+                if (l.source.id == module.id && l.sample != nullptr)
+                    return l.sample->wave;
+        return Wave::none;
     }
 
     void ModuleBlock::refreshSounds()
@@ -136,6 +184,11 @@ namespace hs::ui
             menu->clear (juce::dontSendNotification);
             for (int i = 0; i < (int) sounds.size(); ++i)
                 menu->addItem (sounds[(size_t) i].second, i + 1);
+            juce::PopupMenu waves;
+            for (int i = 1; i < numWaves; ++i)
+                waves.addItem (newWave + i, waveName ((Wave) i));
+            menu->addSeparator();
+            menu->getRootMenu()->addSubMenu ("New wave", waves, (int) patch->layers.size() < maxLayers);
         }
         const auto chosen = std::find_if (sounds.begin(), sounds.end(), [this] (auto& s) { return s.first == module.listensTo; });
         if (chosen != sounds.end())
@@ -152,8 +205,9 @@ namespace hs::ui
     {
         const bool busy = std::any_of (controls.begin(), controls.end(), [] (auto& k) { return k->isBusy(); });
         const auto tint = groupColour (module.type);   // the family's colour: which kind of effect this is, at a glance
-        const auto lineColour = tint.withAlpha (busy ? 0.95f : 0.6f);
-        const auto fillColour = tint.withAlpha (busy ? 0.24f : 0.14f);
+        const float strength = module.canListen() ? 0.5f : 1.0f;   // light grey behind white text has to stand back
+        const auto lineColour = tint.withAlpha ((busy ? 0.95f : 0.6f) * strength);
+        const auto fillColour = tint.withAlpha ((busy ? 0.24f : 0.14f) * strength);
         // Below the title and the menu, so those stay a section of their own.
         const auto area = getLocalBounds().toFloat().reduced (1.0f).withTrimmedTop ((float) pictureTop());
         g.reduceClipRegion (area.toNearestInt());
@@ -344,7 +398,7 @@ namespace hs::ui
         }
         g.setColour (pal.text);
         g.setFont (klaud::font (14.5f, true));
-        g.drawText (module.def().name, header, juce::Justification::centredLeft, false);
+        g.drawText (forWave ? "Wave" : module.def().name, header, juce::Justification::centredLeft, false);
         remove.setAlpha (isMouseOver (true) ? 1.0f : 0.0f);
     }
 
@@ -538,7 +592,7 @@ namespace hs::ui
         };
         if (current == nullptr)
             source = nullptr;
-        else if (source == nullptr || source->id() != current->source.id)
+        else if (source == nullptr || source->id() != current->source.id || source->showsWave() != (current->sample != nullptr && current->sample->wave != Wave::none))
             source = make (current->source);
 
         // Blocks are kept when they only move, so a drag or an open menu survives.

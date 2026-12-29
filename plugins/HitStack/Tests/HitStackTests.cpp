@@ -1376,6 +1376,147 @@ namespace
         expect (sane (all, 100.0f), "eight layers that all listen to each other still play (" + juce::String (juce::Time::getMillisecondCounterHiRes() - t0, 0) + " ms)");
     }
 
+    void testWaves()
+    {
+        std::cout << "Waves" << std::endl;
+        const auto run = [] (const std::function<void (Patch&)>& fill, std::vector<Note> notes = { { 0, 60, 127 } }, int length = 48000)
+        {
+            auto p = make();
+            p->edit (fill);
+            return play (*p, length, notes);
+        };
+        // One wave alone, at full level.
+        const auto alone = [] (Wave w, std::function<void (Layer&)> set = {})
+        {
+            return [=] (Patch& p)
+            {
+                p.setRoot (69);
+                auto& l = p.addWave (w);
+                l.volume = 0.0f;
+                if (set)
+                    set (l);
+            };
+        };
+        const auto pitch = [] (float st) { return [st] (Layer& l) { l.source.params[sampleP::pitch].value = st; }; };
+
+        const auto a = run (alone (Wave::sine), { { 0, 69, 127 } });
+        expect (std::abs (toneDb (a, 440.0, 4800, 9600)) < 0.001 && a.getSample (0, 0) == 0.0f && a.getSample (0, 5) > 0.2f, "a sine: 440 Hz on the A it is made for, at full level, from 0 upwards");
+        const auto up = run (alone (Wave::sine), { { 0, 81, 127 } });
+        expect (std::abs (toneDb (up, 880.0, 4800, 9600)) < 0.001, "it follows the keys");
+
+        // The harmonics that each shape has to have, and nothing in between them.
+        struct Case { Wave wave; double levels[4]; };
+        double worst = 0.0, between = -200.0;
+        for (auto& c : { Case { Wave::saw, { 2.0, 1.0, 2.0 / 3.0, 0.5 } }, Case { Wave::square, { 4.0, 0.0, 4.0 / 3.0, 0.0 } }, Case { Wave::triangle, { 8.0 / 3.14159265, 0.0, 8.0 / 3.14159265 / 9.0, 0.0 } } })
+        {
+            const auto b = run (alone (c.wave));
+            for (int h = 1; h <= 4; ++h)
+            {
+                const double got = toneDb (b, 440.0 * std::exp2 (-9.0 / 12.0) * h, 4800, 19200), want = c.levels[h - 1] / 3.14159265;
+                if (want > 0.0)
+                    worst = std::max (worst, std::abs (got - juce::Decibels::gainToDecibels (want)));
+                else
+                    between = std::max (between, got);
+            }
+            // Three and a half octaves up, where a resampled or naive one would alias.
+            const double hz = 440.0 * std::exp2 (42.0 / 12.0);
+            const auto high = run (alone (c.wave, pitch (42.0f)), { { 0, 69, 127 } });
+            for (double f = 150.0; f < 20000.0; f += 150.0)
+                if (const double off = std::fmod (f, hz); off > 100.0 && hz - off > 100.0)
+                    between = std::max (between, toneDb (high, f, 4800, 19200));
+        }
+        expect (worst < 0.05 && between < -85.0, "saw, square and triangle have their harmonics (off by " + juce::String (worst, 3) + " dB) and nothing else (" + juce::String (between, 0) + " dB)");
+
+        const auto low = run (alone (Wave::saw, pitch (-36.0f)), { { 0, 69, 127 } });
+        expect (toneDb (low, 55.0 * 300, 4800, 38400) > juce::Decibels::gainToDecibels (2.0 / 3.14159265 / 300.0) - 0.2, "transposed down it keeps its highs");
+
+        // A pitch envelope bends it without making it longer.
+        const auto lengthOf = [] (const Buffer& b)
+        {
+            int n = b.getNumSamples();
+            while (n > 0 && b.getMagnitude (0, n - 1, 1) == 0.0f)
+                --n;
+            return n;
+        };
+        const auto swept = run (alone (Wave::saw, [] (Layer& l)
+        {
+            l.source.params[sampleP::pitch].env = { { { 0.0f, 1.0f }, { 80.0f, 0.0f } }, 0.5f, true };
+            l.source.params[sampleP::length].value = 50.0f;
+        }), { { 0, 69, 127 } });
+        expect (std::abs (lengthOf (swept) - 24000) < 40 && std::abs (toneDb (swept, 440.0, 12000, 9600) - toneDb (run (alone (Wave::saw), { { 0, 69, 127 } }), 440.0, 12000, 9600)) < 0.01,
+                "a pitch envelope doesn't change its length, Length does (" + juce::String (lengthOf (swept)) + " samples)");
+
+        // As long as the longest layer.
+        const auto longest = run ([] (Patch& p)
+        {
+            p.addLayer (sine (200.0, 9600)).mute = true;
+            auto& slow = p.addLayer (sine (200.0, 9600));
+            slow.mute = true;
+            slow.source.params[sampleP::pitch].value = -12.0f;
+            slow.source.params[sampleP::start].value = 25.0f;
+            slow.source.params[sampleP::delay].value = 50.0f;
+            p.addWave (Wave::sine).source.params[sampleP::fadeOut].value = 0.0f;
+        });
+        expect (std::abs (lengthOf (longest) - 16800) < 60, "it is as long as the longest layer, as that one is trimmed, pitched and delayed (" + juce::String (lengthOf (longest)) + " samples)");
+
+        // Noise: how steep, stereo, the same every time, no seam.
+        const auto slope = [&] (Wave w)
+        {
+            const auto b = run (alone (w), { { 0, 60, 127 } });
+            const auto band = [&] (double from) { double e = 0.0; int n = 0; for (double f = from; f < from * 2.0; f += from / 40.0, ++n) e += std::pow (10.0, toneDb (b, f, 2400, 24000) / 10.0); return 10.0 * std::log10 (e / n); };
+            return (band (6400.0) - band (200.0)) / 5.0;
+        };
+        const double white = slope (Wave::white), pink = slope (Wave::pink), brown = slope (Wave::brown);
+        expect (std::abs (white) < 0.7 && std::abs (pink + 3.01) < 0.7 && std::abs (brown + 6.02) < 0.7, "white, pink and brown noise fall by " + juce::String (-white, 1) + ", " + juce::String (-pink, 1) + " and " + juce::String (-brown, 1) + " dB per octave");
+        const auto& n = Noise::get (Wave::brown);
+        float step = 0.0f;
+        for (size_t i = 1; i < n.left.size(); ++i)
+            step = std::max (step, std::abs (n.left[i] - n.left[i - 1]));
+        expect (std::abs (n.left.front() - n.left.back()) <= step && n.left != n.right, "noise has no seam where it repeats, and two sides");
+
+        // Phase, reverse, chaos on the phase: live = stored.
+        const auto turned = run (alone (Wave::sine, [] (Layer& l) { l.source.params[sampleP::phase].value = 90.0f; }), { { 0, 69, 127 } });
+        expect (std::abs (turned.getSample (0, 0) - 1.0f) < 1.0e-5f, "Phase 90 starts a sine at its top");
+        const auto busy = [] (Patch& p)
+        {
+            for (auto w : { Wave::saw, Wave::pink, Wave::sine })
+            {
+                auto& l = p.addWave (w);
+                l.source.params[sampleP::phase].mod[sourceChaos1] = 0.5f;
+                l.source.params[sampleP::pitch].env = { { { 0.0f, 1.0f }, { 60.0f, -0.4f } }, 0.3f, true };
+                l.source.params[sampleP::length].value = 30.0f;
+                l.source.choices[sampleP::reverse] = w == Wave::saw ? 1 : 0;
+            }
+            auto& m = p.addEffect (0, 0, ModuleType::fm);
+            m.listensTo = p.layers[2].source.id;
+        };
+        const std::vector<Note> notes { { 0, 60, 100 }, { 30000, 64, 100 }, { 60000, 60, 90 } };
+        const auto live = run (busy, notes, 96000);
+        auto p = make (true);
+        p->edit (busy);
+        p->edit ([&] (Patch& q) { q.chaos = Chaos {}; });
+        auto q = make();
+        q->edit ([&] (Patch& r) { r = *p->getPatch(); });
+        const auto direct = play (*q, 96000, notes);
+        play (*p, 96000, notes);
+        p->engine.waitUntilIdle (20000);
+        expect (sane (live, 4.0f) && difference (direct, play (*p, 96000, notes)) < 1.0e-6f && p->engine.stats().stored > 0, "waves sound the same live and stored");
+
+        // Saved as what they are, not as audio; the root moves them along.
+        const auto tree = p->getPatch()->toTree();
+        juce::MemoryOutputStream bytes;
+        tree.writeToStream (bytes);
+        const auto back = Patch::fromTree (tree);
+        expect (bytes.getDataSize() < 40000 && back.layers[0].sample->wave == Wave::saw && back.layers[0].sample->length() == p->getPatch()->layers[0].sample->length()
+                && back.layers[1].source.choices[sampleP::keytrack] == 0, "a project keeps the recipe (" + juce::String ((int) bytes.getDataSize() / 1024) + " kB)");
+        Patch moved = back;
+        moved.setRoot (48);
+        expect (std::abs (moved.layers[0].sample->frequency - 130.8128) < 0.001 && moved.layers[1].sample == back.layers[1].sample, "a new root note keeps waves in tune");
+
+        const auto& d = defOf (ModuleType::sample).params[sampleP::pitch];
+        expect (std::abs (d.parse ("x3") - 19.0196f) < 0.001f && std::abs (d.parse ("3:2") - 7.01955f) < 0.001f && std::abs (d.parse ("0.5x") + 12.0f) < 0.001f && d.parse ("-7 st") == -7.0f, "pitch can be typed as a ratio");
+    }
+
     void testCreative()
     {
         std::cout << "Ring Mod, Allpass, Erode" << std::endl;
@@ -1837,6 +1978,8 @@ namespace
         {
             for (int k = 0; k < 4; ++k)
                 randomEdit (patch, r);
+            if (r.nextInt (8) == 0)
+                patch.addWave ((Wave) (1 + r.nextInt (numWaves - 1)), r.nextInt ((int) patch.layers.size()));
             HitRenderer renderer (patch, i % 3 == 0 ? 96000.0 : i % 3 == 1 ? 44100.0 : sr);
             HitKey key;
             key.note = (juce::uint8) (24 + r.nextInt (80));
@@ -2450,7 +2593,7 @@ namespace
             };
             const auto source = [&] { return p->getPatch()->find (fm)->listensTo; };
             const auto wired = source();
-            expect (menuOf()->getNumItems() == 3 && menuOf()->getText().startsWith ("3 "), "FM offers Self and the other layers (" + menuOf()->getText() + ")");
+            expect (menuOf()->getNumItems() == 3 + numWaves - 1 && menuOf()->getText().startsWith ("3 "), "FM offers Self and the other layers (" + menuOf()->getText() + ")");
             menuOf()->setSelectedId (1, juce::sendNotificationSync);
             settle();
             const bool self = source() == 0;
@@ -2459,12 +2602,66 @@ namespace
             expect (self && source() == p->getPatch()->layers[1].source.id, "its menu sets the source");
             p->edit ([] (Patch& patch) { patch.layers.erase (patch.layers.begin() + 1); });
             settle();
-            expect (menuOf()->getNumItems() == 2 && menuOf()->getText() == "(layer is gone)", "a source that is gone is named as such");
+            expect (menuOf()->getNumItems() == 2 + numWaves - 1 && menuOf()->getText() == "(layer is gone)", "a source that is gone is named as such");
             p->undo();
             p->undo();
             p->undo();
             settle();
             expect (source() == wired, "undo brings it back");
+            const int layers = (int) p->getPatch()->layers.size();
+            menuOf()->setSelectedId (1000 + (int) Wave::triangle, juce::sendNotificationSync);
+            settle();
+            const auto& made = p->getPatch()->layers.back();
+            expect ((int) p->getPatch()->layers.size() == layers + 1 && made.mute && made.sample->wave == Wave::triangle && source() == made.source.id && view.state().layer == 0
+                    && menuOf()->getText().contains ("Triangle"), "New wave adds a muted layer and listens to it");
+            p->undo();
+            settle();
+            expect ((int) p->getPatch()->layers.size() == layers && source() == wired, "in one step");
+        }
+
+        // A wave: its own block, its own menu, its picture on the strip.
+        {
+            Wave got = Wave::none;
+            hs::ui::WaveMenu menu ([&] (Wave w) { got = w; });
+            menu.setLookAndFeel (&view.getLookAndFeel());
+            bool every = true;
+            for (int i = 1; i < numWaves; ++i)
+            {
+                menu.tile ((Wave) i)->onClick();
+                every = every && got == (Wave) i;
+            }
+            expect (every, "every wave has its tile");
+            saveSnapshot (menu, folder.getChildFile ("hitstack-waves.png"), 2.0f);
+            menu.setLookAndFeel (nullptr);
+
+            view.state().addWave (Wave::saw, -1);
+            settle();
+            const int fresh = view.state().layer;
+            const auto wave4 = [&] { return p->getPatch()->layers[(size_t) fresh]; };
+            auto* block = view.chainView().block (wave4().source.id);
+            juce::ComboBox* box = nullptr;
+            for (auto* c : block->getChildren())
+                if (auto* b = dynamic_cast<juce::ComboBox*> (c))
+                    box = b;
+            const auto length = wave4().sample->length();
+            const bool saw = box != nullptr && box->getText() == "Saw" && block->showsWave();
+            view.waveEditor().fit();
+            settle();
+            saveSnapshot (*editor, folder.getChildFile ("hitstack-wave.png"));
+            box->setSelectedId ((int) Wave::pink, juce::sendNotificationSync);
+            settle();
+            expect (saw && wave4().sample->wave == Wave::pink && wave4().sample->length() == length, "a wave's block switches it");
+            view.state().addWave (Wave::sine, 1);
+            settle();
+            const auto id = p->getPatch()->layers[1].source.id;
+            const bool replaced = view.chainView().block (id) != nullptr && view.chainView().block (id)->showsWave() && p->getPatch()->layers[1].sample->wave == Wave::sine;
+            p->undo();
+            settle();
+            expect (replaced && ! view.chainView().block (id)->showsWave(), "a sample can be replaced by a wave and comes back with undo");
+            p->undo();
+            p->undo();
+            view.state().selectLayer (0);
+            settle();
         }
 
         // Blocks: move the first effect behind the second, remove, undo.
@@ -3200,6 +3397,7 @@ int main (int argc, char* argv[])
     testEffects();
     testCreative();
     testListening();
+    testWaves();
     testMovingMacros();
     testMidi();
     testState();

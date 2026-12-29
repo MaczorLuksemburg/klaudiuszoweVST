@@ -329,6 +329,13 @@ AI-made VST plugins for testing and fun.
   hit has 24 of these renderers at most. A removed source = the block passes the sound on. `PatchUsage::of` and the picture's
   `Front::others` look at what is listened to as well. FM is phase modulation: a delay line at 4x, its middle (40 ms) is latency,
   Depth in ms either way, six-point reading. AM uses Ring Mod's Carrier formula. Uses: the wave, its level, the level turned round.
+- Generated waves (`Waves.*`, `Patch::addWave`): a layer whose `SampleData::wave` isn't none. `audio` is then only for the eye (and the
+  length); the renderer works the wave out itself: `Tone` = tables per quarter octave, blended, no aliasing (-113 dB) and bright at any
+  pitch, `Noise` = a loop of 2^17 samples without a seam, one value per host sample at 0 st. Pitch never changes a wave's length, so Tape /
+  Clean don't exist for it; its block's menu switches the wave and shows Phase instead of Sync. Made as long as the longest layer
+  (trimmed, pitched and delayed as it is; 1 s without any), at -12 dB, with a 5 ms fade out, noise with Notes on Fixed. In tune with the root (`Patch::setRoot`
+  makes them again: never set `rootNote` alone). Projects save kind and length. Right-click on the empty slot adds one (left-click still
+  opens a file), on a layer replaces it; "New wave" in FM's and AM's menu adds a muted one and listens to it. Pitch can be typed as a ratio (x3, 3:2).
 - Speed of the DSP (`Dsp.h`): everything heavy works on whole blocks of 64. `Oversampler` = two half-band steps, `up` -> four values per
   sample -> `down` (flat to 20.7 kHz, latency 56): use it for every new block that bends or multiplies. `quickExp2`, `quickLog2`,
   `softClip`, `sineOfTurns`, `warp` have no branches, so loops over them vectorise; envelopes are mapped to values that way. AVX2 only
@@ -395,7 +402,7 @@ AI-made VST plugins for testing and fun.
   Blue = sound and values, violet = what is being edited, amber = modulation. Effects
   have a colour per family (`EffectMenu.*`), used in the menu that adds them and on a block's picture and on/off square.
   That menu is a panel of low tiles (name left, picture right, no descriptions: more effects will come) that opens to the lower right of the mouse and slides
-  back where the screen ends; right-click on a block's background opens it to insert after that block.
+  back where the screen ends (`TileMenu`, `WaveMenu` is the same for waves); right-click on a block's background opens it to insert after that block.
   Modulation amounts are progress bars (`AmountBar`). Trim brackets, fade squares and the ADSR's squares (decay/sustain alone sits in the plot) are on the strip above the waveform,
   not on it, because pitch envelopes start in that corner. The edit bar (selected control, envelope, modulation)
   sits between the waveform and the blocks, near what it edits. Drawn curves take the left part of the big display, with the

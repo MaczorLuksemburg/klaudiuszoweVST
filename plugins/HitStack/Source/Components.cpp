@@ -1,4 +1,5 @@
 #include "Components.h"
+#include "EffectMenu.h"
 
 #include <HitStackFonts.h>
 
@@ -192,6 +193,14 @@ namespace hs::ui
         }
         if (loaded >= 0)
             selectLayer (loaded);
+    }
+
+    void UiState::addWave (Wave wave, int target)
+    {
+        if (target < 0 && (int) processor.getPatch()->layers.size() >= maxLayers)
+            return;
+        processor.edit ([=] (Patch& p) { p.addWave (wave, target < (int) p.layers.size() ? target : -1); });
+        selectLayer (target < 0 ? (int) processor.getPatch()->layers.size() - 1 : target);
     }
 
     void UiState::chooseFile (int target)
@@ -664,7 +673,8 @@ namespace hs::ui
         {
             const auto& def = m->def().params[(size_t) shown.param];
             const auto& p = m->params[(size_t) shown.param];
-            title = juce::String (m->def().name) + " / " + def.name;
+            const auto* l = patch->layerOf (ui.selected.module);
+            title = juce::String (l != nullptr && l->sample->wave != Wave::none ? waveName (l->sample->wave) : m->def().name) + " / " + def.name;
             value = def.text (p.value);
             envelope = def.envelope && ! p.env.points.empty();
             onButton.setToggleState (p.env.on, juce::dontSendNotification);
@@ -837,7 +847,7 @@ namespace hs::ui
             {
                 sample = l.sample;
                 peaks.clear();
-                if (sample != nullptr)
+                if (sample != nullptr && sample->wave == Wave::none)
                 {
                     constexpr int columns = 120;
                     for (int c = 0; c < columns; ++c)
@@ -857,8 +867,8 @@ namespace hs::ui
                 level.setAmount (ui.processor.apvts.getParameter ("out")->getValue());
         }
         level.repaint();
-        setTooltip (kind == Kind::next  ? "Drop WAV, FLAC, MP3, OGG or AIFF files here, or click to choose"
-                  : kind == Kind::layer ? "Click to edit, drop a file to replace the sample"
+        setTooltip (kind == Kind::next  ? "Drop WAV, FLAC, MP3, OGG or AIFF files here, or click to choose.\nRight-click: a sine, triangle, square, saw or noise, as long as the longest layer"
+                  : kind == Kind::layer ? "Click to edit, drop a file to replace the sample, right-click to replace it with a wave"
                   : kind == Kind::sum   ? "Effects and level for all layers together" : "");
         repaint();
     }
@@ -893,7 +903,7 @@ namespace hs::ui
             g.fillPath (dashed);
             g.setColour (lit ? pal.text : pal.textDim);
             g.setFont (klaud::font (13.0f));
-            g.drawText ("+  Drop a sample", r, juce::Justification::centred, true);
+            g.drawText ("+  Drop a sample, right-click for a wave", r, juce::Justification::centred, true);
             return;
         }
 
@@ -919,6 +929,12 @@ namespace hs::ui
         g.drawText (juce::String (index + 1), r.removeFromLeft (16), juce::Justification::centredLeft, false);
         g.drawText (name, r.removeFromLeft (116), juce::Justification::centredLeft, true);
         r.removeFromLeft (6);
+        if (sample != nullptr && sample->wave != Wave::none)
+        {
+            drawWaveIcon (g, sample->wave, r.toFloat().withSizeKeepingCentre (std::min (150.0f, (float) r.getWidth()), (float) getHeight() - 12.0f),
+                          waveColour (sample->wave).withAlpha (mute.getToggleState() ? 0.25f : current ? 0.95f : 0.6f), 4.0f);
+            return;
+        }
         if (peaks.empty() || r.getWidth() < 10)
             return;
         g.setColour (colours::wave.withAlpha (mute.getToggleState() ? 0.2f : current ? 0.85f : 0.5f));
@@ -930,9 +946,12 @@ namespace hs::ui
         }
     }
 
-    void LayerStrip::mouseDown (const juce::MouseEvent&)
+    void LayerStrip::mouseDown (const juce::MouseEvent& e)
     {
-        if (kind == Kind::next)
+        if (e.mods.isPopupMenu() && (kind == Kind::next || kind == Kind::layer))
+            WaveMenu::show (*this, kind == Kind::next ? "New wave" : "Replace with a wave",
+                            [&state = ui, target = kind == Kind::next ? -1 : index] (Wave w) { state.addWave (w, target); });
+        else if (kind == Kind::next)
             ui.chooseFile (-1);
         else if (kind != Kind::empty)
             ui.selectLayer (index);

@@ -24,9 +24,11 @@ namespace hs::ui
         void mouseExit (const juce::MouseEvent&) override  { repaint(); }
 
         juce::uint32 id() const { return module.id; }
+        bool showsWave() const { return forWave; }     // a wave has other controls than a file
 
     private:
         static constexpr int headerHeight = 26;
+        Wave wave() const;                       // Sample only: what this layer generates, none = a file
         bool isSample() const { return module.type == ModuleType::sample; }
         int pictureTop() const { return headerHeight + (menu != nullptr || draw != nullptr ? 29 : 0); }
         void paintPicture (juce::Graphics&);
@@ -36,12 +38,14 @@ namespace hs::ui
         ChainView& chain;
         Module module;
         bool moving = false;
+        const bool forWave;
         std::vector<std::unique_ptr<ParamControl>> controls;                    // knobs, then boxes
         std::vector<int> controlParams;
         size_t numKnobs = 0;
         std::vector<std::pair<std::unique_ptr<ChoiceField>, int>> choiceFields;
         std::vector<juce::Component*> fieldOrder;
-        std::unique_ptr<juce::ComboBox> menu;     // FM and AM: whose sound they listen to
+        std::unique_ptr<juce::ComboBox> menu;     // FM and AM: whose sound they listen to. A wave: which one
+        static constexpr int newWave = 1000;      // the ids of "New wave" in FM's and AM's menu start here
         std::vector<std::pair<juce::uint32, juce::String>> sounds;   // what that menu offers
         void refreshSounds();
         std::unique_ptr<juce::TextButton> draw;   // EQ: opens its curve in the big display

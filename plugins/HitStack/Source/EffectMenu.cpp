@@ -6,11 +6,12 @@ namespace hs::ui
     {
         using T = ModuleType;
         static const std::vector<EffectGroupInfo> groups {
-            { EffectGroup::distort,  "Distort",  juce::Colour (0xfff27d6b), { T::distortion, T::erode, T::fm, T::am, T::ringMod } },
+            { EffectGroup::distort,  "Distort",  juce::Colour (0xfff27d6b), { T::distortion, T::erode, T::ringMod } },
+            { EffectGroup::modulation, "Modulation", juce::Colour (0xffe2e6ee), { T::fm, T::am } },
+            { EffectGroup::utility,  "Utility",  juce::Colour (0xff8c97ad), { T::control } },
             { EffectGroup::dynamics, "Dynamics", juce::Colour (0xff93d167), { T::compressor, T::transient } },
             { EffectGroup::tone,     "Tone",     juce::Colour (0xff3fccba), { T::filter, T::eq, T::allpass } },
-            { EffectGroup::space,    "Space",    juce::Colour (0xffec86c6), { T::reverb } },
-            { EffectGroup::utility,  "Utility",  juce::Colour (0xffb4bccb), { T::control } } };
+            { EffectGroup::space,    "Space",    juce::Colour (0xffec86c6), { T::reverb } } };
         return groups;
     }
 
@@ -120,37 +121,94 @@ namespace hs::ui
         }
     }
 
-    //==============================================================================
-    EffectMenu::Tile::Tile (ModuleType t, juce::Colour c) : juce::Button (defOf (t).name), type (t), colour (c) {}
+    juce::Colour waveColour (Wave w)
+    {
+        return w == Wave::white ? juce::Colour (0xffe2e6ee) : w == Wave::pink ? juce::Colour (0xfff49ac1) : w == Wave::brown ? juce::Colour (0xffc08a5c) : colours::wave;
+    }
 
-    void EffectMenu::Tile::paintButton (juce::Graphics& g, bool over, bool down)
+    void drawWaveIcon (juce::Graphics& g, Wave wave, juce::Rectangle<float> r, juce::Colour colour, float cycles)
+    {
+        juce::Path p;
+        if (isNoise (wave))
+        {
+            // From a real one: every pixel column a step further, the darker the colour the smaller the steps.
+            const auto& noise = Noise::get (wave).left;
+            const int step = wave == Wave::white ? 7 : wave == Wave::pink ? 4 : 5, n = juce::roundToInt (r.getWidth());
+            float low = 1.0f, high = -1.0f;
+            for (int i = 0; i <= n; ++i)
+            {
+                low = std::min (low, noise[(size_t) (i * step)]);
+                high = std::max (high, noise[(size_t) (i * step)]);
+            }
+            for (int i = 0; i <= n; ++i)
+            {
+                const juce::Point<float> at (r.getX() + (float) i * r.getWidth() / (float) n, r.getBottom() - (noise[(size_t) (i * step)] - low) / (high - low) * r.getHeight());
+                i == 0 ? p.startNewSubPath (at) : p.lineTo (at);
+            }
+            g.setColour (colour);
+            g.strokePath (p, juce::PathStrokeType (1.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+            return;
+        }
+        // Corners where they belong: at every eighth of a cycle or so, and both ends of each jump.
+        const auto shape = [wave] (float t)   // t = just before or after an edge as well
+        {
+            const float x = t - std::floor (t);
+            switch (wave)
+            {
+                case Wave::square:   return x < 0.5f ? 1.0f : -1.0f;
+                case Wave::saw:      return x < 0.5f ? 2.0f * x : 2.0f * x - 2.0f;
+                case Wave::triangle: return x < 0.25f ? 4.0f * x : x < 0.75f ? 2.0f - 4.0f * x : 4.0f * x - 4.0f;
+                case Wave::none: case Wave::sine: case Wave::white: case Wave::pink: case Wave::brown: break;
+            }
+            return std::sin (juce::MathConstants<float>::twoPi * x);
+        };
+        const auto add = [&] (float t)
+        {
+            p.lineTo (r.getX() + t / cycles * r.getWidth(), r.getCentreY() - shape (t) * r.getHeight() * 0.42f);
+        };
+        p.startNewSubPath (r.getX(), r.getCentreY());
+        const int parts = juce::roundToInt (cycles * 32.0f);
+        for (int i = 0; i <= parts; ++i)
+        {
+            const float t = (float) i / 32.0f;
+            if (i > 0)
+                add (t - 1.0e-4f);
+            if (i < parts)
+                add (t + 1.0e-4f);
+        }
+        g.setColour (colour);
+        g.strokePath (p, juce::PathStrokeType (1.7f, juce::PathStrokeType::mitered, juce::PathStrokeType::rounded));
+    }
+
+    //==============================================================================
+    void TileMenu::Tile::paintButton (juce::Graphics& g, bool over, bool down)
     {
         const auto& pal = palette();
         auto r = getLocalBounds().toFloat().reduced (0.5f);
-        g.setColour (over ? colour.withAlpha (down ? 0.3f : 0.2f).overlaidWith (juce::Colours::transparentBlack) : pal.background.withAlpha (0.55f));
+        g.setColour (over ? item.colour.withAlpha (down ? 0.3f : 0.2f) : pal.background.withAlpha (0.55f));
         g.fillRoundedRectangle (r, 5.0f);
-        g.setColour (over ? colour : pal.panelOutline);
+        g.setColour (over ? item.colour : pal.panelOutline);
         g.drawRoundedRectangle (r, 5.0f, 1.0f);
 
         const auto picture = r.removeFromRight (74.0f).reduced (4.0f);
         g.setColour (colours::plot);
         g.fillRoundedRectangle (picture, 4.0f);
-        drawEffectIcon (g, type, picture.reduced (8.0f, 5.0f), colour);
+        item.draw (g, picture.reduced (8.0f, 5.0f), item.colour);
 
         g.setColour (pal.text);
         g.setFont (klaud::font (14.5f, true));
         g.drawText (getName(), r.withTrimmedLeft (11.0f), juce::Justification::centredLeft, false);
     }
 
-    EffectMenu::EffectMenu (std::function<void (ModuleType)> onChosen) : CustomComponent (false)
+    TileMenu::TileMenu (std::vector<Group> content, std::function<void (int)> onChosen) : CustomComponent (false), groups (std::move (content))
     {
-        for (auto& group : effectGroups())
-            for (auto type : group.types)
+        for (auto& group : groups)
+            for (auto& entry : group.items)
             {
-                auto& t = *tiles.emplace_back (std::make_unique<Tile> (type, group.colour));
-                t.onClick = [this, type, onChosen]
+                auto& t = *tiles.emplace_back (std::make_unique<Tile> (entry));
+                t.onClick = [this, id = entry.id, onChosen]
                 {
-                    onChosen (type);
+                    onChosen (id);
                     triggerMenuItem();
                 };
                 addAndMakeVisible (t);
@@ -161,22 +219,21 @@ namespace hs::ui
     }
 
     // Two columns of about the same height: a narrow menu has room to the right of the mouse nearly everywhere.
-    void EffectMenu::layOut (const std::function<void (const EffectGroupInfo&, juce::Rectangle<int>)>& title,
-                             const std::function<void (ModuleType, juce::Rectangle<int>)>& place, int* height) const
+    void TileMenu::layOut (const std::function<void (const Group&, juce::Rectangle<int>)>& title,
+                           const std::function<void (int, juce::Rectangle<int>)>& place, int* height) const
     {
         int bottom[] { margin, margin };
-        for (auto& g : effectGroups())
+        for (auto& g : groups)
         {
-            const int column = g.group == EffectGroup::distort || g.group == EffectGroup::dynamics ? 0 : 1;
-            const int x = margin + column * (tileWidth + columnGap);
-            int& y = bottom[column];
+            const int x = margin + g.column * (tileWidth + columnGap);
+            int& y = bottom[g.column];
             if (y > margin)
                 y += groupGap - tileGap;
             title (g, { x, y, tileWidth, titleHeight });
             y += titleHeight;
-            for (auto t : g.types)
+            for (auto& entry : g.items)
             {
-                place (t, { x, y, tileWidth, tileHeight });
+                place (entry.id, { x, y, tileWidth, tileHeight });
                 y += tileHeight + tileGap;
             }
         }
@@ -184,40 +241,40 @@ namespace hs::ui
             *height = std::max (bottom[0], bottom[1]) - tileGap + margin;
     }
 
-    void EffectMenu::getIdealSize (int& width, int& height)
+    void TileMenu::getIdealSize (int& width, int& height)
     {
         width = 2 * margin + 2 * tileWidth + columnGap;
         layOut ([] (auto&, auto) {}, [] (auto, auto) {}, &height);
     }
 
-    void EffectMenu::paint (juce::Graphics& g)
+    void TileMenu::paint (juce::Graphics& g)
     {
-        layOut ([&] (const EffectGroupInfo& group, juce::Rectangle<int> r)
+        layOut ([&] (const Group& group, juce::Rectangle<int> r)
         {
             g.setColour (group.colour);
             g.setFont (klaud::font (12.5f, true));
-            g.drawText (group.name, r.withTrimmedBottom (3).withTrimmedLeft (2), juce::Justification::centredLeft, false);
+            g.drawText (group.title, r.withTrimmedBottom (3).withTrimmedLeft (2), juce::Justification::centredLeft, false);
         }, [] (auto, auto) {});
     }
 
-    void EffectMenu::resized()
+    void TileMenu::resized()
     {
-        layOut ([] (auto&, auto) {}, [this] (ModuleType type, juce::Rectangle<int> r) { tile (type)->setBounds (r); });
+        layOut ([] (auto&, auto) {}, [this] (int id, juce::Rectangle<int> r) { tileFor (id)->setBounds (r); });
     }
 
-    juce::Button* EffectMenu::tile (ModuleType type)
+    juce::Button* TileMenu::tileFor (int id)
     {
         for (auto& t : tiles)
-            if (t->type == type)
+            if (t->item.id == id)
                 return t.get();
         return nullptr;
     }
 
-    void EffectMenu::show (juce::Component& owner, std::function<void (ModuleType)> onChosen)
+    void TileMenu::show (juce::Component& owner, std::vector<Group> groups, const juce::String& title, std::function<void (int)> onChosen)
     {
         // The choice is acted on after the menu has closed.
-        auto chosen = std::make_shared<ModuleType> (ModuleType::numTypes);
-        auto content = std::make_unique<EffectMenu> ([chosen] (ModuleType t) { *chosen = t; });
+        auto chosen = std::make_shared<int> (-1);
+        auto content = std::make_unique<TileMenu> (std::move (groups), [chosen] (int id) { *chosen = id; });
 
         // JUCE would put a menu that doesn't fit below the mouse above it: give it a spot where it does fit.
         const auto mouse = juce::Desktop::getMousePosition();
@@ -231,14 +288,55 @@ namespace hs::ui
 
         juce::PopupMenu menu;
         menu.setLookAndFeel (&owner.getLookAndFeel());
-        menu.addCustomItem (1, std::move (content), nullptr, "Add an effect");
+        menu.addCustomItem (1, std::move (content), nullptr, title);
         menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (owner)
                                                       .withTargetScreenArea (juce::Rectangle<int> (spot.x, spot.y, 1, 1))
                                                       .withDeletionCheck (owner),
                             [chosen, onChosen] (int)
                             {
-                                if (*chosen != ModuleType::numTypes)
+                                if (*chosen >= 0)
                                     onChosen (*chosen);
                             });
+    }
+
+    //==============================================================================
+    EffectMenu::EffectMenu (std::function<void (ModuleType)> onChosen) : TileMenu (content(), [onChosen] (int id) { onChosen ((ModuleType) id); }) {}
+
+    std::vector<TileMenu::Group> EffectMenu::content()
+    {
+        std::vector<Group> all;
+        for (auto& g : effectGroups())
+        {
+            const bool left = g.group == EffectGroup::distort || g.group == EffectGroup::modulation || g.group == EffectGroup::utility;
+            auto& group = all.emplace_back (Group { g.name, g.colour, left ? 0 : 1, {} });
+            for (auto type : g.types)
+                group.items.push_back ({ (int) type, defOf (type).name, g.colour,
+                                         [type] (juce::Graphics& gr, juce::Rectangle<float> r, juce::Colour c) { drawEffectIcon (gr, type, r, c); } });
+        }
+        return all;
+    }
+
+    void EffectMenu::show (juce::Component& owner, std::function<void (ModuleType)> onChosen)
+    {
+        TileMenu::show (owner, content(), "Add an effect", [onChosen] (int id) { onChosen ((ModuleType) id); });
+    }
+
+    WaveMenu::WaveMenu (std::function<void (Wave)> onChosen) : TileMenu (content(), [onChosen] (int id) { onChosen ((Wave) id); }) {}
+
+    std::vector<TileMenu::Group> WaveMenu::content()
+    {
+        std::vector<Group> all { { "Wave", colours::wave, 0, {} }, { "Noise", waveColour (Wave::white), 1, {} } };
+        for (int i = 1; i < numWaves; ++i)
+        {
+            const auto w = (Wave) i;
+            all[isNoise (w) ? 1 : 0].items.push_back ({ i, juce::String (waveName (w)).upToFirstOccurrenceOf (" ", false, false), waveColour (w),
+                                                        [w] (juce::Graphics& g, juce::Rectangle<float> r, juce::Colour c) { drawWaveIcon (g, w, r, c); } });
+        }
+        return all;
+    }
+
+    void WaveMenu::show (juce::Component& owner, const juce::String& title, std::function<void (Wave)> onChosen)
+    {
+        TileMenu::show (owner, content(), title, [onChosen] (int id) { onChosen ((Wave) id); });
     }
 }

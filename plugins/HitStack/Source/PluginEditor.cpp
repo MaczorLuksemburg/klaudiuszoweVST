@@ -29,7 +29,7 @@ HitStackMainView::HitStackMainView (HitStackProcessor& p, klaud::LookAndFeel& lo
     {
         const int note = root.getSelectedId() - 1;
         if (note >= 0 && note != processor.getPatch()->rootNote)
-            processor.edit ([note] (Patch& q) { q.rootNote = note; });
+            processor.edit ([note] (Patch& q) { q.setRoot (note); });
     };
     bar.fit.onClick = [this] { wave.fit(); };
     bar.view.onChange = [this] (int v) { wave.setView (shown = v); };

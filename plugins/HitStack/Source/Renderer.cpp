@@ -1610,7 +1610,12 @@ namespace hs
         pitch.prepare (d.params[sampleP::pitch], l.source.params[sampleP::pitch], rate);
         gain.prepare (d.params[sampleP::gain], l.source.params[sampleP::gain], rate);
         length.prepare (d.params[sampleP::length], l.source.params[sampleP::length], rate);
-        if (const int mode = l.source.choices[sampleP::stretch]; mode > 0)
+        wave = l.sample->wave;
+        if (isNoise (wave))
+            noise = &Noise::get (wave);
+        else if (wave != Wave::none)
+            tone = Tone (wave);
+        if (const int mode = l.source.choices[sampleP::stretch]; mode > 0 && wave == Wave::none)
             stretcher = std::make_unique<Stretcher> ((Stretcher::Kind) (mode - 1), l.sample->sampleRate);
         for (auto& m : l.effects)
             if (m.on)
@@ -1649,7 +1654,17 @@ namespace hs
         fadeOutCurve = fixed (sampleP::fadeOutCurve);
         reverse = layer.source.choices[sampleP::reverse] == 1;
         const double track = layer.source.choices[sampleP::keytrack] == 1 ? hit.note - root : 0;
-        baseRatio = layer.sample->sampleRate / sampleRate * (track == 0.0 ? 1.0 : std::exp2 (track / 12.0));
+        baseRatio = (wave != Wave::none ? 1.0 : layer.sample->sampleRate / sampleRate) * (track == 0.0 ? 1.0 : std::exp2 (track / 12.0));
+
+        if (wave != Wave::none)
+        {
+            // The start handle moves over a wave that stays where it is, so it decides where in the cycle the sound begins, too.
+            const double seconds = (reverse ? last - 1.0 : first) / layer.sample->sampleRate, phase = fixed (sampleP::phase) / 360.0;
+            turnStep = noise != nullptr ? 1.0 : layer.sample->frequency / sampleRate;
+            turns = noise != nullptr ? std::round (seconds * sampleRate) + std::round (phase * Noise::size) : seconds * layer.sample->frequency + phase;
+            if (reverse)
+                turnStep = -turnStep;
+        }
 
         usesKey = layer.source.choices[sampleP::amp] == 1;
         const float perMs = 0.001f * (float) sampleRate;
@@ -1828,6 +1843,12 @@ namespace hs
             stretchedData[1] = stretcher->output (1);
             ratio = baseRatio;
         }
+        if (wave != Wave::none)
+            length.fill (lengthBuffer.data(), clock, count);
+        const float* noiseData[2] { noise != nullptr ? noise->left.data() : nullptr, noise != nullptr ? noise->right.data() : nullptr };
+        const auto brightnessAt = [this] (double r) { return Tone::levelFor ((float) (0.5 / (std::abs (turnStep) * r))); };
+        if (wave != Wave::none && noise == nullptr)
+            brightness = brightnessAt (ratio);
         const bool plain = pitch.isConstant() && ratioAt (pitch.value()) == 1.0;
 
         for (int i = 0; i < count; ++i)
@@ -1838,13 +1859,32 @@ namespace hs
                 break;
             }
             if (pitchBuffer[(size_t) i] != lastPitch)
+            {
                 ratio = ratioAt (lastPitch = pitchBuffer[(size_t) i]);
+                if (wave != Wave::none && noise == nullptr)
+                    brightness = brightnessAt (ratio);
+            }
 
             float l = 0.0f, r = 0.0f;
             const double at = stretching ? stretched : reverse ? last - 1.0 - position : first + position;
             const auto* const* from = stretching ? stretchedData : data;
             const int64 mask = stretching ? stretcher->mask() : -1;
-            if (plain && at == std::floor (at))
+            if (noise != nullptr)
+            {
+                constexpr int64 ring = Noise::size - 1, far = (int64) 1 << 40;
+                if (plain)
+                {
+                    l = noiseData[0][(int64) turns & ring];
+                    r = noiseData[1][(int64) turns & ring];
+                }
+                else if (draft)
+                    readRoughly (noiseData, turns, -far, far, ring, l, r);
+                else
+                    readBetween (noiseData, turns, ratio, -far, far, ring, l, r);
+            }
+            else if (wave != Wave::none)
+                l = r = tone.at (turns, brightness);
+            else if (plain && at == std::floor (at))
             {
                 l = from[0][(int64) at & mask];
                 r = from[1][(int64) at & mask];
@@ -1871,7 +1911,12 @@ namespace hs
             }
             left[i] = l * g;
             right[i] = r * g;
-            if (stretching)
+            if (wave != Wave::none)
+            {
+                turns += turnStep * ratio;
+                position += fileRatio / (lengthBuffer[(size_t) i] * 0.01);
+            }
+            else if (stretching)
             {
                 stretched += ratio;
                 position += fileRatio / (lengthBuffer[(size_t) i] * 0.01);

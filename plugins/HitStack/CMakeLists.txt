@@ -26,6 +26,7 @@ target_sources(HitStack PRIVATE
     Source/Patch.cpp
     Source/Chaos.cpp
     Source/Stretch.cpp
+    Source/Waves.cpp
     Source/DragOut.cpp
     Source/ChaosPanel.cpp
     Source/Renderer.cpp

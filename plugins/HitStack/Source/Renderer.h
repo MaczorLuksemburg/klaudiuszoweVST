@@ -178,6 +178,13 @@ namespace hs
         juce::int64 releasedAt = -1;
         float releasedFrom = 0.0f;
 
+        // A generated wave: worked out here, at its own pitch for as long as it lasts.
+        Wave wave = Wave::none;
+        Tone tone { Wave::none };
+        const Noise* noise = nullptr;
+        double turns = 0.0, turnStep = 0.0;       // cycles, or samples of the noise; per sample at the root's pitch
+        Tone::Level brightness;
+
         bool stretching = false;
         double stretched = 0.0;                   // position in the stretcher's output
         bool reverse = false, sourceEnded = false, done = false;

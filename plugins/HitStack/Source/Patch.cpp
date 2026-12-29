@@ -83,6 +83,14 @@ namespace hs
         const auto t = s.trim().toLowerCase();
         if (t.startsWith ("-inf"))
             return min;
+        // A frequency ratio, as FM people think: x3, 2.5x, 3:2.
+        if (unit == Unit::semitones && t.containsAnyOf ("x:"))
+        {
+            const auto bare = t.removeCharacters ("x");
+            const float over = bare.upToFirstOccurrenceOf (":", false, false).getFloatValue(), under = bare.contains (":") ? bare.fromFirstOccurrenceOf (":", false, false).getFloatValue() : 1.0f;
+            if (over > 0.0f && under > 0.0f)
+                return juce::jlimit (min, max, 12.0f * std::log2 (over / under));
+        }
         float v = t.getFloatValue();
         if (unit == Unit::hz && t.contains ("k"))
             v *= 1000.0f;
@@ -136,7 +144,7 @@ namespace hs
         static const std::array<ModuleDef, (size_t) ModuleType::numTypes> defs
         {{
             { "sample", "Sample", "Where the sound starts. Trim and fades are on the strip above the waveform",
-              { { "pitch",   "Pitch",    -48.0f, 48.0f,   0.0f,   S::linear, U::semitones, true,  "Pitch in semitones. With Tape lower is also longer, with the other modes the length stays" },
+              { { "pitch",   "Pitch",    -48.0f, 48.0f,   0.0f,   S::linear, U::semitones, true,  "Pitch in semitones. With Tape lower is also longer, with the other modes and with waves the length stays. Double-click the value to type, also a ratio: x3, 3:2" },
                 { "gain",    "Gain",     -48.0f, 24.0f,   0.0f,   S::linear, U::dB,        true,  "Level into the effects (how hard distortion and compressors are hit)" },
                 { "delay",   "Delay",      0.0f, 2000.0f, 0.0f,   S::cubic,  U::ms,        false, "Start delay of this layer (added to Sync)" },
                 { "start",   "Start",      0.0f, 100.0f,  0.0f,   S::linear, U::percent,   false, "Where in the file playback starts" },
@@ -152,7 +160,8 @@ namespace hs
                 { "release", "Release",    0.0f, 5000.0f, 80.0f,  S::cubic,  U::ms,        false, "Time to silence once the key is let go" },
                 { "attackcurve",  "Attack shape",  -1.0f, 1.0f, 0.0f,  S::linear, U::plain, false, "Shape of the attack" },
                 { "decaycurve",   "Decay shape",   -1.0f, 1.0f, 0.35f, S::linear, U::plain, false, "Shape of the decay" },
-                { "releasecurve", "Release shape", -1.0f, 1.0f, 0.35f, S::linear, U::plain, false, "Shape of the release" } },
+                { "releasecurve", "Release shape", -1.0f, 1.0f, 0.35f, S::linear, U::plain, false, "Shape of the release" },
+                { "phase",   "Phase",      0.0f, 360.0f,  0.0f,   S::linear, U::degrees,   false, "Where in its cycle the wave starts, on every hit. With noise: which part of it. Move it with Chaos and no two hits are the same" } },
               { { "reverse",  "Direction", { "Forward", "Reverse" }, 0 },
                 { "keytrack", "Notes", { "Fixed", "Follow" }, 1 },
                 { "sync",     "Sync", { "Off", "1/64", "1/32", "1/16T", "1/16", "1/8T", "1/8", "1/4" }, 0 },
@@ -467,6 +476,38 @@ namespace hs
         return data;
     }
 
+    SamplePtr SampleData::generate (Wave wave, double ms, int rootNote)
+    {
+        auto data = std::make_shared<SampleData>();
+        data->sampleRate = 48000.0;
+        data->wave = wave;
+        data->name = waveName (wave);
+        data->frequency = 440.0 * std::exp2 ((rootNote - 69) / 12.0);
+        const int size = (int) std::llround (juce::jlimit (1.0, maxSeconds * 1000.0, ms) * 0.001 * data->sampleRate);
+        data->audio.setSize (2, size);
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            float* out = data->audio.getWritePointer (ch);
+            if (isNoise (wave))
+            {
+                const auto& noise = Noise::get (wave);
+                for (int i = 0; i < size; ++i)
+                    out[i] = (ch == 0 ? noise.left : noise.right)[(size_t) (i & (Noise::size - 1))];
+            }
+            else
+            {
+                const Tone tone (wave);
+                const double step = data->frequency / data->sampleRate;
+                const auto level = Tone::levelFor ((float) (0.5 / step));
+                for (int i = 0; i < size; ++i)
+                    out[i] = tone.at (step * i, level);
+            }
+        }
+        data->shareChannels();
+        data->peaks.update (data->audio.getReadPointer (0), data->audio.getReadPointer (1), 0, (size_t) size);
+        return data;
+    }
+
     //==============================================================================
     Patch::Patch()
     {
@@ -481,6 +522,57 @@ namespace hs
         layer.source = Module::create (ModuleType::sample, nextId++);
         layers.push_back (std::move (layer));
         return layers.back();
+    }
+
+    double Patch::longestMs (int except) const
+    {
+        double longest = 0.0;
+        for (int i = 0; i < (int) layers.size(); ++i)
+        {
+            const auto& l = layers[(size_t) i];
+            if (i == except || l.sample == nullptr)
+                continue;
+            const auto value = [&l] (int p) { return (double) l.source.params[(size_t) p].value; };
+            const bool tape = l.sample->wave == Wave::none && l.source.choices[sampleP::stretch] == 0;
+            const double played = l.sample->lengthMs() * 0.01 * std::max (0.0, value (sampleP::end) - value (sampleP::start));
+            longest = std::max (longest, value (sampleP::delay) + (tape ? played / std::exp2 (value (sampleP::pitch) / 12.0) : played * 0.01 * value (sampleP::length)));
+        }
+        return longest;
+    }
+
+    Layer& Patch::addWave (Wave wave, int layer)
+    {
+        const bool fresh = layer < 0;
+        double ms = longestMs (layer);
+        if (ms <= 0.0)
+            ms = ! fresh && layers[(size_t) layer].sample != nullptr ? layers[(size_t) layer].sample->lengthMs() : 1000.0;
+        auto sample = SampleData::generate (wave, std::min (20000.0, ms), rootNote);
+        auto& l = fresh ? addLayer (nullptr) : layers[(size_t) layer];
+        const bool wasWave = l.sample != nullptr && l.sample->wave != Wave::none;
+        l.sample = std::move (sample);
+        l.missingFile.clear();
+        if (! wasWave)
+        {
+            // Its own length and no click where it is cut off. Noise has no pitch to follow the keys with.
+            for (int p : { sampleP::start, sampleP::end, sampleP::length })
+                l.source.params[(size_t) p] = Module::create (ModuleType::sample, 0).params[(size_t) p];
+            if (l.source.params[sampleP::fadeOut].value == 0.0f)
+                l.source.params[sampleP::fadeOut].value = 5.0f;
+        }
+        if (fresh)
+        {
+            l.volume = -12.0f;   // at full level it would drown everything
+            l.source.choices[sampleP::keytrack] = isNoise (wave) ? 0 : 1;
+        }
+        return l;
+    }
+
+    void Patch::setRoot (int note)
+    {
+        rootNote = note;
+        for (auto& l : layers)
+            if (l.sample != nullptr && l.sample->wave != Wave::none && ! isNoise (l.sample->wave))
+                l.sample = SampleData::generate (l.sample->wave, l.sample->lengthMs(), note);
     }
 
     std::vector<Module>& Patch::effectsOf (int layer)
@@ -726,6 +818,11 @@ namespace hs
             {
                 lt.setProperty ("name", l.sample->name, nullptr);
                 lt.setProperty ("path", l.sample->path, nullptr);
+                if (l.sample->wave != Wave::none)
+                {
+                    lt.setProperty ("wave", (int) l.sample->wave, nullptr);
+                    lt.setProperty ("ms", l.sample->lengthMs(), nullptr);
+                }
                 if (! l.sample->fileBytes.isEmpty())
                     lt.setProperty ("file", l.sample->fileBytes, nullptr);
             }
@@ -791,6 +888,8 @@ namespace hs
             SamplePtr sample;
             if (auto* bytes = child["file"].getBinaryData())
                 sample = SampleData::fromMemory (*bytes, child["name"].toString(), path);
+            if (const int wave = child["wave"]; wave > 0 && wave < numWaves)
+                sample = SampleData::generate ((Wave) wave, finite (child["ms"], 1000.0f), p.rootNote);
             if (sample == nullptr && juce::File::isAbsolutePath (path))
             {
                 juce::String error;
