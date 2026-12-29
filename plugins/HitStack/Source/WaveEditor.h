@@ -18,8 +18,12 @@ namespace hs::ui
         void refresh();                    // patch or selection changed
         void previewChanged();
         void setView (int v) { view = v; repaint(); }
-        void fitSoon() { fitPending = true; }
+        void fitSoon();                    // the whole sound, as soon as its length is known
         void fit();
+        // Each layer keeps the part of it that was zoomed into, until the whole sound is asked for again.
+        void showLayer();                  // the layer has changed: what was last seen of it
+        const std::map<juce::uint32, EditorView::Zoom>& keptZooms() const { return zooms; }
+        void setZooms (std::map<juce::uint32, EditorView::Zoom> z) { zooms = std::move (z); showLayer(); }
         bool deleteSelected();             // false = nothing was selected
         int numSelected() const { return (int) std::count (chosen.begin(), chosen.end(), true); }
         double visibleMs() const { return fitPending ? 1000.0 : viewEnd - delayMs; }   // of the sound, from its start
@@ -81,6 +85,8 @@ namespace hs::ui
         Handle handleAt (juce::Point<float>) const;
         juce::Rectangle<float> handleArea (Handle) const;
         void limitView();
+        void keepZoom();                    // after the view was moved by hand
+        juce::uint32 zoomKey() const;       // of the current layer
         double contentMs() const;
         double gridStep() const;
         float snapped (float offset, const juce::ModifierKeys&) const;   // Shift: whole units. Near the knob's own value: that. Alt: free
@@ -125,7 +131,8 @@ namespace hs::ui
         double delayMs = 0.0, viewStart = 0.0, viewEnd = 500.0;
         std::vector<double> travelled;         // every speedStep ms; empty = constant speed
         double speedStep = 0.5, constantSpeed = 1.0;
-        bool fitPending = true, dropping = false;
+        std::map<juce::uint32, EditorView::Zoom> zooms;
+        bool fitPending = true, checkPending = false, dropping = false;
         int view = 0;
 
         Drag drag = Drag::none;

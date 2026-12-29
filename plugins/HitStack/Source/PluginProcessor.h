@@ -4,8 +4,27 @@
 
 #include <juce_audio_processors/juce_audio_processors.h>
 
+#include <map>
+
 // The patch (layers, blocks, envelopes) lives next to the host parameters: hosts need a fixed parameter list,
 // so automation goes through the four macros, which can be assigned to any knob.
+// What the editor was showing. Hosts throw the editor away with its window, so it is kept here, and in the project.
+struct EditorView
+{
+    bool known = false;                   // an editor has been open
+    int layer = 0, param = 0;             // -1 = the sum; the selected control
+    juce::uint32 module = 0, drawing = 0;
+    bool chaosOpen = false;
+    int chaosPage = 0, shown = 0;         // both, original, wet
+    double scroll = 0.0;                  // of the chain
+    struct Zoom { double start = 0.0, end = 0.0; bool operator== (const Zoom&) const = default; };
+    std::map<juce::uint32, Zoom> zooms;   // ms, by the id of the layer's Sample block (0 = the sum); none = the whole sound
+    bool operator== (const EditorView&) const = default;
+
+    juce::ValueTree toTree() const;
+    static EditorView fromTree (const juce::ValueTree&);
+};
+
 class HitStackProcessor : public juce::AudioProcessor
 {
 public:
@@ -68,12 +87,19 @@ public:
     juce::AudioProcessorValueTreeState apvts;
     hs::Engine engine;
     std::atomic<int> uiWidth { 0 };
+    EditorView editorView() const;
+    void setEditorView (const EditorView&, int loadsSeen);   // ignored when another project has been loaded since
+    int projectsLoaded() const { return loads.load(); }   // changes when a host loads a state: the editor shows that one's view
 
 private:
     void setPatch (std::shared_ptr<hs::Patch>);   // clears the history
     void publish (hs::PatchPtr);
     void change (const std::function<void (hs::Patch&)>&, const juce::String& gesture, bool sound);
     juce::uint64 sounds = 0, published = 0;
+
+    mutable std::mutex viewMutex;   // hosts may ask for the state on any thread
+    EditorView lastView;
+    std::atomic<int> loads { 0 };
 
     mutable std::mutex patchMutex;
     hs::PatchPtr patch;

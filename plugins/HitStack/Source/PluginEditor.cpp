@@ -32,7 +32,7 @@ HitStackMainView::HitStackMainView (HitStackProcessor& p, klaud::LookAndFeel& lo
             processor.edit ([note] (Patch& q) { q.rootNote = note; });
     };
     bar.fit.onClick = [this] { wave.fit(); };
-    bar.view.onChange = [this] (int v) { wave.setView (v); };
+    bar.view.onChange = [this] (int v) { wave.setView (shown = v); };
     for (auto* c : std::initializer_list<juce::Component*> { &play, &dragOut, &undo, &redo, &playback, &root, &bar, &wave, &chain })
         addAndMakeVisible (c);
     for (int i = 0; i <= maxLayers; ++i)
@@ -52,17 +52,72 @@ HitStackMainView::HitStackMainView (HitStackProcessor& p, klaud::LookAndFeel& lo
     ui.selectLayer (processor.getPatch()->layers.empty() ? -1 : 0);
     setSize (baseWidth, baseHeight);
     sendLookAndFeelChange();   // text boxes made before their controls had a parent
+    seenLoads = processor.projectsLoaded();
+    update();
+    restoreView();
+    restored = true;
     update();
     startTimerHz (60);
 }
 
 HitStackMainView::~HitStackMainView()
 {
+    keepView();
     setLookAndFeel (nullptr);
+}
+
+// The host closes the editor with its window, or loads another project under it: go on where that one was.
+void HitStackMainView::restoreView()
+{
+    const auto v = processor.editorView();
+    if (! v.known)
+    {
+        wave.setZooms ({});
+        return;
+    }
+    ui.selectLayer (processor.getPatch()->layers.empty() ? -1 : v.layer);
+    if (const auto* m = ui.module (v.module); m != nullptr && juce::isPositiveAndBelow (v.param, (int) m->def().params.size()))
+        ui.select ({ v.module, v.param });
+    if (v.drawing != 0 && ui.module (v.drawing) != nullptr)
+        ui.draw (v.drawing);
+    ui.keepSelectionValid();
+    ui.openChaos (v.chaosOpen);
+    seenLayer = ui.layer;
+    wave.setZooms (v.zooms);
+    bar.view.setSelected (v.shown);
+    wave.setView (shown = v.shown);
+    chain.refresh();
+    chain.scrollTo (v.scroll);
+    chaos.showPage (v.chaosPage);
+    seenHit.revision = ~(juce::uint64) 0;
+}
+
+void HitStackMainView::keepView()
+{
+    if (! restored)
+        return;
+    EditorView v;
+    v.known = true;
+    v.layer = ui.layer;
+    v.module = ui.selected.module;
+    v.param = ui.selected.param;
+    v.drawing = ui.drawing;
+    v.chaosOpen = ui.chaosOpen;
+    v.chaosPage = chaos.shownPage();
+    v.shown = shown;
+    v.scroll = chain.scrolled();
+    v.zooms = wave.keptZooms();
+    if (v == kept)
+        return;
+    const auto patch = processor.getPatch();
+    kept = v;
+    std::erase_if (v.zooms, [&] (auto& z) { return z.first != 0 && patch->find (z.first) == nullptr; });   // removed layers
+    processor.setEditorView (v, seenLoads);
 }
 
 void HitStackMainView::update()
 {
+    keepView();
     if (const int now = processor.patchSerial(); now != seenPatch)
     {
         seenPatch = now;
@@ -83,13 +138,15 @@ void HitStackMainView::update()
             seenHit.revision = ~(juce::uint64) 0;   // draw the sound again
         chaos.refresh();
     }
+    if (const int now = processor.projectsLoaded(); std::exchange (seenLoads, now) != now)
+        restoreView();
 
     if (seenSelection != ui.selectionSerial())
     {
         seenSelection = ui.selectionSerial();
         if (std::exchange (seenLayer, ui.layer) != ui.layer)
         {
-            wave.fitSoon();
+            wave.showLayer();
             seenHit.revision = ~(juce::uint64) 0;
         }
         if (chaos.isVisible() != ui.chaosOpen)

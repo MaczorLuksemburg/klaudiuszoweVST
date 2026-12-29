@@ -250,7 +250,7 @@ namespace hs
               erodeP::mode, { erodeP::amount, erodeP::freq },
               { { false, erodeP::width }, { false, erodeP::follow }, { false, erodeP::take }, { false, erodeP::mix } } },
             { "fm", "FM", "Another layer, or the sound itself, shakes this sound's place in time: bells, growl, metal. 4x oversampled",
-              { { "depth",   "Depth",      0.0f, 20.0f,   0.4f,   S::cubic,  U::ms,        true,  "How far the sound is moved either way at full level of the source. Low sounds need more" },
+              { { "depth",   "Depth",      0.0f, 40.0f,   0.4f,   S::cubic,  U::ms,        true,  "How far the sound is moved either way at full level of the source. Low sounds need more" },
                 { "tone",    "Tone",      20.0f, 20000.0f, 20000.0f, S::log, U::hz,        true,  "Low-pass on the source: lower is smoother and less noisy (20 kHz = off)" },
                 { "mix",     "Mix",        0.0f, 100.0f,  100.0f, S::linear, U::percent,   true,  "Dry / modulated" },
                 { "spread",  "Spread",     0.0f, 100.0f,  0.0f,   S::linear, U::percent,   true,  "Moves left and right differently, at 100 % in opposite directions" } },

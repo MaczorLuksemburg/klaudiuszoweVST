@@ -32,6 +32,8 @@ private:
         chain.repaint();
     }
     void timerCallback() override { update(); }
+    void restoreView();
+    void keepView();
 
     // Declared first so the look and feel is in place before any child component is built.
     struct LookAndFeelSetter
@@ -52,7 +54,10 @@ private:
     std::vector<std::unique_ptr<hs::ui::LayerStrip>> strips;
     std::vector<std::unique_ptr<hs::ui::SourceTile>> sources;
 
-    int seenPatch = -1, seenSelection = -1, seenLayer = -2, seenPreview = -1, seenLayers = 0, laidOutLayers = 0;
+    int seenPatch = -1, seenSelection = -1, seenLayer = -2, seenPreview = -1, seenLayers = 0, laidOutLayers = 0, seenLoads = 0;
+    int shown = 0;                 // both, original, wet
+    EditorView kept;
+    bool restored = false;         // not before that: the empty start would be taken for the user's view
     float seenOut = 1000.0f;
     double seenGate = -1.0;
     juce::uint64 seenSound = 0;

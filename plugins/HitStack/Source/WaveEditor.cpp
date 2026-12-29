@@ -48,6 +48,43 @@ namespace hs::ui
     {
         if (fitPending && ui.preview != nullptr && ui.preview->complete)
             fit();
+        if (checkPending && ui.preview != nullptr && ui.preview->complete)
+        {
+            checkPending = false;
+            if (viewStart >= contentMs())   // nothing of the sound is there any more
+                fit();
+        }
+        repaint();
+    }
+
+    juce::uint32 WaveEditor::zoomKey() const
+    {
+        const auto now = ui.processor.getPatch();
+        return ui.layer >= 0 && ui.layer < (int) now->layers.size() ? now->layers[(size_t) ui.layer].source.id : 0;
+    }
+
+    void WaveEditor::keepZoom()
+    {
+        zooms[zoomKey()] = { viewStart, viewEnd };
+    }
+
+    void WaveEditor::fitSoon()
+    {
+        zooms.erase (zoomKey());
+        fitPending = true;
+        checkPending = false;
+    }
+
+    void WaveEditor::showLayer()
+    {
+        const auto kept = zooms.find (zoomKey());
+        fitPending = kept == zooms.end();
+        checkPending = ! fitPending;
+        if (checkPending)
+        {
+            viewStart = kept->second.start;
+            viewEnd = kept->second.end;
+        }
         repaint();
     }
 
@@ -146,7 +183,8 @@ namespace hs::ui
 
     void WaveEditor::fit()
     {
-        fitPending = false;
+        fitPending = checkPending = false;
+        zooms.erase (zoomKey());
         viewStart = std::min (0.0, delayMs - trimmedBefore());
         viewEnd = contentMs();
         repaint();
@@ -1237,6 +1275,7 @@ namespace hs::ui
                 viewStart = dragViewStart - e.getDistanceFromDragStartX() * perPixel;
                 viewEnd = viewStart + span;
                 limitView();
+                keepZoom();
                 repaint();
                 return;
             }
@@ -1335,6 +1374,8 @@ namespace hs::ui
                     setSample (reversed ? sampleP::end : sampleP::start, reversed ? 100.0f - percent : percent, "trim");
                     viewStart = dragViewStart - (startNow - dragStartValue) / speed;
                     viewEnd = viewStart + span;
+                    if (zooms.contains (zoomKey()))
+                        keepZoom();
                 }
                 return;
             }
@@ -1447,6 +1488,8 @@ namespace hs::ui
             viewEnd = viewStart + span * factor;
         }
         limitView();
+        keepZoom();
+        fitPending = false;
         repaint();
     }
 

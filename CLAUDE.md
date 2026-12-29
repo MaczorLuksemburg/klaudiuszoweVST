@@ -327,7 +327,7 @@ AI-made VST plugins for testing and fun.
   included), so it works for muted layers and doesn't depend on the order of layers; the source's fader and mute don't count.
   Taken: after its effects, or the sample alone. A layer that is already being built (a circle) is taken as the sample alone, and a
   hit has 24 of these renderers at most. A removed source = the block passes the sound on. `PatchUsage::of` and the picture's
-  `Front::others` look at what is listened to as well. FM is phase modulation: a delay line at 4x, its middle (20 ms) is latency,
+  `Front::others` look at what is listened to as well. FM is phase modulation: a delay line at 4x, its middle (40 ms) is latency,
   Depth in ms either way, six-point reading. AM uses Ring Mod's Carrier formula. Uses: the wave, its level, the level turned round.
 - Speed of the DSP (`Dsp.h`): everything heavy works on whole blocks of 64. `Oversampler` = two half-band steps, `up` -> four values per
   sample -> `down` (flat to 20.7 kHz, latency 56): use it for every new block that bends or multiplies. `quickExp2`, `quickLog2`,
@@ -406,6 +406,9 @@ AI-made VST plugins for testing and fun.
   (also on drawn curves; Delete removes it), middle-drag pans, wheel zooms, Ctrl-drag = start delay, Alt-drag bends
   the line. Points stick to the knob's own value (7 px); Alt on a point moves it freely, Shift in whole units. On knobs Shift is
   finer, Ctrl goes in whole semitones or dB (also with the wheel).
+- Hosts throw the editor away with its window, so what it showed (layer, control, zoom of each layer, chain scroll, chaos panel, Both/
+  Original/Wet) lives in the processor (`EditorView`, saved as the state child `VIEW`). A layer has a zoom of its own only after the user
+  zoomed or moved the view; otherwise, and after Fit or a new sample, the whole sound is shown.
 - `HitStack_Tests --window <seconds>` opens the real editor with sound running and prints every patch change: drive it with
   xdotool (needs Xvfb and a window manager such as openbox) to test what synthetic mouse events miss. That is how dropping
   modulation tiles was found to work for Macro 1 only.

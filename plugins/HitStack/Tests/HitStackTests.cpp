@@ -2507,6 +2507,87 @@ namespace
         saveSnapshot (*editor, folder.getChildFile ("hitstack-small.png"));
     }
 
+    // Hosts close the editor with its window: opened again, it shows what it showed.
+    void testKeptView()
+    {
+        std::cout << "Kept view" << std::endl;
+        auto p = make (true);
+        p->edit ([] (Patch& patch)
+        {
+            fillRichPatch (patch);
+            for (int i = 0; i < 9; ++i)
+                patch.addEffect (0, 99, ModuleType::filter);
+        });
+        std::unique_ptr<juce::AudioProcessorEditor> editor;
+        HitStackMainView* view = nullptr;
+        const auto settle = [&] (HitStackProcessor& h) { view->update(); h.engine.waitUntilIdle (20000); view->update(); };
+        const auto open = [&] (HitStackProcessor& h)
+        {
+            editor.reset (h.createEditor());
+            view = &static_cast<HitStackEditor*> (editor.get())->mainView();
+            settle (h);
+        };
+        const auto zoom = [&] (float amount, double ms)
+        {
+            const auto at = view->waveEditor().pointPosition (ms, 0.0f);
+            view->waveEditor().mouseWheelMove (mouse (view->waveEditor(), at, at), { 0.0f, amount, false, false, false });
+        };
+        const auto span = [&] { return std::make_pair (view->waveEditor().pointPosition (0.0, 0.0f).x, view->waveEditor().pointPosition (100.0, 0.0f).x); };
+
+        open (*p);
+        const auto whole = span();
+        zoom (1.5f, 60.0);
+        const auto first = span();
+        view->state().selectLayer (1);
+        settle (*p);
+        zoom (0.7f, 20.0);
+        const auto second = span();
+        view->state().selectLayer (0);
+        settle (*p);
+        const bool layers = first != whole && second != first && span() == first;
+        view->state().selectLayer (1);
+        settle (*p);
+        expect (layers && span() == second, "each layer keeps its zoom");
+
+        view->state().selectLayer (0);
+        const auto drive = p->getPatch()->layers[0].effects[0].id;
+        view->state().select ({ drive, distP::bias });
+        settle (*p);
+        view->chainView().scrollTo (300.0);
+        view->state().openChaos (true);
+        settle (*p);
+        const auto same = [&] { return span() == first && view->state().layer == 0 && view->state().selected == hs::ui::ParamRef { drive, distP::bias }
+                                    && std::abs (view->chainView().scrolled() - 300.0) < 0.01 && view->state().chaosOpen; };
+        const bool before = same();
+        editor = nullptr;
+        open (*p);
+        expect (before && same(), "a window that is opened again shows the same part, control, blocks and panel");
+
+        juce::MemoryBlock saved;
+        p->getStateInformation (saved);
+        editor = nullptr;
+        auto q = make (true);
+        q->setStateInformation (saved.getData(), (int) saved.getSize());
+        open (*q);
+        expect (same(), "so does a project that is opened again");
+        view->waveEditor().fit();
+        editor = nullptr;
+        open (*q);
+        const auto fitted = span();
+        q->setStateInformation (saved.getData(), (int) saved.getSize());
+        settle (*q);
+        expect (fitted == whole && same(), "Fit forgets the zoom, and a project loaded under an open window brings its own");
+        view->state().selectLayer (1);
+        settle (*q);
+        expect (span() == second, "with the zoom of its other layers");
+        q->edit ([] (Patch& patch) { patch.layers.clear(); });
+        settle (*q);
+        editor = nullptr;
+        open (*q);
+        editor = nullptr;
+        expect (q->editorView().zooms.empty(), "layers that are gone are forgotten");
+    }
+
     // `--window <seconds>`: the real editor in a real window with sound running, to be used by hand or by xdotool.
     // Prints every change of the patch, so a script can see what a real mouse does.
     void showWindow (double seconds)
@@ -3104,6 +3185,7 @@ int main (int argc, char* argv[])
     if (args.contains ("--gui-only"))
     {
         testGui (juce::File::getCurrentWorkingDirectory());
+        testKeptView();
         return failures == 0 ? 0 : 1;
     }
 
@@ -3130,6 +3212,7 @@ int main (int argc, char* argv[])
         const int snapshotIndex = args.indexOf ("--snapshot");
         testGui (snapshotIndex >= 0 && snapshotIndex + 1 < args.size() ? juce::File (args[snapshotIndex + 1])
                                                                        : juce::File::getCurrentWorkingDirectory());
+        testKeptView();
     }
 
     std::cout << (failures == 0 ? "All tests passed" : juce::String (failures) + " test(s) failed") << std::endl;

@@ -238,10 +238,69 @@ juce::AudioBuffer<float> HitStackProcessor::renderForExport (hs::PatchPtr p, con
 }
 
 //==============================================================================
+juce::ValueTree EditorView::toTree() const
+{
+    juce::ValueTree t ("VIEW");
+    t.setProperty ("layer", layer, nullptr);
+    t.setProperty ("param", param, nullptr);
+    t.setProperty ("module", (juce::int64) module, nullptr);
+    t.setProperty ("drawing", (juce::int64) drawing, nullptr);
+    t.setProperty ("chaos", chaosOpen, nullptr);
+    t.setProperty ("page", chaosPage, nullptr);
+    t.setProperty ("shown", shown, nullptr);
+    t.setProperty ("scroll", scroll, nullptr);
+    for (auto& [id, z] : zooms)
+    {
+        juce::ValueTree zt ("ZOOM");
+        zt.setProperty ("of", (juce::int64) id, nullptr);
+        zt.setProperty ("start", z.start, nullptr);
+        zt.setProperty ("end", z.end, nullptr);
+        t.appendChild (zt, nullptr);
+    }
+    return t;
+}
+
+EditorView EditorView::fromTree (const juce::ValueTree& t)
+{
+    EditorView v;
+    if (! t.isValid())
+        return v;
+    const auto number = [] (const juce::var& x) { const double d = x; return std::isfinite (d) ? juce::jlimit (-1.0e7, 1.0e7, d) : 0.0; };
+    v.known = true;
+    v.layer = t["layer"];
+    v.param = t["param"];
+    v.module = (juce::uint32) (juce::int64) t["module"];
+    v.drawing = (juce::uint32) (juce::int64) t["drawing"];
+    v.chaosOpen = t["chaos"];
+    v.chaosPage = juce::jlimit (0, hs::Chaos::maxPages - 1, (int) t["page"]);
+    v.shown = juce::jlimit (0, 2, (int) t["shown"]);
+    v.scroll = number (t["scroll"]);
+    for (auto z : t)
+        if (const Zoom zoom { number (z["start"]), number (z["end"]) }; z.hasType ("ZOOM") && zoom.end - zoom.start >= 0.5)
+            v.zooms[(juce::uint32) (juce::int64) z["of"]] = zoom;
+    return v;
+}
+
+EditorView HitStackProcessor::editorView() const
+{
+    const std::lock_guard hold (viewMutex);
+    return lastView;
+}
+
+void HitStackProcessor::setEditorView (const EditorView& v, int loadsSeen)
+{
+    const std::lock_guard hold (viewMutex);
+    if (loadsSeen == loads.load())
+        lastView = v;
+}
+
 void HitStackProcessor::getStateInformation (juce::MemoryBlock& destData)
 {
     auto state = apvts.copyState();
     state.removeChild (state.getChildWithName ("PATCH"), nullptr);
+    state.removeChild (state.getChildWithName ("VIEW"), nullptr);
+    if (const auto v = editorView(); v.known)
+        state.appendChild (v.toTree(), nullptr);
     state.setProperty ("uiWidth", uiWidth.load(), nullptr);
     state.setProperty ("gateMs", gateMs.load(), nullptr);
     state.setProperty ("variant", viewVariant.load(), nullptr);
@@ -262,8 +321,13 @@ void HitStackProcessor::setStateInformation (const void* data, int sizeInBytes)
     gateMs = juce::jlimit (1.0f, 20000.0f, (float) state.getProperty ("gateMs", 250.0f));
     auto loaded = std::make_shared<hs::Patch> (hs::Patch::fromTree (patchTree));
     state.removeChild (patchTree, nullptr);
+    auto view = EditorView::fromTree (state.getChildWithName ("VIEW"));
+    state.removeChild (state.getChildWithName ("VIEW"), nullptr);
     apvts.replaceState (state);
     setPatch (std::move (loaded));
+    const std::lock_guard hold (viewMutex);
+    lastView = std::move (view);
+    ++loads;
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
