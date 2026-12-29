@@ -872,6 +872,97 @@ namespace
             q->setPlayHead (nullptr);
     }
 
+    // The user's hi-hat: sixteenths at 120 BPM from the sequencer, chaos on two knobs, one knob being turned.
+    void fillHatPatch (Patch& patch)
+    {
+        auto random = std::make_shared<juce::Random> (9);
+        auto& l = patch.addLayer (makeSample (9200, [random] (int, int i) { return (random->nextFloat() - 0.5f) * std::exp (-(float) i / 1200.0f); }, 44100.0));
+        l.source.choices[sampleP::keytrack] = 1;
+        auto& erode = patch.addEffect (0, 0, ModuleType::erode);
+        erode.params[erodeP::amount].value = 30.0f;
+        erode.params[erodeP::freq].value = 15000.0f;
+        erode.params[erodeP::mix].value = 100.0f;
+        erode.params[erodeP::amount].mod[sourceChaos1] = 0.1f;
+        auto& reverb = patch.addEffect (0, 1, ModuleType::reverb);
+        reverb.params[revP::size].value = 16.7f;
+        reverb.params[revP::decay].value = 0.2f;
+        reverb.params[revP::mix].value = 25.0f;
+        auto& dist = patch.addEffect (0, 2, ModuleType::distortion);
+        dist.params[distP::drive].value = 2.0f;
+        dist.params[distP::drive].mod[sourceChaos2] = 0.1f;
+        patch.addEffect (0, 3, ModuleType::compressor);
+        patch.addEffect (0, 4, ModuleType::control);
+        juce::Random fixed (12);
+        patch.chaos = Chaos::random (fixed);
+    }
+
+    // While a knob is turned: shortcuts save the CPU, the sound and the picture stay what they were.
+    void testTurning()
+    {
+        std::cout << "Turning a knob" << std::endl;
+        bool same = true, tracesSame = true;
+        for (int block = 0; block < 5; ++block)
+        {
+            auto p = make (true);
+            p->edit (fillHatPatch);
+            for (int i = 0; i < 4; ++i)
+            {
+                p->edit ([=] (Patch& patch)
+                {
+                    auto& m = patch.layers[0].effects[(size_t) block];
+                    m.params[m.type == ModuleType::control ? (size_t) ctrlP::pan : 0].value = -20.0f + (float) i;
+                    if (i == 3)
+                        patch.layers[0].effects[1].on = false;
+                }, "drag");
+                p->engine.requestPreview (p->getPatch(), 0, p->viewHit(), 100.0);
+                p->engine.waitUntilIdle (10000);
+                const auto shown = p->engine.getPreview();
+                Traces traces;
+                HitRenderer fresh (*p->getPatch(), sr, 0);
+                fresh.collect (&traces);
+                fresh.start (p->viewHit().input (*p->getPatch()));
+                std::vector<float> l (shown->left.size()), r (l.size());
+                fresh.render (l.data(), r.data(), (int) l.size());
+                const auto close = [] (const std::vector<float>& x, const std::vector<float>& y)
+                {
+                    bool ok = x.size() == y.size() && x.size() > 4000;
+                    for (size_t k = 0; ok && k < x.size(); ++k)
+                        ok = std::abs (x[k] - y[k]) < 1.0e-6f;   // the front was cut off where nobody hears it
+                    return ok;
+                };
+                same = same && shown->complete && close (l, shown->left) && close (r, shown->right);
+                for (auto& [id, values] : traces.values)
+                    for (size_t k = 0; k < std::min (values.size(), shown->traces.values.at (id).size()); ++k)
+                        tracesSame = tracesSame && std::abs (values[k] - shown->traces.values.at (id)[k]) < 1.0e-3f;
+            }
+        }
+        expect (same && tracesSame, "a picture that reuses the front of the chain is the same as a new one (-120 dB)");
+
+        const auto run = [] (HitStackProcessor& p, bool slowly, int& liveBlocks)
+        {
+            Buffer out (2, 48000);
+            for (int start = 0; start < 48000; start += 480)
+            {
+                if (start % 1440 == 0)
+                    p.edit ([start] (Patch& patch) { patch.layers[0].effects[2].params[distP::drive].value = 2.0f + (float) start / 6000.0f; }, "drag");
+                const auto part = play (p, 480, start % 6240 == 0 ? std::vector<Note> { { 0, 60, 100 } } : std::vector<Note> {});
+                for (int ch = 0; ch < 2; ++ch)
+                    out.copyFrom (ch, start, part, ch, 0, 480);
+                liveBlocks += p.engine.stats().liveVoices;
+                if (slowly)
+                    juce::Thread::sleep (10);
+            }
+            return out;
+        };
+        int always = 0, briefly = 0;
+        auto live = make (false), helped = make (true);
+        live->edit (fillHatPatch);
+        helped->edit (fillHatPatch);
+        const auto a = run (*live, false, always), b = run (*helped, true, briefly);
+        expect (difference (a, b) < 1.0e-6f && a.getMagnitude (0, 48000) > 0.05f, "hits are taken over by the background without a trace");
+        expect (briefly < always / 2, "and are live only for a moment (" + juce::String (briefly) + " instead of " + juce::String (always) + " voice blocks)");
+    }
+
     void testEffects()
     {
         std::cout << "Effects" << std::endl;
@@ -1580,6 +1671,14 @@ namespace
     }
 
     //==============================================================================
+    void timePainting (juce::Component& c, const char* name)
+    {
+        const auto t0 = juce::Time::getMillisecondCounterHiRes();
+        for (int i = 0; i < 20; ++i)
+            c.createComponentSnapshot (c.getLocalBounds());
+        std::cout << "        painting " << name << ": " << juce::String ((juce::Time::getMillisecondCounterHiRes() - t0) / 20.0, 1) << " ms" << std::endl;
+    }
+
     void saveSnapshot (juce::Component& component, const juce::File& file, float scale = 1.0f)
     {
         const auto image = component.createComponentSnapshot (component.getLocalBounds(), true, scale);
@@ -2045,6 +2144,8 @@ namespace
         p->apvts.getParameter ("macro1")->setValueNotifyingHost (0.35f);
         settle();
         saveSnapshot (*editor, folder.getChildFile ("hitstack-layer1.png"));
+        timePainting (wave, "the waveform");
+        timePainting (view.chainView(), "the blocks");
         view.state().selectLayer (1);
         settle();
         saveSnapshot (*editor, folder.getChildFile ("hitstack-layer2.png"));
@@ -2265,6 +2366,128 @@ namespace
         }
     }
 
+    void benchmarkTurning()
+    {
+        std::cout << "Hi-hat in sixteenths at 120 BPM while a knob is turned for 6 s (all in % of one core)" << std::endl;
+        {
+            Patch patch;
+            fillHatPatch (patch);
+            const juce::ScopedNoDenormals none;
+            for (int only = -1; only < 5; ++only)
+            {
+                auto part = patch;
+                for (int i = 0; i < 5; ++i)
+                    part.layers[0].effects[(size_t) i].on = only < 0 || i == only;
+                double ms = 0.0;
+                int length = 0;
+                HitRenderer r (part, sr);
+                HitKey key;
+                std::vector<float> x (4096), y (4096);
+                for (int times = 0; times < 20; ++times)
+                {
+                    r.start (key.input (part));
+                    const auto t0 = juce::Time::getMillisecondCounterHiRes();
+                    for (length = 0; ! r.finished(); length += 4096)
+                        r.render (x.data(), y.data(), 4096);
+                    ms += (juce::Time::getMillisecondCounterHiRes() - t0) / 20.0;
+                }
+                std::cout << "  " << (only < 0 ? "whole hit" : part.layers[0].effects[(size_t) only].def().name) << ": " << juce::String (length / sr, 2) << " s in " << juce::String (ms, 2) << " ms" << std::endl;
+            }
+        }
+        for (int block : { 0, 2, 4 })
+        {
+            auto p = make (true);
+            p->edit (fillHatPatch);
+            const auto picture = [&]
+            {
+                const int count = p->engine.previewCount();
+                p->engine.requestPreview (p->getPatch(), 0, p->viewHit(), 1.0e9);
+                p->engine.waitUntilIdle (5000);
+                return p->engine.previewCount() - count;
+            };
+            picture();
+            const auto cpuNow = [] { timespec t; clock_gettime (CLOCK_PROCESS_CPUTIME_ID, &t); return (double) t.tv_sec * 1000.0 + 1.0e-6 * (double) t.tv_nsec; };
+            double spent = 0.0;
+            for (int i = 0; i < 30; ++i)
+            {
+                p->edit ([&, b = (size_t) block] (Patch& patch) { patch.layers[0].effects[b].params[block == 4 ? (size_t) ctrlP::pan : 0].value = 10.0f + (float) i * 0.1f; }, "drag");
+                const double t0 = cpuNow();
+                picture();
+                if (i >= 5)
+                    spent += (cpuNow() - t0) / 25.0;
+            }
+            std::cout << "  a picture while block " << block + 1 << " is turned: " << juce::String (spent, 2) << " ms" << std::endl;
+        }
+        const auto cpu = [] (clockid_t c) { timespec t; clock_gettime (c, &t); return (double) t.tv_sec + 1.0e-9 * (double) t.tv_nsec; };
+        const std::pair<const char*, int> cases[] { { "nothing turned    ", -1 }, { "random velocities ", -2 }, { "velocity pattern  ", -3 }, { "Pan (last block)  ", 4 }, { "Drive (middle)    ", 2 }, { "Erode (first)     ", 0 } };
+        for (auto& [name, block] : cases)
+        {
+            Song song;
+            auto p = make (true);
+            p->engine.setRepeatsNeeded (2);
+            p->engine.setLoadLimit (0.5f);
+            p->setPlayHead (&song);
+            p->edit (fillHatPatch);
+            if (block <= -2)
+                p->edit ([] (Patch& patch) { patch.layers[0].effects[0].params[erodeP::amount].mod[sourceVelocity] = 0.3f; });
+            std::atomic<bool> stop { false }, counting { false };
+            double audioCpu = 0.0;
+            std::vector<double> times;
+            std::thread audio ([&]
+            {
+                Buffer buffer (2, 480);
+                juce::Random random (3);
+                song.playing = true;
+                auto next = std::chrono::steady_clock::now();
+                for (int i = 0; ! stop; ++i)
+                {
+                    song.beat = i * 0.02;
+                    juce::MidiBuffer midi;
+                    if (const int at = i * 480 % 6000; at < 480)
+                        midi.addEvent (juce::MidiMessage::noteOn (1, 60, (juce::uint8) (block == -2 ? 1 + random.nextInt (127) : block == -3 ? 60 + 20 * (i * 480 / 6000 % 4) : 100)), 0);
+                    const auto c0 = cpu (CLOCK_THREAD_CPUTIME_ID);
+                    p->processBlock (buffer, midi);
+                    const double spent = cpu (CLOCK_THREAD_CPUTIME_ID) - c0;
+                    if (counting)
+                    {
+                        audioCpu += spent;
+                        times.push_back (spent / 0.01 * 100.0);
+                    }
+                    next += std::chrono::milliseconds (10);
+                    std::this_thread::sleep_until (next);
+                }
+            });
+            juce::Thread::sleep (3000);
+            const double process0 = cpu (CLOCK_PROCESS_CPUTIME_ID), mine0 = cpu (CLOCK_THREAD_CPUTIME_ID);
+            const int pictures0 = p->engine.previewCount();
+            counting = true;
+            const auto t0 = juce::Time::getMillisecondCounterHiRes();
+            for (int i = 0; juce::Time::getMillisecondCounterHiRes() - t0 < 6000.0; ++i)
+            {
+                if (block >= 0)
+                {
+                    p->edit ([&, b = (size_t) block] (Patch& patch)
+                    {
+                        const int param = block == 4 ? (int) ctrlP::pan : 0;
+                        patch.layers[0].effects[b].params[(size_t) param].value = 10.0f + 8.0f * std::sin ((float) i * 0.1f);
+                    }, "drag");
+                    p->engine.requestPreview (p->getPatch(), 0, p->viewHit(), 210.0);
+                }
+                juce::Thread::sleep (16);
+            }
+            counting = false;
+            const double seconds = (juce::Time::getMillisecondCounterHiRes() - t0) * 0.001;
+            const double mine = cpu (CLOCK_THREAD_CPUTIME_ID) - mine0, all = cpu (CLOCK_PROCESS_CPUTIME_ID) - process0;
+            stop = true;
+            audio.join();
+            p->setPlayHead (nullptr);
+            std::sort (times.begin(), times.end());
+            const auto percent = [seconds] (double s) { return juce::String (100.0 * s / seconds, 1); };
+            std::cout << "  " << name << ": all " << percent (all) << " = audio " << percent (audioCpu) << " (99 % of blocks under " << juce::String (times[times.size() * 99 / 100], 1) << ") + background "
+                      << percent (all - audioCpu - mine) << " + editing " << percent (mine) << "; " << juce::String ((p->engine.previewCount() - pictures0) / seconds, 0) << " pictures/s" << std::endl;
+        }
+    }
+
     void benchmark()
     {
         std::cout << "CPU (one core, 48 kHz, 256-sample blocks)" << std::endl;
@@ -2358,6 +2581,11 @@ int main (int argc, char* argv[])
         return failures == 0 ? 0 : 1;
     }
 
+    if (args.contains ("--bench-turn"))
+    {
+        benchmarkTurning();
+        return 0;
+    }
     if (args.contains ("--bench-heavy"))
     {
         benchmarkHeavy();
@@ -2394,6 +2622,7 @@ int main (int argc, char* argv[])
     testStretch();
     testAdsr();
     testChaos();
+    testTurning();
     testEffects();
     testCreative();
     testMovingMacros();

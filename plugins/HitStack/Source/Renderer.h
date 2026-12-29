@@ -88,6 +88,7 @@ namespace hs
         void prepare (const std::vector<std::unique_ptr<Effect>>&, double sampleRate);
         void start();
         bool isOver (size_t i) const { return i < over; }
+        void skipTo (size_t i) { if (over < i) { over = i; quiet = 0; } }
         // After block i ran on a chain whose input has ended.
         void check (const Effect&, size_t i, float* left, float* right, int count);
 
@@ -104,6 +105,16 @@ namespace hs
         std::map<juce::uint32, std::vector<float>> values;
     };
 
+    // What comes into one block of a layer's chain, kept while a knob of that block (or one after it) is turned: all that lies
+    // before it doesn't have to be worked out again for every picture.
+    struct Prefix
+    {
+        size_t index = 0;                // the block, counting those that are on
+        std::vector<float> left, right;  // up to the moment where nothing more comes in
+        bool complete = false;
+        Traces traces;                   // of the blocks before it
+    };
+
     class LayerRenderer
     {
     public:
@@ -115,8 +126,13 @@ namespace hs
         void letGo (juce::int64 time);   // the key: a layer with an ADSR goes into its release, or never starts
         void takeRelease (const Patch&);   // of the same layer in a newer patch
         void collect (Traces* t) { traces = t; }
+        void record (Prefix* p) { recording = p; }              // before start
+        void playFrom (const Prefix* p) { prefix = p; }         // before start; made by a chain with the same latency
+        int ahead() const { return latency; }
 
     private:
+        void finishRecording();
+        void keep (size_t index, const float* left, const float* right, int count);
         void read (float* left, float* right, int count);
         void run (float* left, float* right, int count);
 
@@ -128,6 +144,10 @@ namespace hs
         std::vector<std::unique_ptr<Effect>> effects;
         ChainEnd chainEnd;
         Traces* traces = nullptr;
+        Prefix* recording = nullptr;
+        const Prefix* prefix = nullptr;
+        size_t prefixPosition = 0;
+        int waitFor = 0;             // silence before the sound counts as over
         float volume = 1.0f;
         int latency = 0, silenceNeeded = 0;
 
@@ -164,6 +184,7 @@ namespace hs
         int letGo();   // the key, now. Returns the gate that gives the same sound from the start, to the bit
         // Gates count blocks as they are worked out, which is `ahead()` samples before they are heard.
         int ahead() const { return latency; }
+        LayerRenderer* soloLayer() { return solo && ! layers.empty() ? layers.front().get() : nullptr; }
         static int gateFor (juce::int64 samples, int ahead) { return (int) ((samples + ahead + block - 1) / block); }
         bool finished() const { return ended && fifoRead >= fifoSize; }
         void collect (Traces*);   // of the solo layer, or of the sum effects

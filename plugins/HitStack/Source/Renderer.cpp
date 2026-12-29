@@ -1121,6 +1121,13 @@ namespace hs
         chainEnd.start();
         sourceEnded = last - first < 1.0;
         done = sourceEnded;
+        prefixPosition = 0;
+        waitFor = silenceNeeded;
+        for (size_t i = 0; prefix != nullptr && i < prefix->index; ++i)
+            waitFor -= effects[i]->tailSamples();   // the wait for these is over already
+        if (prefix != nullptr && traces != nullptr)
+            for (auto& [id, values] : prefix->traces.values)
+                traces->values[id] = values;
 
         // Run through the chain's latency now: its first output sample then lands exactly on the start.
         for (int left = latency; left > 0 && ! done;)
@@ -1286,12 +1293,54 @@ namespace hs
             sourceEnded = true;
     }
 
+    void LayerRenderer::keep (size_t index, const float* left, const float* right, int count)
+    {
+        if (recording == nullptr || recording->index != index || recording->complete)
+            return;
+        recording->left.insert (recording->left.end(), left, left + count);
+        recording->right.insert (recording->right.end(), right, right + count);
+        if (sourceEnded && (index == 0 || chainEnd.isOver (index - 1)))
+            finishRecording();
+    }
+
+    void LayerRenderer::finishRecording()
+    {
+        if (recording == nullptr || recording->complete)
+            return;
+        recording->complete = true;
+        if (traces != nullptr)
+            for (size_t i = 0; i < recording->index; ++i)
+                if (const auto found = traces->values.find (effects[i]->id()); found != traces->values.end())
+                    recording->traces.values[found->first] = found->second;
+    }
+
     void LayerRenderer::run (float* left, float* right, int count)
     {
-        read (left, right, count);
         int64 time = clock;
-        for (size_t i = 0; i < effects.size(); ++i)
+        size_t begin = 0;
+        if (prefix != nullptr)
         {
+            const auto n = (size_t) count, size = prefix->left.size(), there = std::min (n, size - std::min (size, prefixPosition));
+            for (auto& [from, to] : { std::pair { &prefix->left, left }, { &prefix->right, right } })
+            {
+                std::copy_n (from->data() + std::min (size, prefixPosition), there, to);
+                std::fill (to + there, to + n, 0.0f);
+            }
+            prefixPosition += n;
+            begin = prefix->index;
+            for (size_t i = 0; i < begin; ++i)
+                time -= effects[i]->latency();
+            if (prefixPosition >= size)
+            {
+                sourceEnded = true;
+                chainEnd.skipTo (begin);
+            }
+        }
+        else
+            read (left, right, count);
+        for (size_t i = begin; i < effects.size(); ++i)
+        {
+            keep (i, left, right, count);
             auto& e = *effects[i];
             const bool over = chainEnd.isOver (i);
             if (! over)
@@ -1304,6 +1353,7 @@ namespace hs
             if (traces != nullptr && time >= 0)
                 traces->values[e.id()].push_back (over ? 0.0f : e.meter());
         }
+        keep (effects.size(), left, right, count);
         if (volume != 1.0f)
         {
             juce::FloatVectorOperations::multiply (left, volume, count);
@@ -1317,7 +1367,9 @@ namespace hs
         for (int i = 0; i < count; ++i)
             peak = std::max (peak, std::max (std::abs (left[i]), std::abs (right[i])));
         silent = peak < silence ? silent + count : 0;
-        done = silent >= silenceNeeded && std::none_of (effects.begin(), effects.end(), [] (auto& e) { return e->ringing (silence); });
+        done = silent >= waitFor && std::none_of (effects.begin(), effects.end(), [] (auto& e) { return e->ringing (silence); });
+        if (done)
+            finishRecording();   // what is still to come can't be heard
     }
 
     bool LayerRenderer::add (float* left, float* right, int count, int64 time)

@@ -257,8 +257,11 @@ namespace hs
                 continue;
             {
                 const juce::SpinLock::ScopedLockType hold (storeLock);
-                if (findStored (key) != nullptr)
+                if (auto* there = findStored (key))
+                {
+                    there->once = false;
                     continue;
+                }
             }
             wanted.push_front (key);
         }
@@ -280,6 +283,7 @@ namespace hs
         {
             const juce::SpinLock::ScopedLockType hold (storeLock);
             const auto revision = latestRevision.load();
+            const auto now = juce::Time::getMillisecondCounter();
             const auto drop = [&] (int i)
             {
                 dropped.emplace_back (stored[(size_t) i]);
@@ -287,8 +291,11 @@ namespace hs
                 stored[(size_t) i] = stored[(size_t) --numStored];
             };
             for (int i = numStored; --i >= 0;)
-                if (stored[(size_t) i]->key.revision != revision && stored[(size_t) i]->users.load() == 0)
+            {
+                const auto& h = *stored[(size_t) i];
+                if (h.users.load() == 0 && (h.once || h.key.revision != revision) && (h.made == 0 || now - h.made > 500))   // give its hit time to pick it up
                     drop (i);
+            }
             while (numStored > maxStored - 8 || storedBytes.load() > maxBytes)
             {
                 int oldest = -1;
@@ -327,7 +334,7 @@ namespace hs
         s.rendering = ! wanted.empty() || ! running.empty();
         const juce::SpinLock::ScopedLockType hold (storeLock);
         for (int i = 0; i < numStored; ++i)
-            if (stored[(size_t) i]->key.revision == latestRevision.load())
+            if (stored[(size_t) i]->key.revision == latestRevision.load() && ! stored[(size_t) i]->once)
                 ++s.stored;
         s.bytes = storedBytes.load();
         return s;
@@ -340,7 +347,7 @@ namespace hs
         {
             {
                 const std::lock_guard lock (jobs);
-                if (wanted.empty() && running.empty() && previewJob == nullptr && ! previewRunning
+                if (wanted.empty() && running.empty() && urgent.empty() && previewJob == nullptr && ! previewRunning
                     && requestFifo.getNumReady() == 0
                     && std::none_of (handovers.begin(), handovers.end(), [] (auto& h) { const int st = h.state.load(); return st == Handover::wanted || st == Handover::working; }))
                     return true;
@@ -437,7 +444,51 @@ namespace hs
         auto input = job.hit.input (*job.patch);
         if (job.gateMs >= 0.0)
             input.gate = HitRenderer::gateFor ((juce::int64) (job.gateMs * 0.001 * rate), renderer.ahead());
+
+        // Where the chain differs from the picture before: everything in front of that place can be reused.
+        PreviewCache next;
+        bool useful = false;
+        auto* chain = renderer.soloLayer();
+        if (chain != nullptr)
+        {
+            next.layer = job.patch->layers[(size_t) job.layer];
+            std::erase_if (next.layer.effects, [] (auto& m) { return ! m.on; });
+            next.input = input;
+            next.rate = rate;
+            next.ahead = chain->ahead();
+            const auto same = [] (const Layer& a, const Layer& b)   // how many blocks at the front are the same, -1 = not even the sample
+            {
+                if (a.sample != b.sample || ! (a.source == b.source))
+                    return -1;
+                int n = 0;
+                while (n < (int) std::min (a.effects.size(), b.effects.size()) && a.effects[(size_t) n] == b.effects[(size_t) n])
+                    ++n;
+                return n;
+            };
+            const int unchanged = same (next.layer, lastPreviewed);
+            lastPreviewed = next.layer;
+            const auto& c = previewCache;
+            const bool valid = c.prefix.complete && same (next.layer, c.layer) >= (int) c.prefix.index && c.rate == rate && c.ahead == next.ahead
+                            && c.input.sources == input.sources && c.input.semitones == input.semitones && c.input.bpm == input.bpm && c.input.gate == input.gate;
+            if (valid)
+                chain->playFrom (&c.prefix);
+            if (unchanged >= 0 && ! (valid && (int) c.prefix.index == unchanged) && ! (valid && (int) c.prefix.index > unchanged))
+            {
+                next.prefix.index = (size_t) unchanged;
+                chain->record (&next.prefix);
+                useful = true;
+            }
+        }
         renderer.start (input);
+        const juce::ScopeGuard remember { [&] { if (useful && next.prefix.complete) previewCache = std::move (next); } };
+        const auto evenTraces = [] (Preview& v)   // blocks that weren't run have shorter ones
+        {
+            size_t longest = 0;
+            for (auto& [id, values] : v.traces.values)
+                longest = std::max (longest, values.size());
+            for (auto& [id, values] : v.traces.values)
+                values.resize (longest, 0.0f);
+        };
 
         const auto publish = [&] (std::shared_ptr<Preview> p)
         {
@@ -466,6 +517,7 @@ namespace hs
             if (now - last > 50.0 || (! shown && (double) view.left.size() >= visible))
             {
                 auto part = std::make_shared<Preview> (view);
+                evenTraces (*part);
                 part->complete = false;
                 if (follows)
                 {
@@ -479,14 +531,56 @@ namespace hs
                 shown = true;
                 last = juce::Time::getMillisecondCounterHiRes();
             }
-            if (shown)
+            if (shown && ! (useful && ! next.prefix.complete))
             {
                 const std::lock_guard lock (jobs);
                 if (previewJob != nullptr)
                     return;   // something newer: its front matters more than this one's tail
             }
         }
+        evenTraces (view);
         publish (std::make_shared<Preview> (std::move (view)));
+    }
+
+    // Called with `jobs` held, gives it back held.
+    bool Engine::relieve (std::unique_lock<std::mutex>& lock)
+    {
+        const auto now = juce::Time::getMillisecondCounter();
+        while (! urgent.empty() && (now - urgent.front().since > 250 || urgent.size() > 8))
+            urgent.pop_front();   // too late to be of much help, and there is more to do than time
+        if (urgent.empty() || relieving > 0)
+            return false;
+        const auto key = urgent.back().key;
+        urgent.pop_back();
+        const auto source = std::find_if (compiledPatches.begin(), compiledPatches.end(), [&] (auto& c) { return c->revision == key.revision; });
+        if (source == compiledPatches.end() || std::find (running.begin(), running.end(), key) != running.end())
+            return true;
+        {
+            const juce::SpinLock::ScopedLockType hold (storeLock);
+            if (findStored (key) != nullptr)
+                return true;
+        }
+        const auto patch = (*source)->patch;
+        const double rate = (*source)->rate;
+        ++relieving;
+        running.push_back (key);
+        lock.unlock();
+        const auto began = juce::Time::getMillisecondCounterHiRes();
+        auto hit = renderHit (*patch, key, rate, false);
+        lock.lock();
+        --relieving;
+        std::erase (running, key);
+        renderMs += 0.3 * (std::max (1.0, juce::Time::getMillisecondCounterHiRes() - began) - renderMs);
+        if (std::abs (rate - sampleRate) < 1.0e-6)
+        {
+            hit->once = key.revision != latestRevision.load() || timesHeard (key) < timesNeeded (key);
+            hit->made = juce::Time::getMillisecondCounter();
+            if (! hit->once)
+                std::erase (wanted, key);
+            store (std::move (hit));
+        }
+        collectGarbage();
+        return true;
     }
 
     bool Engine::renderSomething()
@@ -504,7 +598,10 @@ namespace hs
             const auto scope = requestFifo.read (requestFifo.getNumReady());
             scope.forEach ([this] (int index)
             {
-                auto played = requests[(size_t) index];
+                const auto& request = requests[(size_t) index];
+                if (request.live)
+                    urgent.push_back ({ request.key, juce::Time::getMillisecondCounter() });
+                auto played = request.played;
                 played.variant = 0;
                 if (latest == nullptr)
                     return;
@@ -525,8 +622,12 @@ namespace hs
             });
         }
 
-        // The picture under the mouse comes first.
-        if (previewJob != nullptr && ! previewRunning)
+        if (relieve (lock))
+            return true;
+
+        // Then the picture under the mouse.
+        const auto began0 = juce::Time::getMillisecondCounterHiRes();
+        if (previewJob != nullptr && ! previewRunning && began0 >= nextPreview)
         {
             const auto job = std::move (previewJob);
             previewRunning = true;
@@ -536,6 +637,8 @@ namespace hs
             renderPreview (*job, rate);
             lock.lock();
             previewRunning = false;
+            const double cost = juce::Time::getMillisecondCounterHiRes() - began0;
+            nextPreview = began0 + std::clamp (cost / (sounding.load() ? 0.15 : 0.5), 25.0, cost + 250.0);
             return true;
         }
 
@@ -761,7 +864,7 @@ namespace hs
         v.asked = true;
         const auto scope = requestFifo.write (1);
         if (scope.blockSize1 > 0)
-            requests[(size_t) scope.startIndex1] = v.played;
+            requests[(size_t) scope.startIndex1] = { v.played, v.key, v.compiled != nullptr && (! v.gated || v.key.gate >= 0) };
     }
 
     //==============================================================================
@@ -1217,6 +1320,7 @@ namespace hs
             live += v.active && v.live() != nullptr ? 1 : 0;
         }
         liveCount = live;
+        sounding = settings.playing || playing > 0;
         playingCount = playing;
         if (settings.outputGain != 1.0f)
             buffer.applyGain (settings.outputGain);

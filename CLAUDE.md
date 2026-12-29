@@ -294,7 +294,7 @@ AI-made VST plugins for testing and fun.
   the patch doesn't use, so hits share renders. Velocity > Level, output, Gate
   release and Mono are applied after the render and cost nothing.
 - Where the note or the velocity changes the sound (Notes = Follow counts), a hit is rendered only once it has come back
-  a second time (`timesHeard` / `repeatsNeeded`): loops get cheap, humanised or melodic one-offs just play live.
+  a second time (`timesHeard` / `repeatsNeeded`): loops get cheap. One-offs are still taken over by the background, see below.
 - Pitch: `dsp::PitchKernel`, 128-point Kaiser sinc (cutoff 0.955, images and aliasing under -100 dB), SSE2 by hand because
   compilers don't vectorise float sums. `SincTable` (48 points) is only for Erode's moving delay now.
 - Length (Sample block's menu): Tape = pitch and length together, plain resampling. Clean / Smooth / Grains stretch first
@@ -321,7 +321,14 @@ AI-made VST plugins for testing and fun.
 - Modulation amounts on pitch and dB controls are shown in st / dB; the bar for pitch is cubic, so small detunes can be set.
 - Drag WAV (`DragOut`): renders on mouse down, writes on drag: 32-bit float, host rate, what Play plays (root, velocity 100,
   Output, macros now), into Documents/Maki Plugins/HitStack/Renders, never overwriting. Unchanged sound = same file.
-- CPU under load (measure with `--bench-heavy`: long allpass + reverb, overlapping notes, a knob being turned):
+- CPU under load (measure with `--bench-heavy`: long allpass + reverb, overlapping notes, a knob being turned; `--bench-turn`:
+  the user's hi-hat in sixteenths with a knob being turned, split into audio, background and editing):
+  - `Engine::relieve`: every hit that sounds live is rendered at once by a render thread, whatever patch it belongs to (also
+    while a knob turns, also one-offs), and the voice changes over as soon as that is done: the audio thread works out some
+    20 ms per hit instead of the whole tail (hi-hat: 14 % -> under 2 % of a core). Such renders are dropped after their hit (`once`)
+    unless they are worth keeping anyway. Not for keys that are still held on a layer with an ADSR.
+  - Pictures were the biggest cost while turning (a whole core): they get 15 % of a core while something plays, 50 % otherwise
+    (`nextPreview`), and reuse what comes into the turned block (`Prefix`), so the last block of a chain costs next to nothing.
   - `ChainEnd`: once the sample is over, blocks that have fallen silent are skipped, front to back; deterministic, so
     live and stored stay identical. A long tail costs only the block that makes it.
   - `Engine::limitLoad`: when live playback takes over half of real time, the quietest live voices (old tails) fade out;
@@ -337,7 +344,7 @@ AI-made VST plugins for testing and fun.
   looked up or rendered ahead; sounding hits follow it (10 ms glide, `Voice::moved`, never stored). A hit playing from its
   render gets a live renderer first: a render thread runs one up to a bit past the voice (`Handover`), and the voice
   changes over where both are identical. Sample start/end, fades, delay and Take are read at the start of a hit only.
-  Turning a knob holds background renders until it rests for 200 ms. The editor doesn't redraw the waveform for
+  Turning a knob holds renders ahead until it rests for 200 ms (hits that are sounding are still taken over). The editor doesn't redraw the waveform for
   automation while the host plays. `testMovingMacros` covers all of it, including that an export equals playback.
 - Creative blocks: Ring Mod (4x oversampled, exact start phase), Allpass (0-128 second-order stages, pinch up to 9: the user's limits; cost kept low by
   working out all stages' own part side by side, about 3 % of a cloud core at 128), Erode (like Ableton's Erosion: noise or

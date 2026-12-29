@@ -136,6 +136,8 @@ namespace hs
             HitKey key;
             std::vector<float> left, right;
             int ahead = 0;           // HitRenderer::ahead
+            std::atomic<bool> once { false };   // made for one sounding hit only, dropped after it
+            juce::uint32 made = 0;
             std::atomic<int> users { 0 };
             std::atomic<juce::uint32> lastUse { 0 };
             size_t bytes() const { return (left.capacity() + right.capacity()) * sizeof (float); }
@@ -206,6 +208,7 @@ namespace hs
         struct PreviewJob { PatchPtr patch; int layer; HitKey hit; double visibleMs, gateMs; };
         bool renderSomething() override;
         void renderPreview (const PreviewJob&, double sampleRate);
+        bool relieve (std::unique_lock<std::mutex>&);
         std::unique_ptr<Stored> renderHit (const Patch&, const HitKey&, double sampleRate, bool abortWhenStale);
         void store (std::unique_ptr<Stored>);
         void collectGarbage();
@@ -258,7 +261,8 @@ namespace hs
         std::atomic<juce::uint32> useCounter { 0 };
 
         juce::AbstractFifo requestFifo { 256 };
-        std::array<HitKey, 256> requests;
+        struct Request { HitKey played, key; bool live = false; };
+        std::array<Request, 256> requests;
 
         // Message and render threads.
         mutable std::mutex jobs;
@@ -276,11 +280,29 @@ namespace hs
         int timesHeard (const HitKey& reduced) const;
         int timesNeeded (const HitKey& k) const { return latestUsage.everyHitDiffers() || k.gate >= 0 ? repeatsNeeded.load() : 1; }
         std::vector<HitKey> running;
+        // Hits that are sounding live right now, newest last. They are rendered before anything else, whatever patch they
+        // belong to: a few milliseconds on a render thread, and the audio thread only has to copy the rest.
+        struct Urgent { HitKey key; juce::uint32 since = 0; };
+        std::deque<Urgent> urgent;
+        int relieving = 0;
         std::unique_ptr<PreviewJob> previewJob;
         static constexpr juce::uint32 restMs = 200;
         juce::uint32 lastEdit = 0, lastPatch = 0;
         double renderMs = 20.0;                        // what one hit takes, smoothed
         bool previewRunning = false;
+        // Pictures may take a part of one core only, a smaller one while something plays.
+        double nextPreview = 0.0;
+        std::atomic<bool> sounding { false };
+        struct PreviewCache
+        {
+            Layer layer;                               // with the blocks that are on
+            HitInput input;
+            double rate = 0.0;
+            int ahead = 0;
+            Prefix prefix;
+        };
+        PreviewCache previewCache;                     // the running preview's
+        Layer lastPreviewed;
         PreviewPtr preview;
         std::atomic<int> previewSerial { 0 };
         std::atomic<int> liveCount { 0 }, playingCount { 0 };
