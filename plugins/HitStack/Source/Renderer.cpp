@@ -64,28 +64,41 @@ namespace hs
             std::fill (dest, dest + count, constant);
             return;
         }
+        if (! hasEnvelope)
+            std::fill (dest, dest + count, 0.0f);
+        for (int done = 0; hasEnvelope && done < count;)
+        {
+            // One segment at a time.
+            const double t = (double) (time + done);
+            while (cursor + 1 < segments.size() && t >= segments[cursor + 1].start)
+                ++cursor;
+            const auto& s = segments[cursor];
+            float* d = dest + done;
+            const auto until = [&] (double place) { return (int) juce::jlimit (1.0, (double) (count - done), std::ceil (place - t)); };
+            if (t < s.start)
+            {
+                const int n = until (s.start);
+                std::fill (d, d + n, firstOffset);
+                done += n;
+                continue;
+            }
+            const int n = cursor + 1 < segments.size() ? until (segments[cursor + 1].start) : count - done;
+            const float x = (float) ((t - s.start) * s.inverseLength), step = (float) s.inverseLength, span = s.to - s.from;
+            if (s.curve != 0.0f)
+                for (int i = 0; i < n; ++i)
+                    d[i] = s.from + span * (dsp::quickExp2 (1.44269504f * s.curve * (x + step * (float) i)) - 1.0f) * s.scale;
+            else
+                for (int i = 0; i < n; ++i)
+                    d[i] = s.from + span * (x + step * (float) i);
+            done += n;
+        }
         for (int i = 0; i < count; ++i)
         {
             if (rampLeft > 0)
                 base = --rampLeft == 0 ? rampTarget : base + rampStep;
-            float offset = 0.0f;
-            if (hasEnvelope)
-            {
-                const double t = (double) (time + i);
-                while (cursor + 1 < segments.size() && t >= segments[cursor + 1].start)
-                    ++cursor;
-                const auto& s = segments[cursor];
-                offset = firstOffset;
-                if (t >= s.start)
-                {
-                    float x = (float) ((t - s.start) * s.inverseLength);
-                    if (s.curve != 0.0f)
-                        x = (std::exp (s.curve * x) - 1.0f) * s.scale;
-                    offset = s.from + (s.to - s.from) * x;
-                }
-            }
-            dest[i] = def->fromNorm (base + param.env.range * offset);
+            dest[i] = base + param.env.range * dest[i];
         }
+        def->fromNorm (dest, count);
         if (! hasEnvelope)
             constant = def->fromNorm (base);
     }
@@ -129,9 +142,10 @@ namespace hs
             players[i].prepare (d.params[i], m.params[i], rate);
     }
 
-    void Effect::start (const HitInput& hit)
+    void Effect::start (const HitInput& hit, int64 startsAt)
     {
         semitones = hit.semitones;
+        startSource (hit, startsAt);
         const auto count = module.def().params.size();
         for (size_t i = 0; i < count; ++i)
         {
@@ -176,7 +190,7 @@ namespace hs
                 if (newDb != db)
                 {
                     db = newDb;
-                    gain = db <= -59.95f ? 0.0f : db == 0.0f ? 1.0f : dsp::dbToGain (db);
+                    gain = db <= -59.95f ? 0.0f : db == 0.0f ? 1.0f : dsp::quickDbToGain (db);
                 }
                 return gain;
             }
@@ -188,8 +202,6 @@ namespace hs
         public:
             Distortion (const Module& m, double rate) : Effect (m, rate)
             {
-                for (auto& r : rough)
-                    r.prepare (dsp::Oversampler::latency);
                 for (auto& d : dry)
                     d.prepare (dsp::Oversampler::latency);
                 curve.resize (1025);
@@ -218,8 +230,9 @@ namespace hs
             {
                 for (int ch = 0; ch < 2; ++ch)
                 {
+                    if (draft)
+                        os[ch].setRough();
                     os[ch].reset();
-                    rough[ch].reset();
                     dry[ch].reset();
                     low[ch].reset();
                     keep[ch].reset();
@@ -231,7 +244,7 @@ namespace hs
             void process (float* left, float* right, int count, int64 time) override
             {
                 using namespace distP;
-                constexpr int half = dsp::Oversampler::latency / 2, full = dsp::Oversampler::latency;
+                constexpr int half = dsp::Oversampler::half, full = dsp::Oversampler::latency;
                 const auto* driveV = values (drive, time, count);
                 const auto* biasV  = values (bias, time, count, half);
                 const auto* lowV   = values (lowKeep, time, count);
@@ -241,26 +254,51 @@ namespace hs
                 const int mode = module.choices[distP::mode];
                 float* channels[] { left, right };
 
+                const int fast = os[0].valuesPerSample();
+                std::array<float, maxBlock> clean[2], body[2], zero;
                 for (int i = 0; i < count; ++i)
                 {
-                    const float g = driveGain (driveV[i]), o = outGain (outV[i]), wet = mixV[i] * 0.01f;
-                    const float b = biasV[i] * 0.01f, zero = b == 0.0f ? 0.0f : dsp::waveshape (mode, b, curve.data());
-                    const bool split = lowV[i] > 20.05f, toned = toneV[i] < 19950.0f;
+                    const float g = driveGain (driveV[i]), b = biasV[i] * 0.01f;
+                    zero[(size_t) i] = b == 0.0f ? 0.0f : dsp::waveshape (mode, b, curve.data());
+                    const bool split = lowV[i] > 20.05f;
                     if (split && lowV[i] != lowHz)
                         lowCoefs.set (dsp::SvfCoefs::lowPass, lowHz = lowV[i], 0.7071f, 0.0f, sampleRate);
-                    if (toned && toneV[i] != toneHz)
-                        toneCoefs.set (dsp::SvfCoefs::lowPass, toneHz = toneV[i], 0.7071f, 0.0f, sampleRate);
-
                     for (int ch = 0; ch < 2; ++ch)
                     {
-                        const float x = channels[ch][i];
-                        const float clean = split ? low[ch].process (x, lowCoefs) : 0.0f;
-                        const auto shape = [&] (float v) { return dsp::waveshape (mode, v + b, curve.data()) - zero; };
-                        float y = draft ? rough[ch].process ((x - clean) * g, shape) : os[ch].process ((x - clean) * g, shape);
+                        const float x = channels[ch][i], c = split ? low[ch].process (x, lowCoefs) : 0.0f;
+                        clean[ch][(size_t) i] = c;
+                        body[ch][(size_t) i] = (x - c) * g;
+                    }
+                }
+
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    auto& wetSide = body[ch];
+                    dsp::Oversampler::Fast values;
+                    os[ch].up (wetSide.data(), count, values.data());
+                    for (int i = 0; i < count; ++i)
+                        for (int k = 0; k < fast; ++k)
+                            values[(size_t) (i * fast + k)] += biasV[i] * 0.01f;
+                    dsp::waveshape (mode, values.data(), count * fast, curve.data());
+                    for (int i = 0; i < count; ++i)
+                        for (int k = 0; k < fast; ++k)
+                            values[(size_t) (i * fast + k)] -= zero[(size_t) i];
+                    os[ch].down (values.data(), count, wetSide.data());
+                }
+
+                for (int i = 0; i < count; ++i)
+                {
+                    const float o = outGain (outV[i]), wet = mixV[i] * 0.01f;
+                    const bool toned = toneV[i] < 19950.0f;
+                    if (toned && toneV[i] != toneHz)
+                        toneCoefs.set (dsp::SvfCoefs::lowPass, toneHz = toneV[i], 0.7071f, 0.0f, sampleRate);
+                    for (int ch = 0; ch < 2; ++ch)
+                    {
+                        float y = body[ch][(size_t) i];
                         if (toned)
                             y = toneFilter[ch].process (y, toneCoefs);
-                        y = y * o + keep[ch].process (clean);
-                        const float d = dry[ch].process (x);
+                        y = y * o + keep[ch].process (clean[ch][(size_t) i]);
+                        const float d = dry[ch].process (channels[ch][i]);
                         channels[ch][i] = d + (y - d) * wet;
                     }
                 }
@@ -269,7 +307,6 @@ namespace hs
         private:
             struct Keep : dsp::FixedDelay { Keep() { prepare (dsp::Oversampler::latency); } };
             dsp::Oversampler os[2];
-            dsp::Undersampler rough[2];
             dsp::FixedDelay dry[2];
             Keep keep[2];
             dsp::Svf low[2], toneFilter[2];
@@ -311,6 +348,9 @@ namespace hs
                 const auto* makeV   = values (makeup, time, count, ahead);
                 const auto* mixV    = values (mix, time, count, ahead);
 
+                std::array<float, maxBlock> level, gain;
+                for (int i = 0; i < count; ++i)
+                    level[(size_t) i] = dsp::quickGainToDb (std::max (std::abs (left[i]), std::abs (right[i])));
                 for (int i = 0; i < count; ++i)
                 {
                     if (attV[i] != attackMs)
@@ -318,15 +358,18 @@ namespace hs
                     if (relV[i] != releaseMs)
                         releaseCoef = 1.0f - std::exp (-1000.0f / ((releaseMs = relV[i]) * sampleRate));
 
-                    const float level = dsp::gainToDb (std::max (std::abs (left[i]), std::abs (right[i])));
-                    const float target = dsp::compressorGain (level, threshV[i], ratioV[i]);
+                    const float target = dsp::compressorGain (level[(size_t) i], threshV[i], ratioV[i]);
                     gainDb += (target - gainDb) * (target < gainDb ? attackCoef : releaseCoef);
-                    meterValue = gainDb;
-
-                    const float g = dsp::dbToGain (gainDb + makeV[i]), wet = mixV[i] * 0.01f;
-                    const float amount = 1.0f + (g - 1.0f) * wet;
-                    left[i]  = delay[0].process (left[i]) * amount;
-                    right[i] = delay[1].process (right[i]) * amount;
+                    gain[(size_t) i] = gainDb + makeV[i];
+                }
+                meterValue = gainDb;
+                delay[0].process (left, left, count);
+                delay[1].process (right, right, count);
+                for (int i = 0; i < count; ++i)
+                {
+                    const float amount = 1.0f + (dsp::quickDbToGain (gain[(size_t) i]) - 1.0f) * mixV[i] * 0.01f;
+                    left[i]  *= amount;
+                    right[i] *= amount;
                 }
             }
 
@@ -365,7 +408,7 @@ namespace hs
                     if (cutV[i] != lastCutoff || resV[i] != lastRes || spreadV[i] != lastSpread)
                     {
                         lastCutoff = cutV[i]; lastRes = resV[i]; lastSpread = spreadV[i];
-                        const float q = dsp::filterQ (lastRes);
+                        const float q = lastRes == qFor ? lastQ : (lastQ = dsp::filterQ (qFor = lastRes));
                         const float ratio = lastSpread == 0.0f ? 1.0f : std::exp2 (lastSpread * 0.01f);
                         for (int ch = 0; ch < 2; ++ch)
                         {
@@ -390,7 +433,7 @@ namespace hs
         private:
             dsp::Svf stages[2][2];
             dsp::SvfCoefs coefs[2][2];
-            float lastCutoff = -1.0f, lastRes = 0.0f, lastSpread = 0.0f;
+            float lastCutoff = -1.0f, lastRes = 0.0f, lastSpread = 0.0f, qFor = -1.0f, lastQ = 1.0f;
         };
 
         //==============================================================================
@@ -485,13 +528,13 @@ namespace hs
                     body += (x - body) * (x > body ? quick : slowRelease);
 
                     // Attack: the fast follower is above the slow one. Sustain: the level is falling.
-                    const float rising  = juce::jlimit (0.0f, 1.0f, dsp::gainToDb (fast + 1.0e-5f) / 12.0f - dsp::gainToDb (slow + 1.0e-5f) / 12.0f);
-                    const float falling = juce::jlimit (0.0f, 1.0f, dsp::gainToDb (body + 1.0e-5f) / 12.0f - dsp::gainToDb (fast + 1.0e-5f) / 12.0f);
+                    const float rising  = juce::jlimit (0.0f, 1.0f, dsp::quickGainToDb (fast + 1.0e-5f) / 12.0f - dsp::quickGainToDb (slow + 1.0e-5f) / 12.0f);
+                    const float falling = juce::jlimit (0.0f, 1.0f, dsp::quickGainToDb (body + 1.0e-5f) / 12.0f - dsp::quickGainToDb (fast + 1.0e-5f) / 12.0f);
                     const float target = 0.15f * (attV[i] * rising + susV[i] * falling);
                     gainDb += (target - gainDb) * smooth;
                     meterValue = gainDb;
 
-                    const float g = 1.0f + (dsp::dbToGain (gainDb) - 1.0f) * mixV[i] * 0.01f;
+                    const float g = 1.0f + (dsp::quickDbToGain (gainDb) - 1.0f) * mixV[i] * 0.01f;
                     left[i] *= g;
                     right[i] *= g;
                 }
@@ -526,7 +569,7 @@ namespace hs
                 const float scale = minScale + (maxScale - minScale) * players[revP::size].value() * 0.01f;
                 for (size_t k = 0; k < lines.size(); ++k)
                 {
-                    length[k] = juce::jlimit (16, (int) lines[k].size(), (int) (lineMs[k] * scale * 0.001f * sampleRate));
+                    length[k] = juce::jlimit (std::min (maxBlock, (int) lines[k].size()), (int) lines[k].size(), (int) (lineMs[k] * scale * 0.001f * sampleRate));
                     std::fill (lines[k].begin(), lines[k].begin() + length[k], 0.0f);
                     dampState[k] = 0.0f;
                     position[k] = 0;
@@ -555,60 +598,100 @@ namespace hs
                 const auto* mixV   = values (mix, time, count);
                 meterValue = 0.0f;
 
+                // Every delay in here is longer than a block (the shortest is 3.6 ms), so each step runs over the whole
+                // block at once: what comes out of the lines during it went in before it.
+                std::array<float, maxBlock> in[2];
+                const float* inputs[] { left, right };
+                for (int i = 0; i < count; ++i)
+                    if (cutV[i] != lastCut)
+                        cutCoefs.set (dsp::SvfCoefs::highPass, lastCut = cutV[i], 0.7071f, 0.0f, sampleRate);
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    auto& p = pre[ch];
+                    int to = prePos, from = (prePos - preLength + maxPre) % maxPre;
+                    for (int i = 0; i < count; ++i)
+                    {
+                        p[(size_t) to] = inputs[ch][i];
+                        in[ch][(size_t) i] = cut[ch].process (p[(size_t) from], cutCoefs);
+                        if (++to == maxPre)   to = 0;
+                        if (++from == maxPre) from = 0;
+                    }
+                    for (int a = 0; a < 4; ++a)
+                    {
+                        auto& line = allpass[ch][a];
+                        auto& pos = allpassPos[ch][a];
+                        for (size_t i = 0; i < (size_t) count;)
+                        {
+                            const size_t n = std::min ((size_t) count - i, line.size() - pos);
+                            float* memory = line.data() + pos;
+                            float* x = in[ch].data() + i;
+                            for (size_t k = 0; k < n; ++k)
+                            {
+                                const float delayed = memory[k], v = x[k] - 0.62f * delayed;
+                                memory[k] = v;
+                                x[k] = delayed + 0.62f * v;
+                            }
+                            i += n;
+                            if ((pos += n) == line.size())
+                                pos = 0;
+                        }
+                    }
+                }
+                prePos = (prePos + count) % maxPre;
+
+                alignas (16) std::array<std::array<float, 8>, maxBlock> outs, back;
+                alignas (16) std::array<std::array<float, 4>, maxBlock> fresh;
+                for (int i = 0; i < count; ++i)
+                {
+                    const float l = 0.5f * in[0][(size_t) i], r = 0.5f * in[1][(size_t) i];
+                    fresh[(size_t) i] = { l, r, -l, -r };
+                }
+                for (size_t k = 0; k < 8; ++k)
+                    for (int i = 0, at = position[k]; i < count; ++i)
+                    {
+                        outs[(size_t) i][k] = lines[k][(size_t) at];
+                        if (++at == length[k])
+                            at = 0;
+                    }
+                using F4 = dsp::F4;
+                F4 state1 = F4::load (dampState.data()), state2 = F4::load (dampState.data() + 4);
                 for (int i = 0; i < count; ++i)
                 {
                     if (decayV[i] != lastDecay)
                     {
                         lastDecay = decayV[i];
                         for (size_t k = 0; k < 8; ++k)
-                            feedback[k] = std::exp (-6.9078f * (float) length[k] / (lastDecay * sampleRate));
+                            feedback[k] = dsp::quickExp2 (-9.96578f * (float) length[k] / (lastDecay * sampleRate));
                     }
                     if (dampV[i] != lastDamp)
                         dampCoef = 1.0f - std::exp (-juce::MathConstants<float>::twoPi * (lastDamp = dampV[i]) / sampleRate);
-                    if (cutV[i] != lastCut)
-                        cutCoefs.set (dsp::SvfCoefs::highPass, lastCut = cutV[i], 0.7071f, 0.0f, sampleRate);
-
-                    float in[2] { left[i], right[i] };
-                    for (int ch = 0; ch < 2; ++ch)
+                    auto& o = outs[(size_t) i];
+                    const F4 coef = F4::all (dampCoef);
+                    state1 = state1 + (F4::load (o.data()) - state1) * coef;
+                    state2 = state2 + (F4::load (o.data() + 4) - state2) * coef;
+                    state1.store (o.data());
+                    state2.store (o.data() + 4);
+                    const F4 a = state1 * F4::load (feedback.data()), b = state2 * F4::load (feedback.data() + 4);
+                    const F4 sum = F4::all ((a + b).sum() * 0.25f);   // Householder: x - 2/8 * sum
+                    const F4 rest = F4::load (fresh[(size_t) i].data()) - sum;
+                    (a + rest).store (back[(size_t) i].data());
+                    (b + rest).store (back[(size_t) i].data() + 4);
+                }
+                state1.store (dampState.data());
+                state2.store (dampState.data() + 4);
+                for (size_t k = 0; k < 8; ++k)
+                    for (int i = 0; i < count; ++i)
                     {
-                        auto& p = pre[ch];
-                        p[(size_t) prePos] = in[ch];
-                        float x = p[(size_t) ((prePos - preLength + maxPre) % maxPre)];
-                        x = cut[ch].process (x, cutCoefs);
-                        for (int a = 0; a < 4; ++a)
-                        {
-                            auto& line = allpass[ch][a];
-                            auto& pos = allpassPos[ch][a];
-                            const float delayed = line[pos];
-                            const float v = x - 0.62f * delayed;
-                            line[pos] = v;
-                            x = delayed + 0.62f * v;
-                            if (++pos == line.size())
-                                pos = 0;
-                        }
-                        in[ch] = x;
-                    }
-                    if (++prePos == maxPre)
-                        prePos = 0;
-
-                    float outs[8], sum = 0.0f;
-                    for (size_t k = 0; k < 8; ++k)
-                    {
-                        outs[k] = lines[k][(size_t) position[k]];
-                        dampState[k] += (outs[k] - dampState[k]) * dampCoef;
-                        outs[k] = dampState[k];
-                        sum += outs[k] * feedback[k];
-                    }
-                    sum *= 0.25f;   // Householder: x - 2/8 * sum
-                    for (size_t k = 0; k < 8; ++k)
-                    {
-                        lines[k][(size_t) position[k]] = in[k & 1] * ((k & 2) != 0 ? -0.5f : 0.5f) + outs[k] * feedback[k] - sum;
+                        lines[k][(size_t) position[k]] = back[(size_t) i][k];
                         if (++position[k] == length[k])
                             position[k] = 0;
                     }
 
-                    const float wetL = 0.5f * (outs[0] - outs[2] + outs[4] - outs[6]);
-                    const float wetR = 0.5f * (outs[1] - outs[3] + outs[5] - outs[7]);
+                for (int i = 0; i < count; ++i)
+                {
+                    const auto& o = outs[(size_t) i];
+                    const float wetL = 0.5f * (o[0] - o[2] + o[4] - o[6]);
+                    const float wetR = 0.5f * (o[1] - o[3] + o[5] - o[7]);
                     const float m = mixV[i] * 0.01f, dry = std::min (1.0f, 2.0f * (1.0f - m)), wet = std::min (1.0f, 2.0f * m);
                     left[i]  = left[i] * dry + wetL * wet;
                     right[i] = right[i] * dry + wetR * wet;
@@ -689,8 +772,6 @@ namespace hs
         public:
             RingMod (const Module& m, double rate) : Effect (m, rate)
             {
-                for (auto& r : rough)
-                    r.prepare (dsp::Oversampler::latency);
                 for (auto& d : dry)
                     d.prepare (dsp::Oversampler::latency);
             }
@@ -701,8 +782,9 @@ namespace hs
             {
                 for (int ch = 0; ch < 2; ++ch)
                 {
+                    if (draft)
+                        os[ch].setRough();
                     os[ch].reset();
-                    rough[ch].reset();
                     dry[ch].reset();
                 }
                 started = false;
@@ -712,7 +794,7 @@ namespace hs
             void process (float* left, float* right, int count, int64 time) override
             {
                 using namespace ringP;
-                constexpr int half = dsp::Oversampler::latency / 2, full = dsp::Oversampler::latency;
+                constexpr int half = dsp::Oversampler::half, full = dsp::Oversampler::latency;
                 const auto* freqV    = values (freq, time, count, half);
                 const auto* spreadV  = values (spread, time, count, half);
                 const auto* carrierV = values (carrier, time, count, half);
@@ -720,39 +802,55 @@ namespace hs
                 const int wave = module.choices[ringP::shape];
                 float* channels[] { left, right };
 
-                for (int i = 0; i < count; ++i)
+                const int fast = os[0].valuesPerSample();
+                for (int ch = 0; ch < 2; ++ch)
                 {
-                    const float side = spreadV[i] == 0.0f ? 1.0f : std::exp2 (spreadV[i] * 0.01f);
-                    const float am = carrierV[i] * 0.01f, wet = mixV[i] * 0.01f;
-                    for (int ch = 0; ch < 2; ++ch)
+                    dsp::Oversampler::Fast values, turns;
+                    os[ch].up (channels[ch], count, values.data());
+                    auto& p = phases[ch];
+                    std::array<float, maxBlock> steps;
+                    for (int i = 0; i < count; ++i)
                     {
+                        const float side = spreadV[i] == 0.0f ? 1.0f : std::exp2 (spreadV[i] * 0.01f);
                         const double hz = std::min (0.45 * sampleRate, (double) (freqV[i] * follow * (ch == 0 ? 1.0f / side : side)));
-                        const double step = hz / (sampleRate * dsp::Oversampler::factor);
-                        auto& p = phases[ch];
-                        if (! started)
+                        if (! started && i == 0)
                             p = phaseAt (players[phase].value() / 360.0, hz, time - half, sampleRate);
-                        const float x = channels[ch][i];
-                        const double advance = draft ? step * dsp::Oversampler::factor : step;
-                        const auto multiply = [&] (float v)
-                        {
-                            const auto t = (float) (p - std::floor (p));
-                            p += advance;
-                            const float c = oscillator (wave, t, (float) step);
-                            return v * (c + am * (0.5f - 0.5f * c));
-                        };
-                        const float y = draft ? rough[ch].process (x, multiply) : os[ch].process (x, multiply);
-                        const float d = dry[ch].process (x);
-                        channels[ch][i] = d + (y - d) * wet;
+                        p -= std::floor (p);
+                        const double step = hz / (sampleRate * fast);
+                        steps[(size_t) i] = (float) (hz / (sampleRate * dsp::Oversampler::factor));
+                        for (int k = 0; k < fast; ++k)
+                            turns[(size_t) (i * fast + k)] = (float) (p + step * k);
+                        p += hz / sampleRate;
                     }
-                    started = true;
+                    if (wave == 0)
+                        for (int i = 0; i < count * fast; ++i)
+                            turns[(size_t) i] = dsp::sineOfTurns (turns[(size_t) i]);
+                    else
+                        for (int i = 0; i < count * fast; ++i)
+                            turns[(size_t) i] = oscillator (wave, turns[(size_t) i] - std::floor (turns[(size_t) i]), steps[(size_t) (i / fast)]);
+                    for (int i = 0; i < count; ++i)
+                    {
+                        const float am = carrierV[i] * 0.01f;
+                        for (int k = 0; k < fast; ++k)
+                        {
+                            const auto n = (size_t) (i * fast + k);
+                            values[n] *= turns[n] + am * (0.5f - 0.5f * turns[n]);
+                        }
+                    }
+                    std::array<float, maxBlock> y;
+                    os[ch].down (values.data(), count, y.data());
+                    for (int i = 0; i < count; ++i)
+                    {
+                        const float d = dry[ch].process (channels[ch][i]);
+                        channels[ch][i] = d + (y[(size_t) i] - d) * mixV[i] * 0.01f;
+                    }
                 }
+                started = started || count > 0;
             }
 
         private:
             static float oscillator (int wave, float t, float step)
             {
-                if (wave == 0)
-                    return std::sin (juce::MathConstants<float>::twoPi * t);
                 if (wave == 1)
                     return t < 0.25f ? 4.0f * t : t < 0.75f ? 2.0f - 4.0f * t : 4.0f * t - 4.0f;
                 // Square with its corners rounded off to a sample either side (polyBLEP).
@@ -766,7 +864,6 @@ namespace hs
             }
 
             dsp::Oversampler os[2];
-            dsp::Undersampler rough[2];
             dsp::FixedDelay dry[2];
             double phases[2] {};
             float follow = 1.0f;
@@ -775,8 +872,9 @@ namespace hs
 
         //==============================================================================
         // A chain of identical second-order allpasses (state-variable, so the frequency can move fast without trouble).
-        // Written so that 128 of them stay cheap: a stage's output is a * input + (something of its own state), so
-        // everything but that one product is worked out for all stages side by side.
+        // Eight stages (sixteen with AVX2) of both channels run at once, each stage one sample behind the one before it: that is where most of
+        // the speed comes from, since a chain can't be split into stages at the same moment. Every group finishes its block
+        // of 64 before the next one starts, so nothing is delayed.
         class Allpass : public Effect
         {
         public:
@@ -793,6 +891,7 @@ namespace hs
                 }
                 used = 0;
                 lastFreq = -1.0f;
+                uniform = false;
                 level = 0.0f;
             }
 
@@ -808,34 +907,59 @@ namespace hs
                 const auto* mixV    = values (mix, time, count);
                 float* channels[] { left, right };
 
+                // The coefficients of every sample of the block, last sample first. Left alone while nothing moves.
+                const auto moved = [&] (int i) { return freqV[i] != lastFreq || pinchV[i] != lastPinch || spreadV[i] != lastSpread; };
+                bool moving = false;
+                for (int i = 0; i < count; ++i)
+                    moving = moving || moved (i);
+                if (moving || ! uniform)
+                {
+                    uniform = ! moving;
+                    for (int i = 0; i < (moving ? count : maxBlock); ++i)
+                    {
+                        if (moving && moved (i))
+                        {
+                            lastFreq = freqV[i]; lastPinch = pinchV[i]; lastSpread = spreadV[i];
+                            const float side = lastSpread == 0.0f ? 1.0f : std::exp2 (lastSpread * 0.01f);
+                            now[0] = Coefs::make (lastFreq / side, 1.0f / lastPinch, sampleRate);
+                            now[1] = side == 1.0f ? now[0] : Coefs::make (lastFreq * side, 1.0f / lastPinch, sampleRate);
+                        }
+                        for (int ch = 0; ch < 2; ++ch)
+                            chains[ch].put (i, now[ch]);
+                    }
+                }
+
+                // Whole stages, and a blend with the next one in between, so an envelope can move the number smoothly.
+                float most = 0.0f, fewest = (float) maxStages;
+                std::array<float, maxBlock> wanted;
                 for (int i = 0; i < count; ++i)
                 {
-                    if (freqV[i] != lastFreq || pinchV[i] != lastPinch || spreadV[i] != lastSpread)
-                    {
-                        lastFreq = freqV[i]; lastPinch = pinchV[i]; lastSpread = spreadV[i];
-                        const float side = lastSpread == 0.0f ? 1.0f : std::exp2 (lastSpread * 0.01f);
-                        chains[0].set (lastFreq / side, 1.0f / lastPinch, sampleRate);
-                        chains[1].set (lastFreq * side, 1.0f / lastPinch, sampleRate);
-                    }
+                    wanted[(size_t) i] = juce::jlimit (0.0f, (float) maxStages, stagesV[i]);
+                    most = std::max (most, wanted[(size_t) i]);
+                    fewest = std::min (fewest, wanted[(size_t) i]);
+                }
+                const int needed = (int) std::ceil (most);
+                for (auto& c : chains)
+                    for (int s = used; s < needed; ++s)
+                        c.s1[(size_t) s] = c.s2[(size_t) s] = 0.0f;   // from its last time
+                used = needed;
 
-                    // Whole stages, and a blend with the next one in between, so an envelope can move the number smoothly.
-                    const float wanted = juce::jlimit (0.0f, (float) maxStages, stagesV[i]);
-                    const int whole = (int) wanted;
-                    const float part = wanted - (float) whole;
-                    const int needed = whole + (part > 0.0f ? 1 : 0);
-                    for (auto& c : chains)
-                        for (int s = used; s < needed; ++s)
-                            c.s1[(size_t) s] = c.s2[(size_t) s] = 0.0f;
-                    used = needed;
+                std::array<float, maxBlock> wetL, wetR;
+                std::copy_n (left, count, wetL.data());
+                std::copy_n (right, count, wetR.data());
+                int first = 0;
+               #if JUCE_INTEL
+                for (; dsp::hasAvx2 && fewest >= (float) (first + 16); first += 16)
+                    runSixteen (first, wetL.data(), wetR.data(), count);
+               #endif
+                for (; first < needed; first += 8)
+                    runGroup (first, wetL.data(), wetR.data(), count, fewest >= (float) (first + 8), wanted.data());
 
+                for (int i = 0; i < count; ++i)
+                {
                     const float wet = mixV[i] * 0.01f;
-                    for (int ch = 0; ch < 2; ++ch)
-                    {
-                        auto& x = channels[ch][i];
-                        const auto& y = chains[ch].run (x, needed);
-                        const float out = part > 0.0f ? y[(size_t) whole] + (y[(size_t) whole + 1] - y[(size_t) whole]) * part : y[(size_t) whole];
-                        x += (out - x) * wet;
-                    }
+                    channels[0][i] += (wetL[(size_t) i] - channels[0][i]) * wet;
+                    channels[1][i] += (wetR[(size_t) i] - channels[1][i]) * wet;
                 }
 
                 level = 0.0f;
@@ -845,61 +969,188 @@ namespace hs
             }
 
         private:
-            struct Coefs { float a = 1.0f, own1 = 0.0f, own2 = 0.0f, s11 = 1.0f, s12 = 0.0f, in1 = 0.0f, s22 = 1.0f, in2 = 0.0f; };
+            using F4 = dsp::F4;
+            static constexpr int room = 16, lanes = 8;   // room = what the lanes read past both ends of a block
 
-            struct Chain : Coefs
+            struct Coefs
             {
-                std::array<float, maxStages + 4> s1 {}, s2 {}, own {}, y {};
-
-                void set (float hz, float k, float rate)
+                float in = 0.0f, back = 0.0f, up = 0.0f, out = 0.0f;
+                static Coefs make (float hz, float k, float rate)
                 {
-                    const float g = std::tan (juce::MathConstants<float>::pi * juce::jlimit (10.0f, rate * 0.49f, hz) / rate);
-                    const float a1 = 1.0f / (1.0f + g * (g + k)), a2 = g * a1, a3 = g * a2;
-                    a = 1.0f - 2.0f * k * a2;
-                    own1 = -2.0f * k * a1;
-                    own2 = 2.0f * k * a2;
-                    s11 = 2.0f * a1 - 1.0f;
-                    s12 = in1 = 2.0f * a2;
-                    s22 = 1.0f - 2.0f * a3;
-                    in2 = 2.0f * a3;
-                }
-
-                // y[n] = the signal after n stages
-                const std::array<float, maxStages + 4>& run (float x, int stages)
-                {
-                    // Local pointers that can't overlap: MSVC doesn't vectorise the loops without them.
-                    const int n = stages;
-                    const Coefs c = *this;
-                    float* __restrict p1 = s1.data();
-                    float* __restrict p2 = s2.data();
-                    float* __restrict o = own.data();
-                    float* __restrict out = y.data();
-                    for (int i = 0; i < n; ++i)
-                        o[i] = c.own1 * p1[i] + c.own2 * p2[i];
-                    out[0] = x;
-                    int i = 0;
-                    for (const float b = c.a * c.a, d = b * b, e = b * c.a; i + 4 <= n; i += 4)
-                    {
-                        const float t1 = o[i], t2 = c.a * t1 + o[i + 1], t3 = c.a * t2 + o[i + 2], t4 = c.a * t3 + o[i + 3];
-                        out[i + 1] = c.a * x + t1;
-                        out[i + 2] = b * x + t2;
-                        out[i + 3] = e * x + t3;
-                        x = out[i + 4] = d * x + t4;
-                    }
-                    for (; i < n; ++i)
-                        x = out[i + 1] = c.a * x + o[i];
-                    for (i = 0; i < n; ++i)
-                    {
-                        const float p = p1[i], q = p2[i], v = out[i];
-                        p1[i] = c.s11 * p - c.s12 * q + c.in1 * v;
-                        p2[i] = c.s12 * p + c.s22 * q + c.in2 * v;
-                    }
-                    return y;
+                    const float g = dsp::warp (juce::jlimit (10.0f, rate * 0.49f, hz) / rate);
+                    return { g / (1.0f + g * (g + k)), g + k, 2.0f * g, 2.0f * k };
                 }
             };
 
+            struct Chain
+            {
+                std::array<float, maxStages> s1 {}, s2 {};   // the memory of the stages
+                using Line = std::array<float, maxBlock + 2 * room>;
+                Line in {}, back {}, up {}, out {};
+                void put (int i, const Coefs& c)
+                {
+                    const auto at = (size_t) (room + maxBlock - 1 - i);
+                    in[at] = c.in; back[at] = c.back; up[at] = c.up; out[at] = c.out;
+                }
+            };
+
+            // x - 2k * bandpass is the allpass; the four steps are the usual trapezoidal state-variable filter.
+            struct Four
+            {
+                F4 s1, s2, x;
+                F4 step (F4 in, F4 back, F4 up, F4 out)
+                {
+                    const F4 u = in * (x - (back * s1 + s2)), band = u + s1;
+                    s1 = band + u;
+                    s2 = s2 + up * band;
+                    return x - out * band;
+                }
+            };
+
+            void runGroup (int first, float* left, float* right, int count, bool full, const float* wanted)
+            {
+                float* io[] { left, right };
+                // Lanes past the wanted number of stages pass on what comes in (`out` = 0), a last one in part.
+                std::array<std::array<float, (size_t) (lanes * (maxBlock + lanes))>, 2> own;
+                if (! full)
+                    for (int ch = 0; ch < 2; ++ch)
+                        for (int t = 0; t < count + lanes - 1; ++t)
+                            for (int l = 0; l < lanes; ++l)
+                            {
+                                const int i = t - l;
+                                own[(size_t) ch][(size_t) (t * lanes + l)] = i < 0 || i >= count ? 0.0f
+                                    : chains[ch].out[(size_t) (room + maxBlock - 1 - i)] * juce::jlimit (0.0f, 1.0f, wanted[i] - (float) (first + l));
+                            }
+
+                Four a[2], b[2];
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    const float* s1 = chains[ch].s1.data() + first;
+                    const float* s2 = chains[ch].s2.data() + first;
+                    a[ch] = { F4::load (s1), F4::load (s2), F4::load (zeros.data()) };
+                    b[ch] = { F4::load (s1 + 4), F4::load (s2 + 4), F4::load (zeros.data()) };
+                }
+
+                const auto run = [&] (int from, int to, auto edge)
+                {
+                    for (int t = from; t < to; ++t)
+                        for (int ch = 0; ch < 2; ++ch)
+                        {
+                            const auto& c = chains[ch];
+                            auto& p = a[ch];
+                            auto& q = b[ch];
+                            const auto at = (size_t) (room + maxBlock - 1 - t);
+                            p.x = F4::follow (t < count ? io[ch][t] : 0.0f, p.x);   // x holds the last step's results
+                            const float* o = full ? c.out.data() + at : own[(size_t) ch].data() + t * lanes;
+                            const Four beforeP = p, beforeQ = q;
+                            const F4 yp = p.step (F4::load (c.in.data() + at), F4::load (c.back.data() + at), F4::load (c.up.data() + at), F4::load (o));
+                            const F4 yq = q.step (F4::load (c.in.data() + at + 4), F4::load (c.back.data() + at + 4), F4::load (c.up.data() + at + 4), F4::load (o + 4));
+                            if constexpr (edge.value)
+                            {
+                                // Lane l works on sample t - l.
+                                std::array<juce::uint32, lanes> m;
+                                for (int l = 0; l < lanes; ++l)
+                                    m[(size_t) l] = t - l >= 0 && t - l < count ? ~(juce::uint32) 0 : 0;
+                                const F4 mp = F4::mask (m.data()), mq = F4::mask (m.data() + 4);
+                                p.s1 = F4::choose (mp, p.s1, beforeP.s1);
+                                p.s2 = F4::choose (mp, p.s2, beforeP.s2);
+                                q.s1 = F4::choose (mq, q.s1, beforeQ.s1);
+                                q.s2 = F4::choose (mq, q.s2, beforeQ.s2);
+                            }
+                            if (t >= lanes - 1)
+                                io[ch][t - (lanes - 1)] = yq.last();
+                            q.x = F4::follow (yp, yq);
+                            p.x = yp;
+                        }
+                };
+                const int in = std::min (lanes - 1, count);
+                run (0, in, std::true_type {});
+                run (in, count, std::false_type {});
+                run (count, count + lanes - 1, std::true_type {});
+
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    float* s1 = chains[ch].s1.data() + first;
+                    float* s2 = chains[ch].s2.data() + first;
+                    a[ch].s1.store (s1);
+                    a[ch].s2.store (s2);
+                    b[ch].s1.store (s1 + 4);
+                    b[ch].s2.store (s2 + 4);
+                }
+            }
+
+           #if JUCE_INTEL
+            // The same with sixteen whole stages at once.
+            HS_AVX2 void runSixteen (int first, float* left, float* right, int count)
+            {
+                constexpr int size = 16;
+                float* io[] { left, right };
+                __m256 s1[2][2], s2[2][2], x[2][2];
+                for (int ch = 0; ch < 2; ++ch)
+                    for (int h = 0; h < 2; ++h)
+                    {
+                        s1[ch][h] = _mm256_loadu_ps (chains[ch].s1.data() + first + 8 * h);
+                        s2[ch][h] = _mm256_loadu_ps (chains[ch].s2.data() + first + 8 * h);
+                        x[ch][h] = _mm256_setzero_ps();
+                    }
+                const __m256i back = _mm256_setr_epi32 (7, 0, 1, 2, 3, 4, 5, 6);
+                const __m256i lane[] { _mm256_setr_epi32 (0, 1, 2, 3, 4, 5, 6, 7), _mm256_setr_epi32 (8, 9, 10, 11, 12, 13, 14, 15) };
+                const __m256i before = _mm256_set1_epi32 (-1), after = _mm256_set1_epi32 (count);
+
+                for (int t = 0; t < count + size - 1; ++t)
+                {
+                    const bool edge = t < size - 1 || t >= count;
+                    const auto at = (size_t) (room + maxBlock - 1 - t);
+                    for (int ch = 0; ch < 2; ++ch)
+                    {
+                        const auto& c = chains[ch];
+                        x[ch][0] = _mm256_blend_ps (x[ch][0], _mm256_castps128_ps256 (_mm_set_ss (t < count ? io[ch][t] : 0.0f)), 1);
+                        __m256 y[2];
+                        for (int h = 0; h < 2; ++h)
+                        {
+                            const auto from = at + (size_t) (8 * h);
+                            __m256& p1 = s1[ch][h];
+                            __m256& p2 = s2[ch][h];
+                            const __m256 rest = _mm256_fmadd_ps (_mm256_loadu_ps (c.back.data() + from), p1, p2);
+                            const __m256 u = _mm256_mul_ps (_mm256_loadu_ps (c.in.data() + from), _mm256_sub_ps (x[ch][h], rest));
+                            const __m256 band = _mm256_add_ps (u, p1);
+                            const __m256 n1 = _mm256_add_ps (band, u), n2 = _mm256_fmadd_ps (_mm256_loadu_ps (c.up.data() + from), band, p2);
+                            y[h] = _mm256_fnmadd_ps (_mm256_loadu_ps (c.out.data() + from), band, x[ch][h]);
+                            if (edge)
+                            {
+                                const __m256i i = _mm256_sub_epi32 (_mm256_set1_epi32 (t), lane[h]);
+                                const __m256 inside = _mm256_castsi256_ps (_mm256_and_si256 (_mm256_cmpgt_epi32 (i, before), _mm256_cmpgt_epi32 (after, i)));
+                                p1 = _mm256_blendv_ps (p1, n1, inside);
+                                p2 = _mm256_blendv_ps (p2, n2, inside);
+                            }
+                            else
+                            {
+                                p1 = n1;
+                                p2 = n2;
+                            }
+                        }
+                        const __m256 low = _mm256_permutevar8x32_ps (y[0], back), high = _mm256_permutevar8x32_ps (y[1], back);
+                        if (t >= size - 1)
+                            io[ch][t - (size - 1)] = _mm256_cvtss_f32 (high);
+                        x[ch][0] = low;
+                        x[ch][1] = _mm256_blend_ps (high, low, 1);
+                    }
+                }
+                for (int ch = 0; ch < 2; ++ch)
+                    for (int h = 0; h < 2; ++h)
+                    {
+                        _mm256_storeu_ps (chains[ch].s1.data() + first + 8 * h, s1[ch][h]);
+                        _mm256_storeu_ps (chains[ch].s2.data() + first + 8 * h, s2[ch][h]);
+                    }
+                _mm256_zeroupper();
+            }
+           #endif
+
+            static constexpr std::array<float, 4> zeros {};
             Chain chains[2];
+            Coefs now[2];
             int used = 0;
+            bool uniform = false;   // the coefficients are the same for a whole block
             float level = 0.0f, lastFreq = -1.0f, lastPinch = 0.0f, lastSpread = 0.0f;
         };
 
@@ -1033,9 +1284,302 @@ namespace hs
             bool started = false;
             float level = 1.0f, follower = 0.0f, release = 1.0f, lastFreq = -1.0f, lastWidth = 0.0f;
         };
+
+        //==============================================================================
+        // The sound that moves another one: this very signal, or a layer of its own, sample by sample in step with the hit.
+        class Listener
+        {
+        public:
+            Listener (const Module& m, double rate, const Around& around) : uses (m.choices[modP::uses]), sampleRate ((float) rate)
+            {
+                self = m.listensTo == 0;
+                if (self || around.patch == nullptr || around.left == nullptr || *around.left <= 0)
+                    return;
+                const auto* from = around.patch->layerOf (m.listensTo);
+                if (from == nullptr)
+                    return;
+                --*around.left;
+                auto layer = *from;
+                layer.volume = 0.0f;   // its fader is about what is heard
+                if (m.choices[modP::taken] == 1 || std::find (around.path.begin(), around.path.end(), m.listensTo) != around.path.end())
+                    layer.effects.clear();
+                other = std::make_unique<LayerRenderer> (layer, around.patch->rootNote, rate, around);
+            }
+
+            bool hears() const { return self || other != nullptr; }
+
+            void start (const HitInput& hit, int64 at)
+            {
+                startsAt = at;
+                now = at;
+                follower = 0.0f;
+                release = 1.0f - std::exp (-1.0f / (0.02f * sampleRate));
+                toneHz = -1.0f;
+                for (auto& f : tone)
+                    f.reset();
+                if (other != nullptr)
+                    other->start (hit, true);
+            }
+
+            void moveTo (const SourceValues& v)   { if (other != nullptr) other->moveTo (v); }
+            void letGo()                          { if (other != nullptr) other->letGo (now); }
+            void takeRelease (const Patch& newer) { if (other != nullptr) other->takeRelease (newer); }
+
+            // `left` and `right` hold the block's own input and get what moves it. `level` = follow how loud it is.
+            void next (float* left, float* right, int count, int64 time, const float* toneV)
+            {
+                now = startsAt + time;
+                if (other != nullptr)
+                {
+                    std::fill (left, left + count, 0.0f);
+                    std::fill (right, right + count, 0.0f);
+                    other->add (left, right, count, now);
+                }
+                now += count;
+                if (uses != 0)
+                    for (int i = 0; i < count; ++i)
+                    {
+                        const float x = std::max (std::abs (left[i]), std::abs (right[i]));
+                        follower = x > follower ? x : follower + (x - follower) * release;
+                        left[i] = right[i] = follower;
+                    }
+                for (int i = 0; i < count; ++i)
+                {
+                    if (toneV[i] >= 19950.0f)
+                        continue;
+                    if (toneV[i] != toneHz)
+                        coefs.set (dsp::SvfCoefs::lowPass, toneHz = toneV[i], 0.7071f, 0.0f, sampleRate);
+                    left[i]  = tone[0].process (left[i], coefs);
+                    right[i] = tone[1].process (right[i], coefs);
+                }
+            }
+
+            const int uses;   // 0 = the wave, 1 = its level, 2 = the level turned round
+
+        private:
+            std::unique_ptr<LayerRenderer> other;
+            bool self = false;
+            float sampleRate, follower = 0.0f, release = 1.0f, toneHz = -1.0f;
+            int64 startsAt = 0, now = 0;
+            dsp::Svf tone[2];
+            dsp::SvfCoefs coefs;
+        };
+
+        // What FM and AM have in common.
+        class ListeningEffect : public Effect
+        {
+        public:
+            ListeningEffect (const Module& m, double rate, const Around& around) : Effect (m, rate), listener (m, rate, around) {}
+
+            void moveTo (const SourceValues& v) override       { Effect::moveTo (v); listener.moveTo (v); }
+            void letGo() override                              { listener.letGo(); }
+            void takeRelease (const Patch& newer) override     { listener.takeRelease (newer); }
+
+        protected:
+            void startSource (const HitInput& hit, int64 startsAt) override { listener.start (hit, startsAt); }
+
+            void restart()
+            {
+                for (int ch = 0; ch < 2; ++ch)
+                    for (auto* o : { &os[ch], &moverOs[ch] })
+                    {
+                        if (draft)
+                            o->setRough();
+                        o->reset();
+                    }
+            }
+
+            void measure (const float* left, const float* right, int count, float gain)
+            {
+                float peak = 0.0f;
+                for (int i = 0; i < count; ++i)
+                    peak = std::max (peak, std::max (std::abs (left[i]), std::abs (right[i])));
+                meterValue = peak * gain;
+            }
+
+            Listener listener;
+            dsp::Oversampler os[2], moverOs[2];
+        };
+
+        //==============================================================================
+        // Phase modulation, as "FM" nearly always is: the sound runs through a delay line and the other one moves the place
+        // where it is read. The line's middle is the block's latency, so both sides of the wave can be reached.
+        class Fm : public ListeningEffect
+        {
+        public:
+            Fm (const Module& m, double rate, const Around& around) : ListeningEffect (m, rate, around)
+            {
+                reach = (int) std::ceil (m.def().params[fmP::depth].max * 0.001 * rate) + room;
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    late[ch].prepare (reach);
+                    dry[ch].prepare (latency());
+                }
+            }
+
+            int latency() const override { return dsp::Oversampler::latency + reach; }
+
+            void reset() override
+            {
+                restart();
+                const int fast = os[0].valuesPerSample();
+                size = juce::nextPowerOfTwo ((2 * reach + maxBlock + 8) * fast);
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    line[ch].assign ((size_t) size, 0.0f);
+                    late[ch].reset();
+                    dry[ch].reset();
+                }
+                write = 0;
+            }
+
+            void process (float* left, float* right, int count, int64 time) override
+            {
+                using namespace fmP;
+                const auto* depthV  = values (depth, time, count, dsp::Oversampler::half + reach);
+                const auto* spreadV = values (spread, time, count, dsp::Oversampler::half + reach);
+                const auto* toneV   = values (tone, time, count);
+                const auto* mixV    = values (mix, time, count, latency());
+                float* channels[] { left, right };
+                std::array<float, maxBlock> mover[2];
+                std::copy_n (left, count, mover[0].data());
+                std::copy_n (right, count, mover[1].data());
+                listener.next (mover[0].data(), mover[1].data(), count, time, toneV);
+                measure (mover[0].data(), mover[1].data(), count, 1.0f);
+
+                const int fast = os[0].valuesPerSample(), mask = size - 1;
+                const float direction = listener.uses == 2 ? -1.0f : 1.0f, perMs = 0.001f * sampleRate * (float) fast, most = (float) ((reach - room) * fast);
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    dsp::Oversampler::Fast x, m;
+                    late[ch].process (mover[ch].data(), mover[ch].data(), count);
+                    moverOs[ch].up (mover[ch].data(), count, m.data());
+                    os[ch].up (channels[ch], count, x.data());
+                    float* memory = line[ch].data();
+                    for (int i = 0; i < count * fast; ++i)
+                        memory[(write + i) & mask] = x[(size_t) i];
+                    if (listener.hears())
+                        for (int i = 0; i < count; ++i)
+                        {
+                            const float far = depthV[i] * perMs * direction * (ch == 0 ? 1.0f : 1.0f - 0.02f * spreadV[i]);
+                            for (int k = 0; k < fast; ++k)
+                            {
+                                const auto n = (size_t) (i * fast + k);
+                                const float shift = juce::jlimit (-most, most, m[n] * far), whole = std::floor (shift);
+                                x[n] = read (memory, write + (int) n - reach * fast + (int) whole, shift - whole, mask);
+                            }
+                        }
+                    else
+                        for (int i = 0; i < count * fast; ++i)
+                            x[(size_t) i] = memory[(write + i - reach * fast) & mask];
+                    std::array<float, maxBlock> y;
+                    os[ch].down (x.data(), count, y.data());
+                    for (int i = 0; i < count; ++i)
+                    {
+                        const float d = dry[ch].process (channels[ch][i]), wet = listener.hears() ? mixV[i] * 0.01f : 0.0f;
+                        channels[ch][i] = d + (y[(size_t) i] - d) * wet;
+                    }
+                }
+                write = (write + count * fast) & mask;
+            }
+
+        private:
+            // Six points, fifth order: at four times the rate that leaves nothing to hear.
+            static float read (const float* d, int at, float t, int mask)
+            {
+                if (t == 0.0f)
+                    return d[at & mask];
+                const float a = d[(at - 2) & mask], b = d[(at - 1) & mask], c = d[at & mask], e = d[(at + 1) & mask], f = d[(at + 2) & mask], h = d[(at + 3) & mask];
+                const float p2 = t + 2.0f, p1 = t + 1.0f, m1 = t - 1.0f, m2 = t - 2.0f, m3 = t - 3.0f;
+                const float x = p1 * t, y = m1 * m2, z = p2 * m3;
+                return a * (x * y * m3) * (-1.0f / 120.0f) + b * (z * t * y) * (1.0f / 24.0f) + c * (z * p1 * y) * (-1.0f / 12.0f)
+                     + e * (z * x * m2) * (1.0f / 12.0f) + f * (z * x * m1) * (-1.0f / 24.0f) + h * (p2 * x * y) * (1.0f / 120.0f);
+            }
+
+            static constexpr int room = 4;   // for the points around the place that is read
+            int reach = 1, size = 1, write = 0;
+            std::vector<float> line[2];
+            dsp::FixedDelay late[2], dry[2];
+        };
+
+        //==============================================================================
+        class Am : public ListeningEffect
+        {
+        public:
+            Am (const Module& m, double rate, const Around& around) : ListeningEffect (m, rate, around)
+            {
+                for (auto& d : dry)
+                    d.prepare (latency());
+            }
+
+            int latency() const override { return dsp::Oversampler::latency; }
+
+            void reset() override
+            {
+                restart();
+                for (auto& d : dry)
+                    d.reset();
+            }
+
+            void process (float* left, float* right, int count, int64 time) override
+            {
+                using namespace amP;
+                const auto* levelV   = values (level, time, count);
+                const auto* toneV    = values (tone, time, count);
+                const auto* carrierV = values (carrier, time, count, dsp::Oversampler::half);
+                const auto* mixV     = values (mix, time, count, latency());
+                float* channels[] { left, right };
+                std::array<float, maxBlock> mover[2];
+                std::copy_n (left, count, mover[0].data());
+                std::copy_n (right, count, mover[1].data());
+                listener.next (mover[0].data(), mover[1].data(), count, time, toneV);
+                for (int i = 0; i < count; ++i)
+                {
+                    const float g = gain (levelV[i]);
+                    for (auto& m : mover)
+                    {
+                        auto& v = m[(size_t) i];
+                        v *= g;
+                        if (listener.uses == 1)
+                            v = std::min (1.0f, v);
+                        else if (listener.uses == 2)
+                            v = std::max (0.0f, 1.0f - v);
+                    }
+                }
+                measure (mover[0].data(), mover[1].data(), count, 1.0f);
+
+                const int fast = os[0].valuesPerSample();
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    dsp::Oversampler::Fast x, m;
+                    moverOs[ch].up (mover[ch].data(), count, m.data());
+                    os[ch].up (channels[ch], count, x.data());
+                    for (int i = 0; i < count; ++i)
+                    {
+                        const float keep = carrierV[i] * 0.01f;
+                        for (int k = 0; k < fast; ++k)
+                        {
+                            const auto n = (size_t) (i * fast + k);
+                            x[n] *= m[n] + keep * (0.5f - 0.5f * m[n]);
+                        }
+                    }
+                    std::array<float, maxBlock> y;
+                    os[ch].down (x.data(), count, y.data());
+                    for (int i = 0; i < count; ++i)
+                    {
+                        const float d = dry[ch].process (channels[ch][i]), wet = listener.hears() ? mixV[i] * 0.01f : 0.0f;
+                        channels[ch][i] = d + (y[(size_t) i] - d) * wet;
+                    }
+                }
+            }
+
+        private:
+            GainCache gain;
+            dsp::FixedDelay dry[2];
+        };
     }
 
-    std::unique_ptr<Effect> Effect::create (const Module& m, double rate)
+    std::unique_ptr<Effect> Effect::create (const Module& m, double rate, const Around& around)
     {
         switch (m.type)
         {
@@ -1049,6 +1593,8 @@ namespace hs
             case ModuleType::ringMod:    return std::make_unique<RingMod> (m, rate);
             case ModuleType::allpass:    return std::make_unique<Allpass> (m, rate);
             case ModuleType::erode:      return std::make_unique<Erode> (m, rate);
+            case ModuleType::fm:         return std::make_unique<Fm> (m, rate, around);
+            case ModuleType::am:         return std::make_unique<Am> (m, rate, around);
             case ModuleType::sample:
             case ModuleType::numTypes:   break;
         }
@@ -1056,8 +1602,10 @@ namespace hs
     }
 
     //==============================================================================
-    LayerRenderer::LayerRenderer (const Layer& l, int rootNote, double rate, bool rough) : layer (l), root (rootNote), sampleRate (rate), draft (rough)
+    LayerRenderer::LayerRenderer (const Layer& l, int rootNote, double rate, const Around& outside) : layer (l), root (rootNote), sampleRate (rate), draft (outside.draft)
     {
+        auto around = outside;
+        around.path.push_back (l.source.id);
         const auto& d = defOf (ModuleType::sample);
         pitch.prepare (d.params[sampleP::pitch], l.source.params[sampleP::pitch], rate);
         gain.prepare (d.params[sampleP::gain], l.source.params[sampleP::gain], rate);
@@ -1067,7 +1615,7 @@ namespace hs
         for (auto& m : l.effects)
             if (m.on)
             {
-                effects.push_back (Effect::create (m, rate));
+                effects.push_back (Effect::create (m, rate, around));
                 effects.back()->draft = draft;
                 latency += effects.back()->latency();
                 silenceNeeded += effects.back()->tailSamples();
@@ -1076,7 +1624,7 @@ namespace hs
         chainEnd.prepare (effects, rate);
         volume = l.volume <= -59.95f ? 0.0f : l.volume == 0.0f ? 1.0f : dsp::dbToGain (l.volume);
         layer.effects.clear();
-        dsp::PitchKernel::table();
+        dsp::PitchKernel::touch();
     }
 
     void LayerRenderer::start (const HitInput& hit, bool withDelay)
@@ -1091,8 +1639,6 @@ namespace hs
         pitch.start (hit.sources);
         gain.start (hit.sources);
         length.start (hit.sources);
-        for (auto& e : effects)
-            e->start (hit);
 
         const auto fileLength = (double) layer.sample->length();
         first = std::round (fixed (sampleP::start) * 0.01 * fileLength);
@@ -1128,7 +1674,10 @@ namespace hs
                               (int) (last - first), reverse, layer.sample->onsets, (int) first);
 
         const double delayMs = fixed (sampleP::delay) + noteValueMs (layer.source.choices[sampleP::sync], hit.bpm);
-        startTime = withDelay ? (int64) std::llround (delayMs * 0.001 * sampleRate) : 0;
+        const auto place = (int64) std::llround (delayMs * 0.001 * sampleRate);
+        startTime = withDelay ? place : 0;
+        for (auto& e : effects)
+            e->start (hit, place);
 
         position = 0.0;
         clock = 0;
@@ -1164,6 +1713,8 @@ namespace hs
 
     void LayerRenderer::takeRelease (const Patch& newer)
     {
+        for (auto& e : effects)
+            e->takeRelease (newer);
         for (auto& l : newer.layers)
             if (l.source.id == layer.source.id && l.source.choices[sampleP::amp] == 1)
             {
@@ -1179,6 +1730,8 @@ namespace hs
 
     void LayerRenderer::letGo (int64 time)
     {
+        for (auto& e : effects)
+            e->letGo();
         if (! usesKey || releasedAt >= 0)
             return;
         if (time < startTime)
@@ -1218,6 +1771,12 @@ namespace hs
             l = r = 0.0f;
             if (from > to)
                 return;
+            if (squeeze == 1.0f && to - from + 1 == 2 * Kernel::halfWidth && (mask < 0 || (from & mask) + 2 * Kernel::halfWidth <= mask + 1))
+            {
+                const auto start = mask < 0 ? from : from & mask;
+                Kernel::readAll (data[0] + start, data[1] + start, fraction, l, r);
+                return;
+            }
             const int count = (int) (to - from + 1);
             const float x = (float) (from - whole) - fraction;
             if (mask < 0 || (from & mask) + count <= mask + 1)
@@ -1426,16 +1985,18 @@ namespace hs
     HitRenderer::HitRenderer (const Patch& patch, double rate, int soloLayer, bool draft)
         : sampleRate (rate), solo (soloLayer >= 0), maxLength ((int64) (maxSeconds * rate))
     {
+        int listeners = 24;
+        const Around around { &patch, {}, &listeners, draft };
         for (int i = 0; i < (int) patch.layers.size(); ++i)
             if (solo ? i == soloLayer && patch.layers[(size_t) i].sample != nullptr : patch.audible (i))
-                layers.push_back (std::make_unique<LayerRenderer> (patch.layers[(size_t) i], patch.rootNote, rate, draft));
+                layers.push_back (std::make_unique<LayerRenderer> (patch.layers[(size_t) i], patch.rootNote, rate, around));
 
         if (! solo)
         {
             for (auto& m : patch.sumEffects)
                 if (m.on)
                 {
-                    sumEffects.push_back (Effect::create (m, rate));
+                    sumEffects.push_back (Effect::create (m, rate, around));
                     sumEffects.back()->draft = draft;
                     latency += sumEffects.back()->latency();
                     silenceNeeded += sumEffects.back()->tailSamples();
@@ -1460,7 +2021,7 @@ namespace hs
         for (auto& l : layers)
             l->start (hit, ! solo);
         for (auto& e : sumEffects)
-            e->start (hit);
+            e->start (hit, 0);
 
         clock = 0;
         silent = 0;
@@ -1499,6 +2060,8 @@ namespace hs
             released = true;
             for (auto& l : layers)
                 l->letGo (clock);
+            for (auto& e : sumEffects)
+                e->letGo();
         }
         ++blocks;
         bufferL.fill (0.0f);

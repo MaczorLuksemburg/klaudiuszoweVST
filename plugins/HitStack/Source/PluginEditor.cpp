@@ -239,6 +239,7 @@ HitStackEditor::HitStackEditor (HitStackProcessor& p) : AudioProcessorEditor (&p
 
 HitStackEditor::~HitStackEditor()
 {
+    hitStack.engine.releasePictures();
     setLookAndFeel (nullptr);
 }
 

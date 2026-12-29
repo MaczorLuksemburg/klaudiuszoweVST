@@ -48,6 +48,9 @@ namespace hs
         {
             virtual ~Client() = default;
             virtual bool renderSomething() = 0;   // does one job; false when there was nothing to do
+            // The stored render that hasn't been played for longest, as RenderPool::uses counted then; none = 2^32 - 1.
+            virtual juce::uint32 oldestRender() = 0;
+            virtual void dropOldestRender() = 0;
 
         private:
             friend class RenderPool;
@@ -63,7 +66,14 @@ namespace hs
 
         static constexpr int numThreads = 2;
 
+        // All instances together keep their renders within one limit: a 32nd of the computer's memory. A render is only there
+        // to save work, so nothing is lost beyond it: what hasn't been played for longest goes, and is made again when it is.
+        std::atomic<size_t> bytes { 0 };
+        std::atomic<juce::uint32> uses { 0 };
+        std::atomic<size_t> limit;
+
     private:
+        void makeRoom();   // with `mutex` held
         class Worker;
         void work (juce::Thread&);
 
@@ -99,6 +109,7 @@ namespace hs
         // What is on screen comes first and is shown at once; the rest follows if nothing newer is asked for meanwhile.
         void requestPreview (PatchPtr, int layer, const HitKey& hit, double visibleMs = 1.0e9, double gateMs = -1.0);   // gate: how long the key is held, -1 = to the end
         PreviewPtr getPreview() const;
+        void releasePictures();                         // the editor has closed: they take several times the memory of the sound
 
         // The whole hit as a file would have it, silence at the end cut off. Any thread; empty when aborted.
         static juce::AudioBuffer<float> renderWhole (const Patch&, const HitKey&, double gateMs, double sampleRate, const std::atomic<bool>& abort);
@@ -107,6 +118,9 @@ namespace hs
         Stats stats() const;
         void setBackgroundRendering (bool shouldRun) { backgroundOn = shouldRun; }   // tests and benchmarks
         void setRepeatsNeeded (int n) { repeatsNeeded = n; }                         // tests
+        void setTrimming (bool on) { trimming = on; }                                // tests that compare to the bit
+        void setMemoryLimit (size_t bytes) { pool->limit = bytes; }                  // tests; of all instances
+        size_t memoryOfAll() const { return pool->bytes.load(); }
         void setLoadLimit (float share) { loadLimit = share; }                       // tests; 0 = none
         bool waitUntilIdle (int timeoutMs);                                          // tests
         bool macrosMoving() const { return moving.load(); }
@@ -117,13 +131,13 @@ namespace hs
         void process (juce::AudioBuffer<float>&, const juce::MidiBuffer&, const Settings&, double bpm, bool offline);
 
     private:
-        static constexpr int numVoices = 24, liveRenderers = 8, numHandovers = 8, crossLength = 256, maxStored = 384, maxRecent = 128, maxAgain = 24;
-        static constexpr size_t maxBytes = (size_t) 256 * 1024 * 1024;
+        static constexpr int numVoices = 24, liveRenderers = 8, numHandovers = 8, crossLength = 256, maxStored = 512, maxRecent = 128, maxAgain = 24;
 
         struct Stored
         {
             HitKey key;
-            std::vector<float> left, right;
+            std::vector<float> left, right;   // right is empty when both sides are the same
+            const std::vector<float>& rightSide() const { return right.empty() ? left : right; }
             int ahead = 0;           // HitRenderer::ahead
             std::atomic<bool> once { false };   // made for one sounding hit only, dropped after it
             juce::uint32 made = 0;
@@ -195,6 +209,10 @@ namespace hs
         };
 
         bool renderSomething() override;
+        juce::uint32 oldestRender() override;
+        void dropOldestRender() override;
+        int oldest() const;                            // with storeLock held, -1 = none that can go
+        std::unique_ptr<Stored> remove (int index);    // with storeLock held
         bool drawPreview (std::unique_lock<std::mutex>&);
         bool relieve (std::unique_lock<std::mutex>&);
         std::unique_ptr<Stored> renderHit (const Patch&, const HitKey&, double sampleRate, bool abortWhenStale);
@@ -218,7 +236,7 @@ namespace hs
         void adoptPatch();
 
         juce::SharedResourcePointer<RenderPool> pool;
-        std::atomic<bool> backgroundOn { true };
+        std::atomic<bool> backgroundOn { true }, trimming { true };
         double sampleRate = 48000.0;
 
         // Audio thread.
@@ -246,7 +264,6 @@ namespace hs
         std::array<Stored*, maxStored> stored {};
         int numStored = 0;
         std::atomic<size_t> storedBytes { 0 };
-        std::atomic<juce::uint32> useCounter { 0 };
 
         juce::AbstractFifo requestFifo { 256 };
         struct Request { HitKey played, key; bool live = false; };
@@ -276,6 +293,7 @@ namespace hs
         std::unique_ptr<PreviewJob> previewJob;        // asked for, not begun
         PreviewJob shownJob;                           // begun last
         PreviewMaker maker;                            // whoever has set previewRunning
+        bool closed = false;                           // no editor: nothing to draw, and its memory can go
         bool refine = false;                           // the last picture was a draft
         double previewAsked = 0.0;
         static constexpr juce::uint32 restMs = 200;

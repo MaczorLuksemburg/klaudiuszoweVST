@@ -59,6 +59,22 @@ namespace hs::ui
             };
             addAndMakeVisible (*menu);
         }
+        if (module.canListen())
+        {
+            menu = std::make_unique<juce::ComboBox>();
+            menu->setTooltip ("Whose sound moves this one: Self, or another layer. It works with muted layers too, so a sound can be there for this alone");
+            menu->setColour (juce::ComboBox::backgroundColourId, colours::field.withAlpha (0.58f));
+            menu->onChange = [this]
+            {
+                if (const int i = menu->getSelectedId() - 1; i >= 0 && i < (int) sounds.size())
+                    ui.processor.edit ([id = module.id, from = sounds[(size_t) i].first] (Patch& p)
+                    {
+                        if (auto* q = p.find (id))
+                            q->listensTo = from;
+                    });
+            };
+            addAndMakeVisible (*menu);
+        }
         if (module.type == ModuleType::eq)
         {
             draw = std::make_unique<juce::TextButton> ("Draw");
@@ -96,13 +112,39 @@ namespace hs::ui
             controls[i]->refresh (m.params[(size_t) controlParams[i]]);
         for (auto& [field, choice] : choiceFields)
             field->refresh (m.choices[(size_t) choice]);
-        if (menu != nullptr)
+        if (module.canListen())
+            refreshSounds();
+        else if (menu != nullptr)
             menu->setSelectedItemIndex (m.choices[(size_t) m.def().menu], juce::dontSendNotification);
         if (backwards != nullptr)
             backwards->setToggleState (m.choices[sampleP::reverse] == 1, juce::dontSendNotification);
         if (draw != nullptr)
             draw->setToggleState (ui.drawing == module.id, juce::dontSendNotification);
         repaint();
+    }
+
+    void ModuleBlock::refreshSounds()
+    {
+        const auto patch = ui.processor.getPatch();
+        std::vector<std::pair<juce::uint32, juce::String>> now { { 0, "Self" } };
+        for (int i = 0; i < (int) patch->layers.size(); ++i)
+            if (const auto& l = patch->layers[(size_t) i]; i != ui.layer && l.sample != nullptr)
+                now.push_back ({ l.source.id, juce::String (i + 1) + "  " + l.sample->name });
+        if (now != sounds)
+        {
+            sounds = std::move (now);
+            menu->clear (juce::dontSendNotification);
+            for (int i = 0; i < (int) sounds.size(); ++i)
+                menu->addItem (sounds[(size_t) i].second, i + 1);
+        }
+        const auto chosen = std::find_if (sounds.begin(), sounds.end(), [this] (auto& s) { return s.first == module.listensTo; });
+        if (chosen != sounds.end())
+            menu->setSelectedId ((int) (chosen - sounds.begin()) + 1, juce::dontSendNotification);
+        else
+        {
+            menu->setSelectedId (0, juce::dontSendNotification);
+            menu->setText ("(layer is gone)", juce::dontSendNotification);
+        }
     }
 
     //==============================================================================
@@ -246,6 +288,26 @@ namespace hs::ui
                     const auto grain = (juce::uint32) (x * 80.0f) * 2654435761u;
                     return 0.06f + 0.84f * high * shape * (sine ? 1.0f : 1.0f - 0.35f * (float) (grain >> 24) / 255.0f);
                 }, 0.0f);
+                break;
+            }
+            case ModuleType::fm:           // a wave that is pushed together and pulled apart as loud as the source is
+            {
+                const float depth = module.def().params[fmP::depth].toNorm (value (fmP::depth));
+                curve ([&] (float x)
+                {
+                    const float loud = trace != nullptr ? std::min (1.0f, traced (x)) : 1.0f;
+                    return 0.5f + 0.36f * std::sin (juce::MathConstants<float>::twoPi * (6.0f * x + 1.6f * depth * std::sqrt (loud) * std::sin (juce::MathConstants<float>::twoPi * 3.0f * x)));
+                }, 0.5f);
+                break;
+            }
+            case ModuleType::am:           // a fast wave as high as what it is multiplied by
+            {
+                const float keep = value (amP::carrier) * 0.01f;
+                curve ([&] (float x)
+                {
+                    const float m = trace != nullptr ? std::min (1.0f, traced (x)) : 0.5f + 0.5f * std::sin (juce::MathConstants<float>::twoPi * x);
+                    return 0.5f + 0.4f * (m + keep * (0.5f - 0.5f * m)) * std::sin (juce::MathConstants<float>::twoPi * 18.0f * x);
+                }, 0.5f);
                 break;
             }
             case ModuleType::sample:

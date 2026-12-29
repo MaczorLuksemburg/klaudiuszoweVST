@@ -4,7 +4,7 @@
 
 namespace hs::ui
 {
-    // Below the waveform while it is open (a click on a Chaos tile): the six variants with their two values each on the
+    // Below the waveform while it is open (a click on a Chaos tile): the eight variants with their two values each on the
     // left, the sequence that chooses between them on the right, 32 bars to a page.
     class ChaosPanel : public juce::Component, public juce::SettableTooltipClient
     {

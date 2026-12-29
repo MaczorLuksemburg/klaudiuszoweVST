@@ -44,6 +44,18 @@ namespace hs
         float rampStep = 0.0f, rampTarget = 0.0f;
     };
 
+    class LayerRenderer;
+
+    // What a chain may listen to: the patch around it. FM and AM blocks run a renderer of their own for the layer that moves
+    // them, so it doesn't matter whether that layer is muted, or worked out before or after.
+    struct Around
+    {
+        const Patch* patch = nullptr;
+        std::vector<juce::uint32> path;   // layers that are being built, by their Sample's id: one that is in here again is taken without effects
+        int* left = nullptr;              // how many more of these renderers a hit may have
+        bool draft = false;
+    };
+
     // One running effect block.
     class Effect
     {
@@ -51,10 +63,12 @@ namespace hs
         static constexpr int maxBlock = 64;
 
         virtual ~Effect() = default;
-        static std::unique_ptr<Effect> create (const Module&, double sampleRate);
+        static std::unique_ptr<Effect> create (const Module&, double sampleRate, const Around&);
 
-        void start (const HitInput&);
-        void moveTo (const SourceValues&);
+        void start (const HitInput&, juce::int64 startsAt);   // of its layer in the hit
+        virtual void moveTo (const SourceValues&);
+        virtual void letGo() {}
+        virtual void takeRelease (const Patch&) {}
         bool draft = false;   // for a picture in motion: the same course of events, without what only the ear notices
         virtual int latency() const { return 0; }
         virtual int tailSamples() const { return 0; }                    // longest silent gap inside its tail
@@ -67,6 +81,7 @@ namespace hs
 
     protected:
         virtual void reset() = 0;
+        virtual void startSource (const HitInput&, juce::int64 /*startsAt*/) {}
 
         // Values of parameter i for this block, `delay` samples behind the input.
         const float* values (int i, juce::int64 time, int count, int delay = 0);
@@ -119,7 +134,7 @@ namespace hs
     class LayerRenderer
     {
     public:
-        LayerRenderer (const Layer&, int rootNote, double sampleRate, bool draft = false);
+        LayerRenderer (const Layer&, int rootNote, double sampleRate, const Around&);
         void start (const HitInput&, bool withDelay);
         bool add (float* left, float* right, int count, juce::int64 time);   // mixes in; false once it has ended
         bool ended() const { return done; }
@@ -182,7 +197,7 @@ namespace hs
         void start (const HitInput&);
         void moveTo (const SourceValues&);   // macros turned while the hit sounds; such a hit can't be stored
         void render (float* left, float* right, int count);   // overwrites
-        void takeRelease (const Patch& newer) { for (auto& l : layers) l->takeRelease (newer); }
+        void takeRelease (const Patch& newer) { for (auto& l : layers) l->takeRelease (newer); for (auto& e : sumEffects) e->takeRelease (newer); }
         int letGo();   // the key, now. Returns the gate that gives the same sound from the start, to the bit
         // Gates count blocks as they are worked out, which is `ahead()` samples before they are heard.
         int ahead() const { return latency; }

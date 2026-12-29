@@ -41,7 +41,9 @@ namespace hs::ui
         size_t numKnobs = 0;
         std::vector<std::pair<std::unique_ptr<ChoiceField>, int>> choiceFields;
         std::vector<juce::Component*> fieldOrder;
-        std::unique_ptr<juce::ComboBox> menu;
+        std::unique_ptr<juce::ComboBox> menu;     // FM and AM: whose sound they listen to
+        std::vector<std::pair<juce::uint32, juce::String>> sounds;   // what that menu offers
+        void refreshSounds();
         std::unique_ptr<juce::TextButton> draw;   // EQ: opens its curve in the big display
         juce::TextButton remove { "x" };
         std::unique_ptr<juce::TextButton> backwards;   // Sample only

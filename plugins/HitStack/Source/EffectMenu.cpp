@@ -6,7 +6,7 @@ namespace hs::ui
     {
         using T = ModuleType;
         static const std::vector<EffectGroupInfo> groups {
-            { EffectGroup::distort,  "Distort",  juce::Colour (0xfff27d6b), { T::distortion, T::erode, T::ringMod } },
+            { EffectGroup::distort,  "Distort",  juce::Colour (0xfff27d6b), { T::distortion, T::erode, T::fm, T::am, T::ringMod } },
             { EffectGroup::dynamics, "Dynamics", juce::Colour (0xff93d167), { T::compressor, T::transient } },
             { EffectGroup::tone,     "Tone",     juce::Colour (0xff3fccba), { T::filter, T::eq, T::allpass } },
             { EffectGroup::space,    "Space",    juce::Colour (0xffec86c6), { T::reverb } },
@@ -69,6 +69,13 @@ namespace hs::ui
                 line ([] (float x) { return 0.95f * std::sin (tau * 0.5f * 2.0f * x); }, 0.35f, 1.2f);
                 line ([] (float x) { return -0.95f * std::sin (tau * 0.5f * 2.0f * x); }, 0.35f, 1.2f);
                 line ([] (float x) { return 0.95f * std::sin (tau * x) * std::sin (tau * 9.0f * x); }, 1.0f, 1.4f);
+                break;
+            case ModuleType::fm:           // one wave, dense and wide in turn
+                line ([] (float x) { return 0.85f * std::sin (tau * (4.5f * x + 0.55f * std::sin (tau * 1.5f * x))); }, 1.0f, 1.6f);
+                break;
+            case ModuleType::am:           // a fast wave that swells
+                line ([] (float x) { return 0.25f + 0.7f * std::sin (tau * (x - 0.25f)) * 0.5f + 0.35f; }, 0.35f, 1.2f);
+                line ([] (float x) { return (0.6f + 0.35f * std::sin (tau * (x - 0.25f))) * std::sin (tau * 9.0f * x); }, 1.0f, 1.4f);
                 break;
             case ModuleType::compressor:   // the knee: in across, out up
                 line ([] (float x) { return 2.0f * x - 1.0f; }, 0.35f, 1.2f);

@@ -62,7 +62,7 @@ namespace hs::ui
         void draw (juce::uint32 module);
         void openChaos (bool shouldBeOpen) { chaosOpen = shouldBeOpen; ++serial; }
         void showVariant (int v) { processor.viewVariant = v; ++serial; }
-        bool chaosOpen = false;          // the six variants and their sequence, below the waveform
+        bool chaosOpen = false;          // the eight variants and their sequence, below the waveform
         void keepSelectionValid();       // after undo, removed blocks...
         void setPreview (PreviewPtr);
         int selectionSerial() const { return serial; }

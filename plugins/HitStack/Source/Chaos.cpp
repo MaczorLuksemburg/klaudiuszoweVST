@@ -10,7 +10,7 @@ namespace hs
 
     void Chaos::newValues (juce::Random& r)
     {
-        // One value from each sixth of the range, in another order for each source.
+        // One value from each eighth of the range, in another order for each source.
         for (size_t s = 0; s < sources; ++s)
         {
             std::array<int, variants> order {};

@@ -965,7 +965,7 @@ namespace hs::ui
     {
         setTooltip (juce::String (source < numMacros ? "Automate the knob from the DAW; hits follow it while they sound. "
                                  : source == sourceVelocity ? "How hard the note is played. "
-                                 : source >= sourceChaos1 ? "Six fixed values that take turns, so the sound never comes twice in a row. Click to open them and their sequence. " : "The played note, up to two octaves either side of the root. ")
+                                 : source >= sourceChaos1 ? "Eight fixed values that take turns, so the sound never comes twice in a row. Click to open them and their sequence. " : "The played note, up to two octaves either side of the root. ")
                     + "Drag the title onto a control to assign it" + (source < numMacros ? ", double-click it to rename" : ""));
         setMouseCursor (juce::MouseCursor::DraggingHandCursor);
         if (source < numMacros)

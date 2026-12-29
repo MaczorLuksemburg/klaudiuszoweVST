@@ -5,7 +5,7 @@ namespace hs::ui
     DragOut::DragOut (UiState& s) : ui (s)
     {
         setTooltip ("Drag the finished sound into your DAW as a WAV: all layers and effects, macros as they are now, played like the Play button does. "
-                    "Ctrl-drag: all six chaos variants, a file each. "
+                    "Ctrl-drag: all eight chaos variants, a file each. "
                     "Right-click: save as, open the folder");
         dragFiles = [this] (const juce::StringArray& paths)
         {

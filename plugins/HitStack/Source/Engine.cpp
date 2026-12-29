@@ -39,14 +39,25 @@ namespace hs
             u.note = u.note || (m.type == ModuleType::ringMod && m.choices[ringP::notes] == 1);
         };
 
-        for (int i = 0; i < (int) patch.layers.size(); ++i)
+        // Audible layers, and those that FM and AM blocks listen to: with their effects, or the sample alone.
+        std::vector<const Layer*> whole, sampleOnly;
+        const auto listen = [&] (const std::vector<Module>& effects, auto&& layer) -> void
         {
-            const auto& l = patch.layers[(size_t) i];
-            if (! patch.audible (i))
-                continue;
-            look (l.source);
-            for (auto& m : l.effects)
+            for (auto& m : effects)
+            {
                 look (m);
+                if (m.on && m.canListen() && m.listensTo != 0)
+                    if (const auto* other = patch.layerOf (m.listensTo))
+                        layer (*other, m.choices[modP::taken] == 1, layer);
+            }
+        };
+        const auto layer = [&] (const Layer& l, bool alone, auto&& self) -> void
+        {
+            auto& seen = alone ? sampleOnly : whole;
+            if (std::find (seen.begin(), seen.end(), &l) != seen.end())
+                return;
+            seen.push_back (&l);
+            look (l.source);
             u.note = u.note || l.source.choices[sampleP::keytrack] == 1;
             u.tempo = u.tempo || l.source.choices[sampleP::sync] != 0;
             if (l.source.choices[sampleP::amp] == 1)
@@ -54,9 +65,13 @@ namespace hs
                 u.gate = true;
                 u.releaseMs = std::max (u.releaseMs, l.source.params[sampleP::release].value);
             }
-        }
-        for (auto& m : patch.sumEffects)
-            look (m);
+            if (! alone)
+                listen (l.effects, self);
+        };
+        for (int i = 0; i < (int) patch.layers.size(); ++i)
+            if (patch.audible (i))
+                layer (patch.layers[(size_t) i], false, layer);
+        listen (patch.sumEffects, layer);
         return u;
     }
 
@@ -87,6 +102,8 @@ namespace hs
 
     RenderPool::RenderPool()
     {
+        constexpr size_t mega = 1024 * 1024;
+        limit = juce::jlimit ((size_t) 128, (size_t) 1024, (size_t) std::max (0, juce::SystemStats::getMemorySizeInMegabytes()) / 32) * mega;
         for (int i = 0; i < numThreads; ++i)
         {
             workers.push_back (std::make_unique<Worker> (*this));
@@ -119,6 +136,24 @@ namespace hs
 
     void RenderPool::wake() { changed.notify_all(); }
 
+    void RenderPool::makeRoom()
+    {
+        while (bytes.load() > limit.load())
+        {
+            Client* found = nullptr;
+            auto first = std::numeric_limits<juce::uint32>::max();
+            for (auto* c : clients)
+                if (const auto use = c->oldestRender(); use < first)
+                {
+                    first = use;
+                    found = c;
+                }
+            if (found == nullptr)
+                return;   // everything is playing right now
+            found->dropOldestRender();
+        }
+    }
+
     void RenderPool::work (juce::Thread& thread)
     {
         const juce::ScopedNoDenormals noDenormals;
@@ -139,6 +174,8 @@ namespace hs
             const bool worked = client->renderSomething();
             lock.lock();
             --client->busy;
+            if (worked)
+                makeRoom();
             if (client->removed)
                 changed.notify_all();
             idle = worked ? 0 : idle + 1;
@@ -150,7 +187,8 @@ namespace hs
     {
         // Built here so the audio thread never has to.
         dsp::SincTable::touch();
-        dsp::Oversampler {}.process (0.0f, [] (float x) { return x; });
+        dsp::Oversampler::touch();
+        dsp::PitchKernel::touch();
         pool->add (this);
     }
 
@@ -158,8 +196,41 @@ namespace hs
     {
         latestRevision = ~(juce::uint64) 0;
         pool->remove (this);
+        while (numStored > 0)
+            remove (0);
+    }
+
+    int Engine::oldest() const
+    {
+        int found = -1;
         for (int i = 0; i < numStored; ++i)
-            delete stored[(size_t) i];
+            if (stored[(size_t) i]->users.load() == 0 && (found < 0 || stored[(size_t) i]->lastUse.load() < stored[(size_t) found]->lastUse.load()))
+                found = i;
+        return found;
+    }
+
+    std::unique_ptr<Engine::Stored> Engine::remove (int index)
+    {
+        std::unique_ptr<Stored> gone (stored[(size_t) index]);
+        storedBytes -= gone->bytes();
+        pool->bytes -= gone->bytes();
+        stored[(size_t) index] = stored[(size_t) --numStored];
+        return gone;
+    }
+
+    juce::uint32 Engine::oldestRender()
+    {
+        const juce::SpinLock::ScopedLockType hold (storeLock);
+        const int i = oldest();
+        return i < 0 ? std::numeric_limits<juce::uint32>::max() : stored[(size_t) i]->lastUse.load();
+    }
+
+    void Engine::dropOldestRender()
+    {
+        std::unique_ptr<Stored> gone;   // freed after the lock
+        const juce::SpinLock::ScopedLockType hold (storeLock);
+        if (const int i = oldest(); i >= 0)
+            gone = remove (i);
     }
 
     void Engine::prepare (double rate)
@@ -284,29 +355,14 @@ namespace hs
             const juce::SpinLock::ScopedLockType hold (storeLock);
             const auto revision = latestRevision.load();
             const auto now = juce::Time::getMillisecondCounter();
-            const auto drop = [&] (int i)
-            {
-                dropped.emplace_back (stored[(size_t) i]);
-                storedBytes -= dropped.back()->bytes();
-                stored[(size_t) i] = stored[(size_t) --numStored];
-            };
             for (int i = numStored; --i >= 0;)
             {
                 const auto& h = *stored[(size_t) i];
                 if (h.users.load() == 0 && (h.once || h.key.revision != revision) && (h.made == 0 || now - h.made > 500))   // give its hit time to pick it up
-                    drop (i);
+                    dropped.push_back (remove (i));
             }
-            while (numStored > maxStored - 8 || storedBytes.load() > maxBytes)
-            {
-                int oldest = -1;
-                for (int i = 0; i < numStored; ++i)
-                    if (stored[(size_t) i]->users.load() == 0
-                        && (oldest < 0 || stored[(size_t) i]->lastUse.load() < stored[(size_t) oldest]->lastUse.load()))
-                        oldest = i;
-                if (oldest < 0)
-                    break;
-                drop (oldest);
-            }
+            for (int i; numStored > maxStored - 8 && (i = oldest()) >= 0;)
+                dropped.push_back (remove (i));
         }
     }
 
@@ -317,8 +373,18 @@ namespace hs
             const auto input = hit.input (*patch);
             previewJob = std::make_unique<PreviewJob> (PreviewJob { std::move (patch), layer, input, visibleMs, gateMs });
             previewAsked = juce::Time::getMillisecondCounterHiRes();
+            closed = false;
         }
         pool->wake();
+    }
+
+    void Engine::releasePictures()
+    {
+        const std::lock_guard lock (jobs);
+        closed = true;
+        previewJob = nullptr;
+        preview = nullptr;
+        refine = false;
     }
 
     PreviewPtr Engine::getPreview() const
@@ -349,7 +415,7 @@ namespace hs
         {
             {
                 const std::lock_guard lock (jobs);
-                if (wanted.empty() && running.empty() && urgent.empty() && previewJob == nullptr && ! previewRunning && ! maker.isRunning() && ! refine
+                if (wanted.empty() && running.empty() && urgent.empty() && previewJob == nullptr && ! previewRunning && (closed || ! maker.isRunning()) && ! refine
                     && requestFifo.getNumReady() == 0
                     && std::none_of (handovers.begin(), handovers.end(), [] (auto& h) { const int st = h.state.load(); return st == Handover::wanted || st == Handover::working; }))
                     return true;
@@ -384,6 +450,14 @@ namespace hs
             renderer.render (result->left.data() + size, result->right.data() + size, (int) chunk);
             size += chunk;
         }
+        // The renderer goes on until it is sure that nothing comes any more; that wait isn't kept. What is the same on both
+        // sides is kept once.
+        while (trimming && size > 0 && std::abs (result->left[size - 1]) < 1.0e-5f && std::abs (result->right[size - 1]) < 1.0e-5f)
+            --size;
+        result->left.resize (size);
+        result->right.resize (size);
+        if (result->left == result->right)
+            result->right.clear();
         result->left.shrink_to_fit();
         result->right.shrink_to_fit();
         return result;
@@ -421,8 +495,9 @@ namespace hs
         const juce::SpinLock::ScopedLockType hold (storeLock);
         if (numStored >= maxStored || findStored (hit->key) != nullptr)
             return;
-        hit->lastUse = ++useCounter;
+        hit->lastUse = ++pool->uses;
         storedBytes += hit->bytes();
+        pool->bytes += hit->bytes();
         stored[(size_t) numStored++] = hit.release();
     }
 
@@ -438,6 +513,14 @@ namespace hs
     bool Engine::drawPreview (std::unique_lock<std::mutex>& lock)
     {
         const auto now = juce::Time::getMillisecondCounterHiRes();
+        if (closed)
+        {
+            if (previewRunning || shownJob.patch == nullptr)
+                return false;
+            maker = {};
+            shownJob = {};
+            return false;
+        }
         const bool newer = previewJob != nullptr, rested = now - previewAsked > 120.0;
         if (previewRunning || now < nextPreview || ! (newer || maker.isRunning() || (refine && rested)))
             return false;
@@ -469,9 +552,10 @@ namespace hs
         const bool over = maker.step (quick ? 25.0 : sounding.load() ? 4.0 : 11.0);
         auto picture = maker.picture();
         lock.lock();
-        preview = std::move (picture);
+        if (! closed)
+            preview = std::move (picture);
         ++previewSerial;
-        if (over)
+        if (over && ! closed)
         {
             refine = draft;
             ++passes;
@@ -706,7 +790,7 @@ namespace hs
             if (found != nullptr)
             {
                 ++found->users;
-                found->lastUse = ++useCounter;
+                found->lastUse = ++pool->uses;
                 voice->stored = found;
             }
             storeLock.exit();
@@ -959,7 +1043,7 @@ namespace hs
             if (auto* found = findStored (v.key))
             {
                 ++found->users;
-                found->lastUse = ++useCounter;
+                found->lastUse = ++pool->uses;
                 --v.stored->users;
                 v.stored = found;
                 storeLock.exit();
@@ -1080,7 +1164,7 @@ namespace hs
             if (auto* found = findStored (v.key))
             {
                 ++found->users;
-                found->lastUse = ++useCounter;
+                found->lastUse = ++pool->uses;
                 v.stored = found;
             }
             storeLock.exit();
@@ -1103,7 +1187,7 @@ namespace hs
             const auto from = std::min (v.position, size);
             available = (int) std::min ((size_t) count, size - from);
             sourceL = v.stored->left.data() + from;
-            sourceR = v.stored->right.data() + from;
+            sourceR = v.stored->rightSide().data() + from;
             last = from + (size_t) available >= size;
             if (v.interimStep > 0.0f)
             {
@@ -1132,7 +1216,7 @@ namespace hs
                     v.interim = std::max (0.0f, v.interim - v.interimStep);
                     const float g = at < old.left.size() ? a * v.interim : 0.0f;
                     tempL[(size_t) i] = tempL[(size_t) i] * (1.0f - a) + (g > 0.0f ? old.left[at] * g : 0.0f);
-                    tempR[(size_t) i] = tempR[(size_t) i] * (1.0f - a) + (g > 0.0f ? old.right[at] * g : 0.0f);
+                    tempR[(size_t) i] = tempR[(size_t) i] * (1.0f - a) + (g > 0.0f ? old.rightSide()[at] * g : 0.0f);
                 }
                 if (v.crossLeft == 0)
                 {

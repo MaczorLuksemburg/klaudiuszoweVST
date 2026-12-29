@@ -46,6 +46,7 @@ namespace hs
 
         float toNorm (float value) const;
         float fromNorm (float norm) const;
+        void fromNorm (float* norms, int count) const;   // many at once, for envelopes
         juce::String text (float value) const;
         float parse (const juce::String&) const;
 
@@ -65,7 +66,7 @@ namespace hs
         int def;
     };
 
-    enum class ModuleType { sample, control, distortion, compressor, filter, eq, transient, reverb, ringMod, allpass, erode, numTypes };
+    enum class ModuleType { sample, control, distortion, compressor, filter, eq, transient, reverb, ringMod, allpass, erode, fm, am, numTypes };
 
     struct ModuleDef
     {
@@ -99,6 +100,10 @@ namespace hs
     namespace ringP   { enum { freq, mix, spread, carrier, phase };               enum { shape, notes }; }
     namespace apP     { enum { freq, stages, pinch, spread, mix }; }
     namespace erodeP  { enum { amount, freq, width, follow, take, mix };          enum { mode }; }
+
+    namespace fmP     { enum { depth, tone, mix, spread }; }
+    namespace amP     { enum { level, carrier, tone, mix }; }
+    namespace modP    { enum { taken, uses }; }   // the choices of both
 
     // Straight at 0, bent either way towards -1 and 1.
     float bend (float x, float curve);
@@ -156,10 +161,12 @@ namespace hs
         bool on = true;
         std::array<Param, maxParams> params;
         std::array<int, 5> choices {};
+        juce::uint32 listensTo = 0;      // FM and AM: whose sound moves this one, as the id of that layer's Sample block; 0 = its own
         std::vector<ShapePoint> shape;   // distortion "Draw" curve, 0..1 both ways, mirrored for negative input
 
         static Module create (ModuleType, juce::uint32 id);
         const ModuleDef& def() const { return defOf (type); }
+        bool canListen() const { return type == ModuleType::fm || type == ModuleType::am; }
         bool operator== (const Module&) const = default;
     };
 
@@ -175,7 +182,7 @@ namespace hs
     // A decoded file, shared between patches.
     struct SampleData
     {
-        juce::AudioBuffer<float> audio;       // always two channels
+        juce::AudioBuffer<float> audio;       // always two channels, the same memory twice when both are equal
         double sampleRate = 44100.0;
         juce::String name, path;
         juce::MemoryBlock fileBytes;          // the original file, saved inside the project when it is small enough
@@ -183,13 +190,22 @@ namespace hs
         std::vector<int> onsets;              // where sounds start in it, for stretching
         Peaks peaks;
         void analyse();                       // both of these
+        void shareChannels();                 // of a mono sound
+
+        SampleData() = default;
+        SampleData (const SampleData&) = delete;
+        SampleData& operator= (const SampleData&) = delete;
 
         static constexpr double maxSeconds = 60.0;
         static constexpr size_t maxEmbeddedBytes = 12 * 1024 * 1024;
 
+        // The same file is kept once, however many layers and instances play it.
         static std::shared_ptr<const SampleData> fromFile (const juce::File&, juce::String& error);
         static std::shared_ptr<const SampleData> fromMemory (const juce::MemoryBlock&, const juce::String& name,
                                                              const juce::String& path);
+
+    private:
+        juce::AudioBuffer<float> once;
     };
 
     using SamplePtr = std::shared_ptr<const SampleData>;
@@ -202,6 +218,7 @@ namespace hs
         float volume = 0.0f;        // dB, -60 = silent
         Module source;
         std::vector<Module> effects;
+        bool operator== (const Layer&) const = default;
     };
 
     struct Patch
@@ -222,6 +239,7 @@ namespace hs
         Module* find (juce::uint32 moduleId);
         const Module* find (juce::uint32 moduleId) const;
         bool audible (int layer) const;
+        const Layer* layerOf (juce::uint32 sourceId) const;        // null when it has been removed or has no sample
 
         juce::ValueTree toTree() const;
         static Patch fromTree (const juce::ValueTree&);

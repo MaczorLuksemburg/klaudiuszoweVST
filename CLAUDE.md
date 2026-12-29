@@ -295,7 +295,8 @@ AI-made VST plugins for testing and fun.
   release and Mono are applied after the render and cost nothing.
 - Where the note or the velocity changes the sound (Notes = Follow counts), a hit is rendered only once it has come back
   a second time (`timesHeard` / `repeatsNeeded`): loops get cheap. One-offs are still taken over by the background, see below.
-- Pitch: `dsp::PitchKernel`, 128-point Kaiser sinc (cutoff 0.955, images and aliasing under -100 dB), SSE2 by hand because
+- Pitch: `dsp::PitchKernel`, 128-point Kaiser sinc (cutoff 0.955, images and aliasing under -100 dB); not going up in pitch it reads
+  ready rows of weights (`readAll`, 3x faster), otherwise by table lookup. SSE2 by hand because
   compilers don't vectorise float sums. `SincTable` (48 points) is only for Erode's moving delay now, one row of weights per fraction so it vectorises.
 - Length (Sample block's menu): Tape = pitch and length together, plain resampling. Clean / Smooth / Grains stretch first
   (`Stretcher` reads the sample at will: no latency) and the resampler then pitches the result, so pitch envelopes stay exact
@@ -310,17 +311,35 @@ AI-made VST plugins for testing and fun.
   note length are only made for lengths that come back. The key's length for Play, the picture and the WAV is
   `HitStackProcessor::gateMs` (flag over the waveform, dashed line), saved with the project.
 - Chaos (`Chaos.*`, `ChaosPanel.*`): the user wanted chance without real randomness. Two sources, Chaos 1 and 2 (-1..1), with
-  six variants = fixed pairs of values, all six rendered as soon as one was heard (`Engine::want`, `HitKey::variant`). A sequence
+  eight variants = fixed pairs of values, all eight rendered as soon as one was heard (`Engine::want`, `HitKey::variant`). A sequence
   (up to 16 pages of 32 bars, default 4 pages of quarters = 32 bars of song; new instances start with a random one) says which
   variant plays at which place in the song. More hits inside one bar take the bars after it, a variant that has just played
   is passed over, hits within 20 ms are one chord, and with the song stopped every hit takes the next bar. Only the
   song position and the hits since the start decide, so live, stored and exported agree.
   Values are part of the sound (`edit`), the sequence isn't (`editSequence`, `Patch::sound` stays): changing it keeps every
-  render. `viewVariant` is what the waveform, Play and Drag WAV use (Ctrl-drag exports all six). Clicking a Chaos tile opens
+  render. `viewVariant` is what the waveform, Play and Drag WAV use (Ctrl-drag exports all eight). Clicking a Chaos tile opens
   the panel between waveform and edit bar.
 - Modulation amounts on pitch and dB controls are shown in st / dB; the bar for pitch is cubic, so small detunes can be set.
 - Drag WAV (`DragOut`): renders on mouse down, writes on drag: 32-bit float, host rate, what Play plays (root, velocity 100,
   Output, macros now), into Documents/Maki Plugins/HitStack/Renders, never overwriting. Unchanged sound = same file.
+- FM and AM (`Fm`, `Am`, `Listener` in Renderer.cpp): `Module::listensTo` = the id of another layer's Sample block, 0 = Self (what
+  arrives at the block). The block runs a `LayerRenderer` of its own for that layer, in step with the hit's time (start delays
+  included), so it works for muted layers and doesn't depend on the order of layers; the source's fader and mute don't count.
+  Taken: after its effects, or the sample alone. A layer that is already being built (a circle) is taken as the sample alone, and a
+  hit has 24 of these renderers at most. A removed source = the block passes the sound on. `PatchUsage::of` and the picture's
+  `Front::others` look at what is listened to as well. FM is phase modulation: a delay line at 4x, its middle (20 ms) is latency,
+  Depth in ms either way, six-point reading. AM uses Ring Mod's Carrier formula. Uses: the wave, its level, the level turned round.
+- Speed of the DSP (`Dsp.h`): everything heavy works on whole blocks of 64. `Oversampler` = two half-band steps, `up` -> four values per
+  sample -> `down` (flat to 20.7 kHz, latency 56): use it for every new block that bends or multiplies. `quickExp2`, `quickLog2`,
+  `softClip`, `sineOfTurns`, `warp` have no branches, so loops over them vectorise; envelopes are mapped to values that way. AVX2 only
+  in functions marked `HS_AVX2` behind `hasAvx2`, always with an SSE2/NEON way (`F4`) next to it; one machine always takes the same way, so
+  live = stored holds. `-DHITSTACK_NO_AVX2=1` builds the other way for tests. Never write single floats and load them as a
+  vector right after (store forwarding stalls: this made an AVX2 version twice as slow).
+- Memory: a stored hit is cut where it falls under -100 dB for good, and kept once when both sides are equal. All instances of the process
+  share one limit (`RenderPool::limit`, a 32nd of the computer's memory, 128 MB - 1 GB); over it the render that hasn't been played
+  for longest goes, whichever instance it belongs to. Renders are only a cache: a missing one plays live and is made again. The same file is
+  decoded once per process (`SampleData::fromMemory`), mono files are kept once. The editor's pictures go when it closes
+  (`releasePictures`). `--bench-memory`: 20 instances with 16 different hi-hats each take 90 MB together.
 - CPU under load (measure with `--bench-heavy`: long allpass + reverb, overlapping notes, a knob being turned; `--bench-turn`:
   the user's hi-hat in sixteenths with a knob being turned, split into audio, background and editing):
   - `Engine::relieve`: every hit that sounds live is rendered at once by a render thread, whatever patch it belongs to (also
@@ -333,7 +352,9 @@ AI-made VST plugins for testing and fun.
     pitch; same delays; columns are 0.6 % off on average), only as far as is on screen, and the exact picture follows 120 ms after
     the last change. What comes into the turned block is kept (`Prefix`, one for drafts, one for exact pictures), so only what
     comes after it is worked out again. Never use drafts for anything that is heard or exported.
-    `--bench-picture`: four seconds through eight blocks, 190 ms exact, 65 ms drafted on a cloud core.
+    Zoomed out, drafts of long sounds take only every second or fourth sample (`strideFor`: 16 values per column stay, and only when the
+    draft would take more than 9 ms); each exact picture checks the draft before it and stops that for sounds where it shows (`trusted`).
+    `--bench-picture`: four seconds through eight blocks, 73 ms exact, 40 / 21 / 11 ms drafted (every, second, fourth sample) on a cloud core.
   - Waveforms are painted from `Peaks` (lowest and highest of every 32 samples) once a column covers 64 samples or more.
   - `ChainEnd`: once the sample is over, blocks that have fallen silent are skipped, front to back; deterministic, so
     live and stored stay identical. A long tail costs only the block that makes it.
@@ -351,7 +372,7 @@ AI-made VST plugins for testing and fun.
   Turning a knob holds renders ahead until it rests for 200 ms (hits that are sounding are still taken over). The editor doesn't redraw the waveform for
   automation while the host plays. `testMovingMacros` covers all of it, including that an export equals playback.
 - Creative blocks: Ring Mod (4x oversampled, exact start phase), Allpass (0-128 second-order stages, pinch up to 9: the user's limits; cost kept low by
-  working out all stages' own part side by side, about 3 % of a cloud core at 128), Erode (like Ableton's Erosion: noise or
+  running 8 or 16 stages of both channels at once, each a sample behind the one before, about 0.5 % of a cloud core at 128), Erode (like Ableton's Erosion: noise or
   a sine moves a very short delay; the Add modes mix noise in). Noise is the same on every hit (seeded by Take).
 - Patches are immutable once shared: `HitStackProcessor::edit` copies, changes, publishes; undo is a list of pointers.
   Edits with the same gesture name are one step (`endGesture()` closes it). After an edit the last played hits are

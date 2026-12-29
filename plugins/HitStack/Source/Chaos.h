@@ -9,16 +9,16 @@
 #include <vector>
 
 // Chance without chance: a sound that seems to pick from several samples at random, but always the same way. A hit is one
-// of six variants. Each variant is a fixed pair of values for the sources Chaos 1 and Chaos 2, so there are six finished
+// of eight variants. Each variant is a fixed pair of values for the sources Chaos 1 and Chaos 2, so there are eight finished
 // sounds to work on. Which one plays is written in a sequence that belongs to places in the song, open to be edited.
 namespace hs
 {
     struct Chaos
     {
-        static constexpr int variants = 6, sources = 2, pageSteps = 32, maxPages = 16, maxSteps = pageSteps * maxPages;
+        static constexpr int variants = 8, sources = 2, pageSteps = 32, maxPages = 16, maxSteps = pageSteps * maxPages;
 
         std::array<std::array<float, sources>, variants> values {};   // -1..1: either side of the knob
-        std::array<juce::uint8, maxSteps> steps {};                   // which variant, 0..5
+        std::array<juce::uint8, maxSteps> steps {};                   // which variant, 0..7
         int pages = 4, rate = 2;
 
         struct Rate { const char* name; double beats; };   // quarter notes

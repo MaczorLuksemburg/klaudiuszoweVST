@@ -4,7 +4,7 @@ namespace hs::ui
 {
     namespace
     {
-        constexpr int leftWidth = 330, topHeight = 30;
+        constexpr int leftWidth = 420, topHeight = 30;
         juce::Random& chance() { return juce::Random::getSystemRandom(); }
     }
 
@@ -33,7 +33,7 @@ namespace hs::ui
         followSong.setTooltip ("Turns the page while the song plays");
         newSteps.setTooltip ("A new sequence, on all pages");
         newSteps.onClick = [this] { ui.processor.editSequence ([] (Chaos& c) { c.newSteps (chance()); }); };
-        newValues.setTooltip ("New values for all six variants, spread evenly");
+        newValues.setTooltip ("New values for all eight variants, spread evenly");
         newValues.onClick = [this] { ui.processor.edit ([] (Patch& p) { p.chaos.newValues (chance()); }); };
         close.setTooltip ("Close (Esc)");
         close.onClick = [this] { ui.openChaos (false); };
@@ -173,7 +173,7 @@ namespace hs::ui
         g.fillRect ((float) leftWidth - 1.0f, 8.0f, 1.0f, (float) height - 16.0f);
         g.setFont (klaud::font (14.5f, true));
         g.setColour (colours::mod);
-        g.drawText ("Six variants", 12, 5, 150, 22, juce::Justification::centredLeft, false);
+        g.drawText ("Eight variants", 12, 5, 150, 22, juce::Justification::centredLeft, false);
         g.drawText ("Sequence", leftWidth + 10, 5, 90, 22, juce::Justification::centredLeft, false);
 
         const auto& c = patch->chaos;

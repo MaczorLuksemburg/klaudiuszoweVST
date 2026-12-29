@@ -5,6 +5,9 @@
 #include "../Source/EffectMenu.h"
 #include "../Source/PluginProcessor.h"
 
+#if JUCE_LINUX
+ #include <malloc.h>
+#endif
 #include <set>
 #include <iostream>
 #include <thread>
@@ -96,6 +99,7 @@ namespace
         auto p = std::make_unique<HitStackProcessor>();
         p->engine.setBackgroundRendering (background);
         p->engine.setRepeatsNeeded (1);
+        p->engine.setTrimming (false);
         p->engine.setLoadLimit (0.0f);   // tests run at any speed
         p->prepareToPlay (sr, 512);
         return p;
@@ -166,6 +170,23 @@ namespace
         p.addEffect (-1, 99, ModuleType::distortion).params[distP::mix].value = 30.0f;
         p.addEffect (-1, 99, ModuleType::control).params[ctrlP::pan].env.points = { { 0.0f, -0.2f }, { 200.0f, 0.2f } };
         p.layers[1].volume = -3.0f;
+
+        // FM and AM: from the other layer, from a muted one with an effect of its own, from the sum itself, and in a circle.
+        auto& quiet = p.addLayer (sine (170.0, 9600));
+        quiet.mute = true;
+        quiet.source.params[sampleP::pitch].mod[sourceVelocity] = 0.1f;
+        p.addEffect (2, 99, ModuleType::filter).params[filtP::cutoff].env.points = { { 0.0f, 0.2f }, { 90.0f, -0.2f } };
+        auto& back = p.addEffect (2, 99, ModuleType::am);
+        back.listensTo = p.layers[0].source.id;
+        back.params[amP::carrier].value = 70.0f;
+        auto& fm = p.addEffect (0, 1, ModuleType::fm);
+        fm.listensTo = p.layers[2].source.id;
+        fm.params[fmP::depth].env.points = { { 0.0f, 0.1f }, { 120.0f, -0.1f } };
+        auto& am = p.addEffect (1, 1, ModuleType::am);
+        am.listensTo = p.layers[0].source.id;
+        am.choices[modP::uses] = 2;
+        am.params[amP::level].mod[sourceMacro1] = 0.2f;
+        p.addEffect (-1, 0, ModuleType::fm).params[fmP::depth].value = 0.05f;
     }
 
     //==============================================================================
@@ -205,6 +226,17 @@ namespace
             play (*p, 200000, {});
             const auto stored = play (*p, 96000, notes);
             expect (difference (live, stored) == 0.0f, "stored playback is identical to live, to the bit");
+            {
+                auto t = make (true);
+                t->engine.setTrimming (true);
+                t->edit (fillRichPatch);
+                play (*t, 96000, notes);
+                t->engine.waitUntilIdle (20000);
+                play (*t, 200000, {});
+                const float d = difference (live, play (*t, 96000, notes));
+                expect (d < 3.1e-5f && t->engine.stats().bytes < p->engine.stats().bytes, "without the silence at the end it takes less memory ("
+                        + juce::String ((double) p->engine.stats().bytes / 1.0e6, 2) + " -> " + juce::String ((double) t->engine.stats().bytes / 1.0e6, 2) + " MB) and only what is under -100 dB is missing");
+            }
 
             // Switching from live to stored in the middle of a sounding hit.
             auto q = make (false);
@@ -712,10 +744,10 @@ namespace
             const auto c = Chaos::random (r);
             for (size_t s = 0; s < Chaos::sources; ++s)
             {
-                std::set<int> sixths;
+                std::set<int> parts;
                 for (auto& v : c.values)
-                    sixths.insert ((int) ((v[s] + 1.0f) * 3.0f));
-                spread = spread && sixths.size() == Chaos::variants;
+                    parts.insert ((int) ((v[s] + 1.0f) * 0.5f * (float) Chaos::variants));
+                spread = spread && parts.size() == Chaos::variants;
             }
             std::array<int, Chaos::variants> count {};
             for (int k = 0; k < Chaos::maxSteps; ++k)
@@ -724,9 +756,9 @@ namespace
                 ++count[c.steps[(size_t) k]];
             }
             for (int n : count)
-                even = even && n > 60 && n < 112;
+                even = even && n > 40 && n < 88;
         }
-        expect (spread, "six values, one from each sixth of the range");
+        expect (spread, "eight values, one from each eighth of the range");
         expect (fresh && even, "a sequence never repeats a variant right away and uses all of them");
 
         // The player on its own.
@@ -796,13 +828,13 @@ namespace
         }
         play (*stored, 480, { { 0, 60, 100 } });
         stored->engine.waitUntilIdle (20000);
-        expect (stored->engine.stats().stored == Chaos::variants, "one hit is enough to have all six rendered (" + juce::String (stored->engine.stats().stored) + ")");
+        expect (stored->engine.stats().stored == Chaos::variants, "one hit is enough to have all eight rendered (" + juce::String (stored->engine.stats().stored) + ")");
         play (*stored, 48000, {});
         exported->setNonRealtime (true);
         const auto x = playSong (*live, a, 8.0, 160000, beat, 441), y = playSong (*stored, b, 8.0, 160000, beat, 512), z = playSong (*exported, e, 8.0, 160000, beat, 1000);
         const float rounding = 1.0e-6f;   // overlapping hits are added up in another order
         expect (difference (x, y) < rounding && difference (x, z) < rounding, "live = stored = exported");
-        std::set<int> sounds;   // how different the six are
+        std::set<int> sounds;   // how different the eight are
         for (int i = 0; i < 24; ++i)
             sounds.insert ((int) (1.0e6f * std::abs (x.getSample (0, i * 6000 + 700))));
         expect (sounds.size() >= 6, "and the hits do differ");
@@ -908,6 +940,49 @@ namespace
     }
 
     // While a knob is turned: shortcuts save the CPU, the sound and the picture stay what they were.
+    // Many instances share one limit for their renders.
+    void testMemory()
+    {
+        std::cout << "Memory" << std::endl;
+        std::vector<std::unique_ptr<HitStackProcessor>> many;
+        for (int i = 0; i < 4; ++i)
+        {
+            many.push_back (make (true));
+            many.back()->engine.setTrimming (true);
+            many.back()->edit (fillRichPatch);
+        }
+        auto& e = many[0]->engine;
+        const std::vector<Note> note { { 0, 60, 100 } };
+        play (*many[0], 4800, note);
+        for (auto& p : many)
+            p->engine.waitUntilIdle (20000);
+        const auto one = e.memoryOfAll();
+        e.setMemoryLimit (one * 5 / 2);   // room for two
+        for (auto& p : many)
+        {
+            play (*p, 200000, note);
+            for (auto& q : many)
+                q->engine.waitUntilIdle (20000);
+            juce::Thread::sleep (20);
+        }
+        int kept = 0;
+        for (auto& p : many)
+            kept += p->engine.stats().stored;
+        expect (one > 0 && e.memoryOfAll() <= one * 5 / 2 && kept == 2 && many[3]->engine.stats().stored == 1 && many[0]->engine.stats().stored == 0,
+                "all instances stay under one limit, what hasn't been played for longest goes first (" + juce::String (kept) + " of 4 kept)");
+        const auto again = play (*many[0], 96000, note);
+        auto live = make (false);
+        live->edit (fillRichPatch);
+        expect (difference (again, play (*live, 96000, note)) < 3.1e-5f, "a sound that had to go plays as before");
+
+        const auto file = kick()->fileBytes;
+        const auto a = SampleData::fromMemory (file, "kick", "x"), b = SampleData::fromMemory (file, "kick", "x"), c = SampleData::fromMemory (file, "other", "y");
+        expect (a != nullptr && a == b && a != c, "the same file is only in memory once");
+        many.clear();
+        expect (live->engine.memoryOfAll() == 0, "closed instances leave nothing behind");
+        live->engine.setMemoryLimit ((size_t) 512 * 1024 * 1024);
+    }
+
     void testTurning()
     {
         std::cout << "Turning a knob" << std::endl;
@@ -1169,6 +1244,136 @@ namespace
             for (int i = 0; i < b.getNumSamples(); ++i)
                 e += (double) b.getSample (ch, i) * b.getSample (ch, i);
         return e;
+    }
+
+    void testListening()
+    {
+        std::cout << "FM, AM" << std::endl;
+        const auto run = [] (const std::function<void (Patch&)>& fill, std::vector<Note> notes = { { 0, 60, 127 } }, int length = 48000)
+        {
+            auto p = make();
+            p->edit (fill);
+            return play (*p, length, notes);
+        };
+        // 1 kHz, moved by a muted layer of 100 Hz (or whatever comes).
+        const auto two = [] (ModuleType type, SamplePtr mover, std::function<void (Module&)> set)
+        {
+            return [=] (Patch& p)
+            {
+                p.addLayer (sine (1000.0));
+                p.addLayer (mover).mute = true;
+                auto& m = p.addEffect (0, 0, type);
+                m.listensTo = p.layers[1].source.id;
+                set (m);
+            };
+        };
+        const auto fm = run (two (ModuleType::fm, sine (100.0), [] (Module& m) { m.params[fmP::depth].value = 0.4f; }));
+        // 0.2 ms either way at 1 kHz: an index of 1.2566, so the Bessel functions J0..J3 say how loud each partial is.
+        const double theory[] { 0.642512, 0.512191, 0.172665, 0.037419 };
+        double worst = 0.0;
+        for (int k = 0; k < 4; ++k)
+            for (double side : { -1.0, 1.0 })
+                worst = std::max (worst, std::abs (toneDb (fm, 1000.0 + side * k * 100.0, 4800, 9600) - juce::Decibels::gainToDecibels (0.5 * theory[k])));
+        expect (worst < 0.1, "FM gives the partials it has to (off by " + juce::String (worst, 3) + " dB)");
+
+        const auto am = run (two (ModuleType::am, sine (300.0), [] (Module& m) { m.params[amP::level].value = 0.0f; }));
+        expect (std::abs (toneDb (am, 700.0, 4800, 9600) + 18.06) < 0.05 && std::abs (toneDb (am, 1300.0, 4800, 9600) + 18.06) < 0.05 && toneDb (am, 1000.0, 4800, 9600) < -90.0,
+                "AM without carrier leaves only the sum and the difference");
+        const auto carrier = run (two (ModuleType::am, sine (300.0), [] (Module& m) { m.params[amP::level].value = 0.0f; m.params[amP::carrier].value = 100.0f; }));
+        expect (std::abs (toneDb (carrier, 1000.0, 4800, 9600) + 12.04) < 0.05 && std::abs (toneDb (carrier, 700.0, 4800, 9600) + 24.08) < 0.05, "Carrier brings the original back in");
+        const auto self = run ([] (Patch& p)
+        {
+            p.addLayer (sine (1000.0));
+            p.addEffect (0, 0, ModuleType::am).params[amP::level].value = 0.0f;
+        });
+        expect (std::abs (toneDb (self, 2000.0, 4800, 9600) + 18.06) < 0.05 && toneDb (self, 1000.0, 4800, 9600) < -90.0, "Self: a sound times itself is an octave up");
+
+        // Everything in place: a gate that is open from 100 to 150 ms, whatever the delays and latencies in between.
+        const auto gate = [&] (int uses)
+        {
+            return run ([=] (Patch& p)
+            {
+                p.addLayer (makeSample (24000, [] (int, int) { return 0.5f; })).source.params[sampleP::delay].value = 20.0f;
+                auto& g = p.addLayer (makeSample (4800, [] (int, int i) { return i < 2400 ? 1.0f : 0.0f; }));
+                g.mute = true;
+                g.source.params[sampleP::delay].value = 100.0f;
+                p.addEffect (1, 0, ModuleType::compressor).choices[compP::lookahead] = 2;
+                p.layers[1].effects[0].params[compP::ratio].value = 1.0f;
+                p.addEffect (0, 0, ModuleType::distortion).params[distP::mix].value = 0.0f;
+                auto& m = p.addEffect (0, 1, ModuleType::am);
+                m.listensTo = p.layers[1].source.id;
+                m.params[amP::level].value = 0.0f;
+                m.choices[modP::uses] = uses;
+            });
+        };
+        const auto open = gate (0), shut = gate (2);
+        const auto at = [] (const Buffer& b, int i) { return std::abs (b.getSample (0, i)); };
+        expect (at (open, 4780) < 0.01f && at (open, 4820) > 0.49f && at (open, 7180) > 0.49f && at (open, 7220) < 0.01f && at (shut, 4780) > 0.49f && at (shut, 4820) < 0.01f && at (shut, 5000) < 0.01f,
+                "the other layer is heard at its own time, start delay included; Inverse turns it round");
+
+        const auto far = run (two (ModuleType::fm, nullptr, [] (Module& m) { m.listensTo = 4711; m.params[fmP::depth].value = 5.0f; }));
+        const auto plain = run ([] (Patch& p) { p.addLayer (sine (1000.0)); });
+        expect (difference (far, plain) < 1.0e-6f, "a layer that is gone changes nothing");
+        const auto still = run (two (ModuleType::fm, makeSample (24000, [] (int, int) { return 0.0f; }), [] (Module& m) { m.params[fmP::depth].value = 5.0f; }));
+        expect (difference (still, plain, 200) < 1.0e-2f && std::abs (toneDb (still, 1000.0, 4800, 9600) + 6.02) < 0.001, "nor does a silent one");
+
+        // Live = stored, with a key that is let go and velocity on the muted layer only.
+        const auto keyed = [] (Patch& p)
+        {
+            p.addLayer (sine (200.0, 48000));
+            auto& mover = p.addLayer (sine (330.0, 48000));
+            mover.mute = true;
+            mover.source.choices[sampleP::amp] = 1;
+            mover.source.params[sampleP::pitch].mod[sourceVelocity] = 0.2f;
+            auto& m = p.addEffect (0, 0, ModuleType::fm);
+            m.listensTo = p.layers[1].source.id;
+            m.params[fmP::depth].value = 2.0f;
+        };
+        const std::vector<Note> notes { { 0, 60, 100 }, { 9600, 60, 0, false }, { 60000, 60, 40 }, { 80000, 60, 0, false } };
+        const auto live = run (keyed, notes, 120000);
+        auto p = make (true);
+        p->edit (keyed);
+        play (*p, 120000, notes);
+        p->engine.waitUntilIdle (20000);
+        const int kept = p->engine.stats().stored;
+        expect (difference (live, play (*p, 120000, notes)) == 0.0f && kept >= 2, "what only a muted layer listens to makes different hits (" + juce::String (kept) + "), live = stored");
+
+        // The picture of a layer changes with the one it listens to.
+        const auto picture = [] (HitStackProcessor& h)
+        {
+            h.engine.requestPreview (h.getPatch(), 0, h.viewHit());
+            h.engine.waitUntilIdle (20000);
+            const auto v = h.engine.getPreview();
+            Buffer b (2, 9600);
+            for (int ch = 0; ch < 2; ++ch)
+                for (int i = 0; i < 9600; ++i)
+                    b.setSample (ch, i, (ch == 0 ? v->left : v->right)[(size_t) i]);
+            return b;
+        };
+        const auto before = picture (*p);
+        p->edit ([] (Patch& q) { q.addEffect (0, 1, ModuleType::control); });
+        picture (*p);
+        p->edit ([] (Patch& q) { q.layers[0].effects[1].params[ctrlP::pan].value = 10.0f; });
+        picture (*p);
+        p->edit ([] (Patch& q) { q.layers[0].effects[1].params[ctrlP::pan].value = 0.0f; q.layers[1].source.params[sampleP::pitch].value = 12.0f; });
+        const auto after = picture (*p);
+        auto fresh = make (true);
+        fresh->edit ([&] (Patch& q) { q = *p->getPatch(); });
+        expect (difference (before, after) > 0.05f && difference (after, picture (*fresh)) < 1.0e-6f, "a layer's picture follows the layer it listens to");
+
+        const auto back = Patch::fromTree (p->getPatch()->toTree());
+        expect (back.layers[0].effects[0] == p->getPatch()->layers[0].effects[0] && back.layers[0].effects[0].listensTo == back.layers[1].source.id, "projects keep the source");
+
+        // Everyone listens to everyone: it has to end somewhere.
+        Patch crowd;
+        for (int i = 0; i < maxLayers; ++i)
+            crowd.addLayer (kick());
+        for (int i = 0; i < maxLayers; ++i)
+            for (int k = 0; k < maxLayers; ++k)
+                crowd.addEffect (i, 0, k % 2 == 0 ? ModuleType::fm : ModuleType::am).listensTo = crowd.layers[(size_t) k].source.id;
+        const auto t0 = juce::Time::getMillisecondCounterHiRes();
+        const auto all = run ([&] (Patch& q) { q = crowd; }, { { 0, 60, 100 } }, 4800);
+        expect (sane (all, 100.0f), "eight layers that all listen to each other still play (" + juce::String (juce::Time::getMillisecondCounterHiRes() - t0, 0) + " ms)");
     }
 
     void testCreative()
@@ -1579,7 +1784,7 @@ namespace
                     && oldEffects[1].params[ctrlP::volume].env.range == 0.5f, "projects of the first prototype still open");
 
         q->setStateInformation ("garbage", 7);
-        expect (q->getPatch()->layers.size() == 2, "broken state is ignored");
+        expect (q->getPatch()->layers.size() == 3, "broken state is ignored");
 
         const int steps = 5;
         const auto before = p->getPatch();
@@ -1598,7 +1803,8 @@ namespace
         auto& list = patch.effectsOf (layer);
         const int action = r.nextInt (6);
         if (action == 0 && list.size() < 4)
-            patch.addEffect (layer, r.nextInt (4), (ModuleType) (2 + r.nextInt (9)));
+            patch.addEffect (layer, r.nextInt (4), (ModuleType) (2 + r.nextInt ((int) ModuleType::numTypes - 2)))
+                 .listensTo = r.nextInt (3) == 0 ? 0 : patch.layers[(size_t) r.nextInt ((int) patch.layers.size())].source.id;
         else if (action == 1 && ! list.empty())
             list.erase (list.begin() + r.nextInt ((int) list.size()));
         else
@@ -1989,7 +2195,7 @@ namespace
             settle();
         }
 
-        // Chaos: a click on its tile opens the six variants and the sequence.
+        // Chaos: a click on its tile opens the eight variants and the sequence.
         {
             using hs::ui::ChaosPanel;
             auto& panel = view.chaosPanel();
@@ -2065,7 +2271,7 @@ namespace
             bool there = files.size() == Chaos::variants;
             for (auto& f : files)
                 there = there && f.existsAsFile();
-            expect (there && files[0].getFileName().endsWith (" v1.wav"), "all six as WAVs at once (" + (files.isEmpty() ? juce::String() : files[0].getFileName()) + " ...)");
+            expect (there && files[0].getFileName().endsWith (" v1.wav"), "all eight as WAVs at once (" + (files.isEmpty() ? juce::String() : files[0].getFileName()) + " ...)");
             for (auto& f : files)
                 f.deleteFile();
             view.state().openChaos (false);
@@ -2230,9 +2436,38 @@ namespace
         settle();
         saveSnapshot (*editor, folder.getChildFile ("hitstack-sum.png"));
 
-        // Blocks: move the first effect behind the second, remove, undo.
+        // FM: the menu under its title says whose sound it listens to.
         view.state().selectLayer (0);
         settle();
+        {
+            const auto fm = std::find_if (layer().effects.begin(), layer().effects.end(), [] (auto& m) { return m.type == ModuleType::fm; })->id;
+            const auto menuOf = [&]
+            {
+                for (auto* c : view.chainView().block (fm)->getChildren())
+                    if (auto* box = dynamic_cast<juce::ComboBox*> (c))
+                        return box;
+                return (juce::ComboBox*) nullptr;
+            };
+            const auto source = [&] { return p->getPatch()->find (fm)->listensTo; };
+            const auto wired = source();
+            expect (menuOf()->getNumItems() == 3 && menuOf()->getText().startsWith ("3 "), "FM offers Self and the other layers (" + menuOf()->getText() + ")");
+            menuOf()->setSelectedId (1, juce::sendNotificationSync);
+            settle();
+            const bool self = source() == 0;
+            menuOf()->setSelectedId (2, juce::sendNotificationSync);
+            settle();
+            expect (self && source() == p->getPatch()->layers[1].source.id, "its menu sets the source");
+            p->edit ([] (Patch& patch) { patch.layers.erase (patch.layers.begin() + 1); });
+            settle();
+            expect (menuOf()->getNumItems() == 2 && menuOf()->getText() == "(layer is gone)", "a source that is gone is named as such");
+            p->undo();
+            p->undo();
+            p->undo();
+            settle();
+            expect (source() == wired, "undo brings it back");
+        }
+
+        // Blocks: move the first effect behind the second, remove, undo.
         const auto first = layer().effects[0].id, second = layer().effects[1].id;
         auto* block = view.chainView().block (first);
         auto* other = view.chainView().block (second);
@@ -2443,18 +2678,139 @@ namespace
         }
     }
 
+    // What instances cost in memory: malloc'd bytes, not what the system happens to keep around.
+   #if JUCE_LINUX
+    double megabytes() { const auto m = mallinfo2(); return (double) (m.uordblks + m.hblkhd) / 1048576.0; }
+   #else
+    double megabytes() { return 0.0; }
+   #endif
+
+    void benchmarkMemory()
+    {
+        std::cout << "Memory per instance, MB" << std::endl;
+        make (true);   // tables and the like, once per process
+        const auto measure = [] (const char* what, const std::function<void (Patch&)>& fill, int notes)
+        {
+            const double before = megabytes();
+            std::vector<std::unique_ptr<HitStackProcessor>> many;
+            for (int i = 0; i < 4; ++i)
+            {
+                auto& p = *many.emplace_back (make (true));
+                p.engine.setTrimming (true);
+                p.edit (fill);
+            }
+            const double idle = (megabytes() - before) / 4.0;
+            for (auto& p : many)
+                for (int n = 0; n < notes; ++n)
+                    for (int twice = 0; twice < 2; ++twice)
+                        play (*p, 480, { { 0, 60 + n, 100 } });
+            for (auto& p : many)
+            {
+                play (*p, 480000, {});
+                p->engine.waitUntilIdle (120000);
+                juce::Thread::sleep (30);
+            }
+            const double full = (megabytes() - before) / 4.0;
+            std::cout << "  " << what << ": " << juce::String (idle, 1) << " with the patch loaded, " << juce::String (full, 1) << " with its hits rendered ("
+                      << many[0]->engine.stats().stored << " hits, " << juce::String ((double) many[0]->engine.stats().bytes / 1048576.0, 1) << " MB)" << std::endl;
+        };
+        // Twenty instances of different one-shots with eight variants each, two notes each.
+        {
+            const double before = megabytes();
+            std::vector<std::unique_ptr<HitStackProcessor>> many;
+            for (int i = 0; i < 20; ++i)
+            {
+                many.push_back (make (true));
+                many.back()->engine.setTrimming (true);
+                many.back()->edit ([&] (Patch& p) { fillHatPatch (p); p.layers[0].source.params[sampleP::length].value = 100.0f + (float) i; });
+                for (int n = 0; n < 4; ++n)
+                    play (*many.back(), 24000, { { 0, 60 + n % 2, 100 } });
+            }
+            for (auto& p : many)
+            {
+                play (*p, 480000, {});
+                p->engine.waitUntilIdle (120000);
+            }
+            std::cout << "  twenty instances, 2 notes x 8 variants each: " << juce::String (megabytes() - before, 1) << " MB together, renders "
+                      << juce::String ((double) many[0]->engine.memoryOfAll() / 1048576.0, 1) << " MB" << std::endl;
+        }
+        measure ("empty                   ", [] (Patch&) {}, 0);
+        measure ("hi-hat, chaos           ", fillHatPatch, 1);
+        measure ("hi-hat, chaos, 24 notes ", fillHatPatch, 24);
+        measure ("4 s, eight blocks       ", fillLongPatch, 1);
+        measure ("4 s, chaos              ", [] (Patch& p) { fillLongPatch (p); p.layers[0].effects[2].params[distP::drive].mod[sourceChaos1] = 0.1f; }, 1);
+    }
+
+    // The picture of a long sound from every sample, every second and every fourth one.
+    void benchmarkStrides()
+    {
+        for (int kind = 0; kind < 3; ++kind)
+        {
+            Patch patch;
+            fillLongPatch (patch);
+            if (kind == 1)
+                patch.layers[0].effects.clear();
+            if (kind == 2)
+            {
+                patch.layers[0].effects.clear();
+                auto& f = patch.addEffect (0, 0, ModuleType::filter);
+                f.choices[filtP::shape] = 2;
+                f.params[filtP::cutoff].value = 9000.0f;
+            }
+            PreviewJob job;
+            job.patch = std::make_shared<const Patch> (patch);
+            job.layer = 0;
+            job.input = HitKey {}.input (patch);
+            job.visibleMs = 4000.0;
+            PreviewMaker exact;
+            exact.begin (job, sr, false);
+            while (! exact.step (1000.0)) {}
+            const auto real = exact.picture();
+            for (int n : { 1, 2, 4 })
+            {
+                PreviewMaker m;
+                m.maxStride = n;
+                m.begin (job, sr, true);
+                while (! m.step (1000.0)) {}
+                m.begin (job, sr, true);
+                const auto t0 = juce::Time::getMillisecondCounterHiRes();
+                while (! m.step (1000.0)) {}
+                const double ms = juce::Time::getMillisecondCounterHiRes() - t0;
+                const auto p = m.picture();
+                double error = 0.0, whole = 0.0;
+                for (size_t c = 0; c < 1000; ++c)
+                {
+                    const size_t from = c * 192, to = from + 192;
+                    float a = 0.0f, b = 0.0f;
+                    for (size_t i = from; i < to; ++i)
+                    {
+                        a = std::max (a, i < real->left.size() ? std::abs (real->left[i]) : 0.0f);
+                        b = std::max (b, i < p->left.size() ? std::abs (p->left[i]) : 0.0f);
+                    }
+                    error += std::abs (a - b);
+                    whole += a;
+                }
+                std::cout << "  sound " << kind << ", one of " << m.stride() << ": " << juce::String (ms, 1) << " ms, columns off by " << juce::String (100.0 * error / whole, 1) << " %" << std::endl;
+            }
+        }
+    }
+
     void benchmarkPicture()
     {
+        benchmarkStrides();
         Patch patch;
         fillLongPatch (patch);
         const juce::ScopedNoDenormals none;
         std::vector<float> x (4096), y (4096);
         std::cout << "Four seconds of sound" << std::endl;
-        for (int only = -2; only < 8; ++only)
+        for (int only = -2; only < 9; ++only)
         {
             auto part = patch;
             for (int i = 0; i < 8; ++i)
-                part.layers[0].effects[(size_t) i].on = only == -1 || i == only;
+                part.layers[0].effects[(size_t) i].on = only == -1 || only == 8 || i == only;
+            if (only == 8)
+                for (auto& m : part.layers[0].effects)
+                    m.params[0].env = { { { 0.0f, 0.0f, 0.3f }, { 500.0f, 0.1f }, { 4000.0f, 0.0f } }, 1.0f, true };
             HitRenderer r (part, sr, 0);
             HitKey key;
             double ms = 1.0e9;
@@ -2476,12 +2832,13 @@ namespace
                     rough.render (x.data(), y.data(), 4096);
                 std::cout << "  draft " << juce::String (juce::Time::getMillisecondCounterHiRes() - t0, 1) << " ms,";
             }
-            std::cout << "  " << (only == -2 ? "sample alone" : only == -1 ? "everything" : part.layers[0].effects[(size_t) only].def().name) << ": " << juce::String (ms, 1) << " ms for " << juce::String (length / sr, 1) << " s" << std::endl;
+            std::cout << "  " << (only == -2 ? "sample alone" : only == -1 ? "everything" : only == 8 ? "everything, eight envelopes" : part.layers[0].effects[(size_t) only].def().name) << ": " << juce::String (ms, 1) << " ms for " << juce::String (length / sr, 1) << " s" << std::endl;
         }
     }
 
     void benchmarkTurning()
     {
+       #if ! JUCE_WINDOWS
         std::cout << "Hi-hat in sixteenths at 120 BPM while a knob is turned for 6 s (all in % of one core)" << std::endl;
         {
             Patch patch;
@@ -2609,6 +2966,7 @@ namespace
                       << percent (all - audioCpu - mine) << " + editing " << percent (mine) << "; " << juce::String ((p->engine.previewCount() - pictures0) / seconds, 0) << " pictures/s, whole sound " << juce::String ((p->engine.previewPasses() - passes0) / seconds, 1) << " times/s" << std::endl;
         }
         }
+       #endif
     }
 
     void benchmark()
@@ -2704,6 +3062,11 @@ int main (int argc, char* argv[])
         return failures == 0 ? 0 : 1;
     }
 
+    if (args.contains ("--bench-memory"))
+    {
+        benchmarkMemory();
+        return 0;
+    }
     if (args.contains ("--bench-picture"))
     {
         benchmarkPicture();
@@ -2750,9 +3113,11 @@ int main (int argc, char* argv[])
     testStretch();
     testAdsr();
     testChaos();
+    testMemory();
     testTurning();
     testEffects();
     testCreative();
+    testListening();
     testMovingMacros();
     testMidi();
     testState();

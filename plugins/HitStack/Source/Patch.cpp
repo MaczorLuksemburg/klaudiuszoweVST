@@ -1,4 +1,9 @@
 #include "Patch.h"
+#include "Dsp.h"
+
+#include <bit>
+#include <cstring>
+#include <mutex>
 #include "Stretch.h"
 
 #include <cmath>
@@ -36,6 +41,18 @@ namespace hs
             case Scale::linear: break;
         }
         return min + (max - min) * n;
+    }
+
+    void ParamDef::fromNorm (float* n, int count) const
+    {
+        const float low = min, span = max - min;
+        const auto all = [&] (auto map) { for (int i = 0; i < count; ++i) n[i] = map (std::max (0.0f, std::min (1.0f, n[i]))); };
+        if (scale == Scale::log)
+            all ([low, octaves = std::log2 (max / min)] (float x) { return low * dsp::quickExp2 (x * octaves); });
+        else if (scale == Scale::cubic)
+            all ([low, span] (float x) { return low + span * x * x * x; });
+        else
+            all ([low, span] (float x) { return low + span * x; });
     }
 
     juce::String ParamDef::text (float v) const
@@ -231,7 +248,25 @@ namespace hs
                 { "mix",     "Mix",        0.0f, 100.0f,  100.0f, S::linear, U::percent,   true,  "Dry / eroded" } },
               { { "mode", "Mode", { "Noise", "Wide noise", "Sine", "Add noise", "Add wide" }, 0 } },
               erodeP::mode, { erodeP::amount, erodeP::freq },
-              { { false, erodeP::width }, { false, erodeP::follow }, { false, erodeP::take }, { false, erodeP::mix } } }
+              { { false, erodeP::width }, { false, erodeP::follow }, { false, erodeP::take }, { false, erodeP::mix } } },
+            { "fm", "FM", "Another layer, or the sound itself, shakes this sound's place in time: bells, growl, metal. 4x oversampled",
+              { { "depth",   "Depth",      0.0f, 20.0f,   0.4f,   S::cubic,  U::ms,        true,  "How far the sound is moved either way at full level of the source. Low sounds need more" },
+                { "tone",    "Tone",      20.0f, 20000.0f, 20000.0f, S::log, U::hz,        true,  "Low-pass on the source: lower is smoother and less noisy (20 kHz = off)" },
+                { "mix",     "Mix",        0.0f, 100.0f,  100.0f, S::linear, U::percent,   true,  "Dry / modulated" },
+                { "spread",  "Spread",     0.0f, 100.0f,  0.0f,   S::linear, U::percent,   true,  "Moves left and right differently, at 100 % in opposite directions" } },
+              { { "taken", "Taken", { "After FX", "Sample" }, 0 },
+                { "uses",  "Uses", { "Wave", "Level", "Inverse" }, 0 } },
+              -1, { fmP::depth, fmP::tone },
+              { { false, fmP::mix }, { false, fmP::spread }, { true, modP::taken }, { true, modP::uses } } },
+            { "am", "AM", "Multiplies this sound by another layer, or by itself. With Uses on Level it is a gate that the other sound opens, with Inverse one that it closes. 4x oversampled",
+              { { "level",   "Level",    -24.0f, 36.0f,   6.0f,   S::linear, U::dB,        true,  "Level of the source" },
+                { "carrier", "Carrier",    0.0f, 100.0f,  0.0f,   S::linear, U::percent,   true,  "0 % is ring modulation; towards 100 % the original sound stays in (amplitude modulation)" },
+                { "tone",    "Tone",      20.0f, 20000.0f, 20000.0f, S::log, U::hz,        true,  "Low-pass on the source (20 kHz = off)" },
+                { "mix",     "Mix",        0.0f, 100.0f,  100.0f, S::linear, U::percent,   true,  "Dry / modulated" } },
+              { { "taken", "Taken", { "After FX", "Sample" }, 0 },
+                { "uses",  "Uses", { "Wave", "Level", "Inverse" }, 0 } },
+              -1, { amP::level, amP::carrier },
+              { { false, amP::tone }, { false, amP::mix }, { true, modP::taken }, { true, modP::uses } } }
         }};
         return defs[(size_t) type];
     }
@@ -328,8 +363,65 @@ namespace hs
         peaks.update (audio.getReadPointer (0), audio.getReadPointer (1), 0, (size_t) length());
     }
 
+    void SampleData::shareChannels()
+    {
+        const int size = length();
+        if (size == 0 || std::memcmp (audio.getReadPointer (0), audio.getReadPointer (1), (size_t) size * sizeof (float)) != 0)
+            return;
+        once.setSize (1, size);
+        once.copyFrom (0, 0, audio, 0, 0, size);
+        float* both[] { once.getWritePointer (0), once.getWritePointer (0) };
+        audio.setDataToReferTo (both, 2, size);
+    }
+
+    namespace
+    {
+        // Every sample that is loaded anywhere in this process, by its content.
+        struct LoadedSamples
+        {
+            struct Entry { juce::uint64 hash; size_t bytes; juce::String name, path; std::weak_ptr<const SampleData> sample; };
+            std::mutex lock;
+            std::vector<Entry> all;
+
+            static LoadedSamples& get()
+            {
+                static LoadedSamples samples;
+                return samples;
+            }
+
+            static juce::uint64 hashOf (const juce::MemoryBlock& data)
+            {
+                const auto* p = static_cast<const char*> (data.getData());
+                juce::uint64 a = 0x9e3779b97f4a7c15ull, b = 0xc2b2ae3d27d4eb4full;
+                size_t i = 0;
+                for (; i + 16 <= data.getSize(); i += 16)
+                {
+                    juce::uint64 w[2];
+                    std::memcpy (w, p + i, 16);
+                    a = std::rotl ((a ^ w[0]) * 0xff51afd7ed558ccdull, 29);
+                    b = std::rotl ((b ^ w[1]) * 0xc4ceb9fe1a85ec53ull, 31);
+                }
+                for (; i < data.getSize(); ++i)
+                    a = (a ^ (juce::uint8) p[i]) * 0x100000001b3ull;
+                a ^= std::rotl (b, 17) + data.getSize();
+                return (a ^ (a >> 32)) * 0x9fb21c651e98df25ull;
+            }
+        };
+    }
+
     SamplePtr SampleData::fromMemory (const juce::MemoryBlock& bytes, const juce::String& name, const juce::String& path)
     {
+        auto& loaded = LoadedSamples::get();
+        const auto hash = LoadedSamples::hashOf (bytes);
+        {
+            const std::lock_guard hold (loaded.lock);
+            std::erase_if (loaded.all, [] (auto& e) { return e.sample.expired(); });
+            for (auto& e : loaded.all)
+                if (e.hash == hash && e.bytes == bytes.getSize() && e.name == name && e.path == path)
+                    if (auto there = e.sample.lock())
+                        return there;
+        }
+
         std::unique_ptr<juce::AudioFormatReader> reader (
             formats().createReaderFor (std::make_unique<juce::MemoryInputStream> (bytes, false)));
         if (reader == nullptr || reader->lengthInSamples <= 0 || reader->sampleRate <= 0.0 || reader->numChannels == 0)
@@ -343,6 +435,7 @@ namespace hs
             return nullptr;
         if (reader->numChannels == 1)
             data->audio.copyFrom (1, 0, data->audio, 0, 0, length);
+        data->shareChannels();
 
         data->sampleRate = reader->sampleRate;
         data->name = name;
@@ -350,6 +443,8 @@ namespace hs
         if (bytes.getSize() <= maxEmbeddedBytes)
             data->fileBytes = bytes;
         data->analyse();
+        const std::lock_guard hold (loaded.lock);
+        loaded.all.push_back ({ hash, bytes.getSize(), name, path, data });
         return data;
     }
 
@@ -421,6 +516,14 @@ namespace hs
     Module* Patch::find (juce::uint32 moduleId)
     {
         return const_cast<Module*> (std::as_const (*this).find (moduleId));
+    }
+
+    const Layer* Patch::layerOf (juce::uint32 sourceId) const
+    {
+        for (auto& l : layers)
+            if (l.source.id == sourceId && l.sample != nullptr)
+                return &l;
+        return nullptr;
     }
 
     bool Patch::audible (int index) const
@@ -502,6 +605,8 @@ namespace hs
             t.appendChild (pt, nullptr);
         }
 
+        if (m.listensTo != 0)
+            t.setProperty ("listens", (juce::int64) m.listensTo, nullptr);
         for (auto& q : m.shape)
         {
             juce::ValueTree s ("SHAPE");
@@ -532,6 +637,8 @@ namespace hs
         out = Module::create ((ModuleType) index, id);
         nextId = juce::jmax (nextId, id + 1);
         out.on = t.getProperty ("on", true);
+        if (out.canListen())
+            out.listensTo = (juce::uint32) (juce::int64) t["listens"];
         const auto& d = out.def();
         for (size_t i = 0; i < d.choices.size(); ++i)
             out.choices[i] = juce::jlimit (0, d.choices[i].options.size() - 1,
