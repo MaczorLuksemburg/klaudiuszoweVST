@@ -95,7 +95,7 @@ namespace hs::ui
         void setSample (int p, float value, const char* gesture);
         float sampleValue (int p) const;
 
-        void drawWave (juce::Graphics&, const float* left, const float* right, int length, double samplesPerMs, double startMs, juce::Colour, bool reversed);
+        void drawWave (juce::Graphics&, const float* left, const float* right, const Peaks&, int length, double samplesPerMs, double startMs, juce::Colour, bool reversed);
         void drawStrip (juce::Graphics&);
         void drawFades (juce::Graphics&);
         void drawAdsr (juce::Graphics&);

@@ -305,6 +305,29 @@ namespace hs
         return manager;
     }
 
+    void Peaks::update (const float* left, const float* right, size_t from, size_t to)
+    {
+        if (low.size() * size < to)
+            resize (to);
+        for (size_t bin = from / size; bin * size < to; ++bin)
+        {
+            float a = left[bin * size], b = a;
+            for (size_t i = bin * size; i < std::min (to, (bin + 1) * size); ++i)
+            {
+                a = std::min (a, std::min (left[i], right[i]));
+                b = std::max (b, std::max (left[i], right[i]));
+            }
+            low[bin] = a;
+            high[bin] = b;
+        }
+    }
+
+    void SampleData::analyse()
+    {
+        onsets = findOnsets (audio.getReadPointer (0), audio.getReadPointer (1), length(), sampleRate);
+        peaks.update (audio.getReadPointer (0), audio.getReadPointer (1), 0, (size_t) length());
+    }
+
     SamplePtr SampleData::fromMemory (const juce::MemoryBlock& bytes, const juce::String& name, const juce::String& path)
     {
         std::unique_ptr<juce::AudioFormatReader> reader (
@@ -326,7 +349,7 @@ namespace hs
         data->path = path;
         if (bytes.getSize() <= maxEmbeddedBytes)
             data->fileBytes = bytes;
-        data->onsets = findOnsets (data->audio.getReadPointer (0), data->audio.getReadPointer (1), data->length(), data->sampleRate);
+        data->analyse();
         return data;
     }
 

@@ -163,6 +163,15 @@ namespace hs
         bool operator== (const Module&) const = default;
     };
 
+    // Lowest and highest value of every 32 samples (both channels), so long sounds are drawn without reading all of them.
+    struct Peaks
+    {
+        static constexpr int size = 32;
+        std::vector<float> low, high;
+        void update (const float* left, const float* right, size_t from, size_t to);   // `to` = where the sound ends so far
+        void resize (size_t samples) { low.resize ((samples + size - 1) / size, 0.0f); high.resize (low.size(), 0.0f); }
+    };
+
     // A decoded file, shared between patches.
     struct SampleData
     {
@@ -172,6 +181,8 @@ namespace hs
         juce::MemoryBlock fileBytes;          // the original file, saved inside the project when it is small enough
         int length() const { return audio.getNumSamples(); }
         std::vector<int> onsets;              // where sounds start in it, for stretching
+        Peaks peaks;
+        void analyse();                       // both of these
 
         static constexpr double maxSeconds = 60.0;
         static constexpr size_t maxEmbeddedBytes = 12 * 1024 * 1024;

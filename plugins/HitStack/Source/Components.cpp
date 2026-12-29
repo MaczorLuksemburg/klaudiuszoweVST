@@ -118,6 +118,8 @@ namespace hs::ui
         if (preview == nullptr)
             return;
         size_t end = preview->left.size();
+        for (size_t bin = preview->peaks.low.size(); bin > 0 && preview->peaks.low[bin - 1] > -0.001f && preview->peaks.high[bin - 1] < 0.001f; --bin)
+            end = std::min (end, (bin - 1) * Peaks::size);
         while (end > 0 && std::abs (preview->left[end - 1]) < 0.001f && std::abs (preview->right[end - 1]) < 0.001f)
             --end;
         audibleMs = (double) end * 1000.0 / preview->sampleRate;

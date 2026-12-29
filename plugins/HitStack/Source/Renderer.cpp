@@ -188,6 +188,8 @@ namespace hs
         public:
             Distortion (const Module& m, double rate) : Effect (m, rate)
             {
+                for (auto& r : rough)
+                    r.prepare (dsp::Oversampler::latency);
                 for (auto& d : dry)
                     d.prepare (dsp::Oversampler::latency);
                 curve.resize (1025);
@@ -217,6 +219,7 @@ namespace hs
                 for (int ch = 0; ch < 2; ++ch)
                 {
                     os[ch].reset();
+                    rough[ch].reset();
                     dry[ch].reset();
                     low[ch].reset();
                     keep[ch].reset();
@@ -252,8 +255,8 @@ namespace hs
                     {
                         const float x = channels[ch][i];
                         const float clean = split ? low[ch].process (x, lowCoefs) : 0.0f;
-                        float y = os[ch].process ((x - clean) * g, [&] (float v)
-                                                  { return dsp::waveshape (mode, v + b, curve.data()) - zero; });
+                        const auto shape = [&] (float v) { return dsp::waveshape (mode, v + b, curve.data()) - zero; };
+                        float y = draft ? rough[ch].process ((x - clean) * g, shape) : os[ch].process ((x - clean) * g, shape);
                         if (toned)
                             y = toneFilter[ch].process (y, toneCoefs);
                         y = y * o + keep[ch].process (clean);
@@ -266,6 +269,7 @@ namespace hs
         private:
             struct Keep : dsp::FixedDelay { Keep() { prepare (dsp::Oversampler::latency); } };
             dsp::Oversampler os[2];
+            dsp::Undersampler rough[2];
             dsp::FixedDelay dry[2];
             Keep keep[2];
             dsp::Svf low[2], toneFilter[2];
@@ -685,6 +689,8 @@ namespace hs
         public:
             RingMod (const Module& m, double rate) : Effect (m, rate)
             {
+                for (auto& r : rough)
+                    r.prepare (dsp::Oversampler::latency);
                 for (auto& d : dry)
                     d.prepare (dsp::Oversampler::latency);
             }
@@ -696,6 +702,7 @@ namespace hs
                 for (int ch = 0; ch < 2; ++ch)
                 {
                     os[ch].reset();
+                    rough[ch].reset();
                     dry[ch].reset();
                 }
                 started = false;
@@ -725,13 +732,15 @@ namespace hs
                         if (! started)
                             p = phaseAt (players[phase].value() / 360.0, hz, time - half, sampleRate);
                         const float x = channels[ch][i];
-                        const float y = os[ch].process (x, [&] (float v)
+                        const double advance = draft ? step * dsp::Oversampler::factor : step;
+                        const auto multiply = [&] (float v)
                         {
                             const auto t = (float) (p - std::floor (p));
-                            p += step;
+                            p += advance;
                             const float c = oscillator (wave, t, (float) step);
                             return v * (c + am * (0.5f - 0.5f * c));
-                        });
+                        };
+                        const float y = draft ? rough[ch].process (x, multiply) : os[ch].process (x, multiply);
                         const float d = dry[ch].process (x);
                         channels[ch][i] = d + (y - d) * wet;
                     }
@@ -757,6 +766,7 @@ namespace hs
             }
 
             dsp::Oversampler os[2];
+            dsp::Undersampler rough[2];
             dsp::FixedDelay dry[2];
             double phases[2] {};
             float follow = 1.0f;
@@ -905,7 +915,7 @@ namespace hs
                 centre = reach + dsp::SincTable::halfWidth + 1;
                 size = juce::nextPowerOfTwo (2 * centre + 4);
                 for (auto& l : line)
-                    l.assign ((size_t) size, 0.0f);
+                    l.assign ((size_t) (2 * size), 0.0f);   // written twice, so any stretch of it can be read in one go
                 dsp::SincTable::touch();
             }
 
@@ -967,8 +977,8 @@ namespace hs
                     }
 
                     const int mask = size - 1;
-                    line[0][(size_t) write] = left[i];
-                    line[1][(size_t) write] = right[i];
+                    line[0][(size_t) write] = line[0][(size_t) (write + size)] = left[i];
+                    line[1][(size_t) write] = line[1][(size_t) (write + size)] = right[i];
                     const int middle = write - centre;
                     const float now = std::max (std::abs (line[0][(size_t) (middle & mask)]), std::abs (line[1][(size_t) (middle & mask)]));
                     follower = now > follower ? now : follower + (now - follower) * release;
@@ -988,9 +998,13 @@ namespace hs
                         {
                             const float whole = std::floor (shift), fraction = shift - whole;
                             const int at = middle + (int) whole;
-                            y = 0.0f;
-                            for (int k = 1 - dsp::SincTable::halfWidth; k <= dsp::SincTable::halfWidth; ++k)
-                                y += l[(size_t) ((at + k) & mask)] * dsp::SincTable::at ((float) k - fraction);
+                            if (draft)
+                            {
+                                const float* n = l.data() + (at & mask);
+                                y = n[0] + (n[1] - n[0]) * fraction;
+                            }
+                            else
+                                y = dsp::SincTable::read (l.data() + ((at + 1 - dsp::SincTable::halfWidth) & mask), fraction);
                         }
                         channels[ch][i] = dry + (y - dry) * wet;
                     }
@@ -1042,7 +1056,7 @@ namespace hs
     }
 
     //==============================================================================
-    LayerRenderer::LayerRenderer (const Layer& l, int rootNote, double rate) : layer (l), root (rootNote), sampleRate (rate)
+    LayerRenderer::LayerRenderer (const Layer& l, int rootNote, double rate, bool rough) : layer (l), root (rootNote), sampleRate (rate), draft (rough)
     {
         const auto& d = defOf (ModuleType::sample);
         pitch.prepare (d.params[sampleP::pitch], l.source.params[sampleP::pitch], rate);
@@ -1054,6 +1068,7 @@ namespace hs
             if (m.on)
             {
                 effects.push_back (Effect::create (m, rate));
+                effects.back()->draft = draft;
                 latency += effects.back()->latency();
                 silenceNeeded += effects.back()->tailSamples();
             }
@@ -1177,6 +1192,21 @@ namespace hs
 
     namespace
     {
+        // The same from the four samples around the place (Catmull-Rom), for drafts.
+        void readRoughly (const float* const* data, double at, int64 low, int64 high, int64 mask, float& l, float& r)
+        {
+            const auto whole = (int64) std::floor (at);
+            const float t = (float) (at - (double) whole);
+            const float w[] { ((2.0f - t) * t - 1.0f) * t * 0.5f, ((3.0f * t - 5.0f) * t * t + 2.0f) * 0.5f, ((4.0f - 3.0f * t) * t + 1.0f) * t * 0.5f, (t - 1.0f) * t * t * 0.5f };
+            l = r = 0.0f;
+            for (int k = 0; k < 4; ++k)
+                if (const int64 i = whole - 1 + k; i >= low && i <= high)
+                {
+                    l += w[k] * data[0][i & mask];
+                    r += w[k] * data[1][i & mask];
+                }
+        }
+
         // Both channels between their samples. `mask` >= 0: the data is a ring.
         void readBetween (const float* const* data, double at, double ratio, int64 low, int64 high, int64 mask, float& l, float& r)
         {
@@ -1260,6 +1290,8 @@ namespace hs
                 l = from[0][(int64) at & mask];
                 r = from[1][(int64) at & mask];
             }
+            else if (draft)
+                readRoughly (from, at, stretching ? 0 : (int64) first, stretching ? std::numeric_limits<int64>::max() : (int64) last - 1, mask, l, r);
             else if (stretching)
                 readBetween (from, at, ratio, 0, std::numeric_limits<int64>::max(), mask, l, r);
             else
@@ -1391,12 +1423,12 @@ namespace hs
     }
 
     //==============================================================================
-    HitRenderer::HitRenderer (const Patch& patch, double rate, int soloLayer)
+    HitRenderer::HitRenderer (const Patch& patch, double rate, int soloLayer, bool draft)
         : sampleRate (rate), solo (soloLayer >= 0), maxLength ((int64) (maxSeconds * rate))
     {
         for (int i = 0; i < (int) patch.layers.size(); ++i)
             if (solo ? i == soloLayer && patch.layers[(size_t) i].sample != nullptr : patch.audible (i))
-                layers.push_back (std::make_unique<LayerRenderer> (patch.layers[(size_t) i], patch.rootNote, rate));
+                layers.push_back (std::make_unique<LayerRenderer> (patch.layers[(size_t) i], patch.rootNote, rate, draft));
 
         if (! solo)
         {
@@ -1404,6 +1436,7 @@ namespace hs
                 if (m.on)
                 {
                     sumEffects.push_back (Effect::create (m, rate));
+                    sumEffects.back()->draft = draft;
                     latency += sumEffects.back()->latency();
                     silenceNeeded += sumEffects.back()->tailSamples();
                 }

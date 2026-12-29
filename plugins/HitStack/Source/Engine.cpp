@@ -314,7 +314,9 @@ namespace hs
     {
         {
             const std::lock_guard lock (jobs);
-            previewJob = std::make_unique<PreviewJob> (PreviewJob { std::move (patch), layer, hit, visibleMs, gateMs });
+            const auto input = hit.input (*patch);
+            previewJob = std::make_unique<PreviewJob> (PreviewJob { std::move (patch), layer, input, visibleMs, gateMs });
+            previewAsked = juce::Time::getMillisecondCounterHiRes();
         }
         pool->wake();
     }
@@ -347,7 +349,7 @@ namespace hs
         {
             {
                 const std::lock_guard lock (jobs);
-                if (wanted.empty() && running.empty() && urgent.empty() && previewJob == nullptr && ! previewRunning
+                if (wanted.empty() && running.empty() && urgent.empty() && previewJob == nullptr && ! previewRunning && ! maker.isRunning() && ! refine
                     && requestFifo.getNumReady() == 0
                     && std::none_of (handovers.begin(), handovers.end(), [] (auto& h) { const int st = h.state.load(); return st == Handover::wanted || st == Handover::working; }))
                     return true;
@@ -432,114 +434,52 @@ namespace hs
         return nullptr;
     }
 
-    void Engine::renderPreview (const PreviewJob& job, double rate)
+    // One slice of the picture. Called with `jobs` held, gives it back held; false = nothing to draw now.
+    bool Engine::drawPreview (std::unique_lock<std::mutex>& lock)
     {
-        const auto old = getPreview();
-        const bool follows = old != nullptr && old->layer == job.layer && old->sampleRate == rate;
-        Preview view;
-        view.sampleRate = rate;
-        view.layer = job.layer;
-        HitRenderer renderer (*job.patch, rate, job.layer);
-        renderer.collect (&view.traces);
-        auto input = job.hit.input (*job.patch);
-        if (job.gateMs >= 0.0)
-            input.gate = HitRenderer::gateFor ((juce::int64) (job.gateMs * 0.001 * rate), renderer.ahead());
+        const auto now = juce::Time::getMillisecondCounterHiRes();
+        const bool newer = previewJob != nullptr, rested = now - previewAsked > 120.0;
+        if (previewRunning || now < nextPreview || ! (newer || maker.isRunning() || (refine && rested)))
+            return false;
+        previewRunning = true;
+        const double rate = sampleRate;
 
-        // Where the chain differs from the picture before: everything in front of that place can be reused.
-        PreviewCache next;
-        bool useful = false;
-        auto* chain = renderer.soloLayer();
-        if (chain != nullptr)
+        // A draft is drawn to its end even if the knob has moved on: starting over each time, the right side would never come.
+        if (newer && maker.isRunning() && ! maker.isDraft())
+            maker.giveUp();
+        const bool begins = ! maker.isRunning();
+        bool draft = maker.isDraft();
+        if (begins)
         {
-            next.layer = job.patch->layers[(size_t) job.layer];
-            std::erase_if (next.layer.effects, [] (auto& m) { return ! m.on; });
-            next.input = input;
-            next.rate = rate;
-            next.ahead = chain->ahead();
-            const auto same = [] (const Layer& a, const Layer& b)   // how many blocks at the front are the same, -1 = not even the sample
+            if (newer)
             {
-                if (a.sample != b.sample || ! (a.source == b.source))
-                    return -1;
-                int n = 0;
-                while (n < (int) std::min (a.effects.size(), b.effects.size()) && a.effects[(size_t) n] == b.effects[(size_t) n])
-                    ++n;
-                return n;
-            };
-            const int unchanged = same (next.layer, lastPreviewed);
-            lastPreviewed = next.layer;
-            const auto& c = previewCache;
-            const bool valid = c.prefix.complete && same (next.layer, c.layer) >= (int) c.prefix.index && c.rate == rate && c.ahead == next.ahead
-                            && c.input.sources == input.sources && c.input.semitones == input.semitones && c.input.bpm == input.bpm && c.input.gate == input.gate;
-            if (valid)
-                chain->playFrom (&c.prefix);
-            if (unchanged >= 0 && ! (valid && (int) c.prefix.index == unchanged) && ! (valid && (int) c.prefix.index > unchanged))
-            {
-                next.prefix.index = (size_t) unchanged;
-                chain->record (&next.prefix);
-                useful = true;
+                shownJob = std::move (*previewJob);
+                previewJob = nullptr;
             }
+            const auto& job = shownJob;
+            lock.unlock();
+            constexpr double cheap = 6.0;   // ms: no need for drafts
+            draft = newer && maker.expectedMs (job, rate, false) > cheap;
+            maker.begin (job, rate, draft);
+            lock.lock();
         }
-        renderer.start (input);
-        const juce::ScopeGuard remember { [&] { if (useful && next.prefix.complete) previewCache = std::move (next); } };
-        const auto evenTraces = [] (Preview& v)   // blocks that weren't run have shorter ones
+        const auto& job = shownJob;
+        lock.unlock();
+        const bool quick = maker.expectedMs (job, rate, draft) < 12.0;   // in one go, without a visible seam
+        const bool over = maker.step (quick ? 25.0 : sounding.load() ? 4.0 : 11.0);
+        auto picture = maker.picture();
+        lock.lock();
+        preview = std::move (picture);
+        ++previewSerial;
+        if (over)
         {
-            size_t longest = 0;
-            for (auto& [id, values] : v.traces.values)
-                longest = std::max (longest, values.size());
-            for (auto& [id, values] : v.traces.values)
-                values.resize (longest, 0.0f);
-        };
-
-        const auto publish = [&] (std::shared_ptr<Preview> p)
-        {
-            const std::lock_guard lock (jobs);
-            preview = std::move (p);
-            ++previewSerial;
-        };
-        const auto splice = [] (std::vector<float>& front, const std::vector<float>& whole)
-        {
-            if (whole.size() > front.size())
-                front.insert (front.end(), whole.begin() + (std::ptrdiff_t) front.size(), whole.end());
-        };
-
-        auto last = juce::Time::getMillisecondCounterHiRes();
-        const double visible = job.visibleMs * 0.001 * rate;
-        bool shown = false;
-        while (! renderer.finished())
-        {
-            constexpr size_t chunk = 1024;
-            const auto size = view.left.size();
-            view.left.resize (size + chunk);
-            view.right.resize (size + chunk);
-            renderer.render (view.left.data() + size, view.right.data() + size, (int) chunk);
-
-            const auto now = juce::Time::getMillisecondCounterHiRes();
-            if (now - last > 50.0 || (! shown && (double) view.left.size() >= visible))
-            {
-                auto part = std::make_shared<Preview> (view);
-                evenTraces (*part);
-                part->complete = false;
-                if (follows)
-                {
-                    splice (part->left, old->left);
-                    splice (part->right, old->right);
-                    for (auto& [id, values] : part->traces.values)
-                        if (const auto before = old->traces.values.find (id); before != old->traces.values.end())
-                            splice (values, before->second);
-                }
-                publish (std::move (part));
-                shown = true;
-                last = juce::Time::getMillisecondCounterHiRes();
-            }
-            if (shown && ! (useful && ! next.prefix.complete))
-            {
-                const std::lock_guard lock (jobs);
-                if (previewJob != nullptr)
-                    return;   // something newer: its front matters more than this one's tail
-            }
+            refine = draft;
+            ++passes;
         }
-        evenTraces (view);
-        publish (std::make_shared<Preview> (std::move (view)));
+        previewRunning = false;
+        const double cost = juce::Time::getMillisecondCounterHiRes() - now;
+        nextPreview = now + std::clamp (cost / (sounding.load() ? 0.25 : 0.85), over ? 14.0 : 0.0, cost + 100.0);
+        return true;
     }
 
     // Called with `jobs` held, gives it back held.
@@ -626,21 +566,8 @@ namespace hs
             return true;
 
         // Then the picture under the mouse.
-        const auto began0 = juce::Time::getMillisecondCounterHiRes();
-        if (previewJob != nullptr && ! previewRunning && began0 >= nextPreview)
-        {
-            const auto job = std::move (previewJob);
-            previewRunning = true;
-            const double rate = sampleRate;
-            lock.unlock();
-
-            renderPreview (*job, rate);
-            lock.lock();
-            previewRunning = false;
-            const double cost = juce::Time::getMillisecondCounterHiRes() - began0;
-            nextPreview = began0 + std::clamp (cost / (sounding.load() ? 0.15 : 0.5), 25.0, cost + 250.0);
+        if (drawPreview (lock))
             return true;
-        }
 
         const bool rested = juce::Time::getMillisecondCounter() - lastEdit >= restMs;
         if (rested && ! compiledPatches.empty())

@@ -285,7 +285,7 @@ AI-made VST plugins for testing and fun.
   shared by all instances (`RenderPool`) render the same hit in the background, and from then on it only plays that
   render. Not in README / INSTALL / the installers' lists until the user decides it joins the pack.
 - Files: `Patch.*` (the sound as plain values, saved as the state child `PATCH`), `Renderer.*` (patch -> audio for one
-  hit), `Stretch.*` (time stretching, no JUCE), `Engine.*` (voices, stored renders, threads), `Dsp.h`, `Chaos.*` (variants and their sequence), `DragOut.*` (the WAV); UI in `Components` / `WaveEditor` / `Blocks` / `EffectMenu` /
+  hit), `Stretch.*` (time stretching, no JUCE), `Engine.*` (voices, stored renders, threads), `Preview.*` (the picture), `Dsp.h`, `Chaos.*` (variants and their sequence), `DragOut.*` (the WAV); UI in `Components` / `WaveEditor` / `Blocks` / `EffectMenu` /
   `PluginEditor`.
 - Core promise: live and stored are bit-identical, so a sounding hit can switch from one to the other. Both run
   `HitRenderer`, which always works in the same 64-sample steps from the hit's start. Never make anything depend on the
@@ -296,7 +296,7 @@ AI-made VST plugins for testing and fun.
 - Where the note or the velocity changes the sound (Notes = Follow counts), a hit is rendered only once it has come back
   a second time (`timesHeard` / `repeatsNeeded`): loops get cheap. One-offs are still taken over by the background, see below.
 - Pitch: `dsp::PitchKernel`, 128-point Kaiser sinc (cutoff 0.955, images and aliasing under -100 dB), SSE2 by hand because
-  compilers don't vectorise float sums. `SincTable` (48 points) is only for Erode's moving delay now.
+  compilers don't vectorise float sums. `SincTable` (48 points) is only for Erode's moving delay now, one row of weights per fraction so it vectorises.
 - Length (Sample block's menu): Tape = pitch and length together, plain resampling. Clean / Smooth / Grains stretch first
   (`Stretcher` reads the sample at will: no latency) and the resampler then pitches the result, so pitch envelopes stay exact
   to the sample. Clean and Smooth are phase-locked overlap-add per frequency band (Clean 4096/1024 split at 4 kHz with
@@ -327,8 +327,14 @@ AI-made VST plugins for testing and fun.
     while a knob turns, also one-offs), and the voice changes over as soon as that is done: the audio thread works out some
     20 ms per hit instead of the whole tail (hi-hat: 14 % -> under 2 % of a core). Such renders are dropped after their hit (`once`)
     unless they are worth keeping anyway. Not for keys that are still held on a layer with an ADSR.
-  - Pictures were the biggest cost while turning (a whole core): they get 15 % of a core while something plays, 50 % otherwise
-    (`nextPreview`), and reuse what comes into the turned block (`Prefix`), so the last block of a chain costs next to nothing.
+  - The picture (`PreviewMaker`, `Preview.*`) is drawn from the left in slices of 4-11 ms over the one before, so it moves with every
+    frame however long the sound is; it may take 25 % of a core while something plays, 85 % otherwise. When the exact one would take
+    more than 6 ms, drafts are drawn while knobs turn (`Effect::draft`: no oversampling, linear interpolation in Erode, 4-point
+    pitch; same delays; columns are 0.6 % off on average), only as far as is on screen, and the exact picture follows 120 ms after
+    the last change. What comes into the turned block is kept (`Prefix`, one for drafts, one for exact pictures), so only what
+    comes after it is worked out again. Never use drafts for anything that is heard or exported.
+    `--bench-picture`: four seconds through eight blocks, 190 ms exact, 65 ms drafted on a cloud core.
+  - Waveforms are painted from `Peaks` (lowest and highest of every 32 samples) once a column covers 64 samples or more.
   - `ChainEnd`: once the sample is over, blocks that have fallen silent are skipped, front to back; deterministic, so
     live and stored stay identical. A long tail costs only the block that makes it.
   - `Engine::limitLoad`: when live playback takes over half of real time, the quietest live voices (old tails) fade out;
@@ -336,8 +342,6 @@ AI-made VST plugins for testing and fun.
   - While a knob turns a patch gets 2 live renderers instead of 8; the rest is added when it rests. The other notes of a chord
     play one of the last five patches meanwhile (`Engine::earlier`): with 2 alone chords lost notes. A key held through an
     edit lets go with the release the knob shows by then (`takeRelease`).
-  - The picture: the part on screen is rendered and shown first with the old tail behind it (`Preview::complete`), the
-    rest follows unless something newer was asked for.
   - Patches reach the audio thread through one atomic pointer (`pending`), no lock: a low-priority thread stopped by the
     system while it held the lock made notes miss their patch.
 - Moving macros (automation or a hand): while a used macro moves, and 0.4 s after, new hits play live and nothing is

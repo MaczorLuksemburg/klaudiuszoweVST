@@ -55,6 +55,7 @@ namespace hs
 
         void start (const HitInput&);
         void moveTo (const SourceValues&);
+        bool draft = false;   // for a picture in motion: the same course of events, without what only the ear notices
         virtual int latency() const { return 0; }
         virtual int tailSamples() const { return 0; }                    // longest silent gap inside its tail
         virtual bool ringing (float /*above*/) const { return false; }                   // still has sound inside, though none comes out
@@ -118,7 +119,7 @@ namespace hs
     class LayerRenderer
     {
     public:
-        LayerRenderer (const Layer&, int rootNote, double sampleRate);
+        LayerRenderer (const Layer&, int rootNote, double sampleRate, bool draft = false);
         void start (const HitInput&, bool withDelay);
         bool add (float* left, float* right, int count, juce::int64 time);   // mixes in; false once it has ended
         bool ended() const { return done; }
@@ -129,9 +130,9 @@ namespace hs
         void record (Prefix* p) { recording = p; }              // before start
         void playFrom (const Prefix* p) { prefix = p; }         // before start; made by a chain with the same latency
         int ahead() const { return latency; }
+        void finishRecording();                                 // also called when a picture ends before the sound does
 
     private:
-        void finishRecording();
         void keep (size_t index, const float* left, const float* right, int count);
         void read (float* left, float* right, int count);
         void run (float* left, float* right, int count);
@@ -139,6 +140,7 @@ namespace hs
         Layer layer;
         int root;
         double sampleRate;
+        bool draft;
         ParamPlayer pitch, gain, length;
         std::unique_ptr<Stretcher> stretcher;     // null with Tape
         std::vector<std::unique_ptr<Effect>> effects;
@@ -175,7 +177,7 @@ namespace hs
         static constexpr double maxSeconds = 20.0;
 
         // soloLayer >= 0 renders only that layer, without its start delay and without the sum effects (the editor's view).
-        HitRenderer (const Patch&, double sampleRate, int soloLayer = -1);
+        HitRenderer (const Patch&, double sampleRate, int soloLayer = -1, bool draft = false);
 
         void start (const HitInput&);
         void moveTo (const SourceValues&);   // macros turned while the hit sounds; such a hit can't be stored

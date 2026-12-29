@@ -29,6 +29,7 @@ target_sources(HitStack PRIVATE
     Source/DragOut.cpp
     Source/ChaosPanel.cpp
     Source/Renderer.cpp
+    Source/Preview.cpp
     Source/Engine.cpp
     Source/PluginProcessor.cpp
     Source/Components.cpp

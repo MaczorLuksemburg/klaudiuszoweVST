@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Renderer.h"
+#include "Preview.h"
 
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <juce_events/juce_events.h>
@@ -74,18 +74,6 @@ namespace hs
         std::vector<std::unique_ptr<Worker>> workers;
     };
 
-    // The rendered view of one layer (or of the sum) shown behind the envelope.
-    struct Preview
-    {
-        std::vector<float> left, right;
-        double sampleRate = 48000.0;
-        int layer = -1;
-        bool complete = true;   // false: the front is new, the rest still that of the picture before
-        Traces traces;      // of this layer's (or the sum's) blocks
-    };
-
-    using PreviewPtr = std::shared_ptr<const Preview>;
-
     // Plays hits: from the stored render when there is one, otherwise live until the render is ready.
     class Engine : private RenderPool::Client
     {
@@ -115,6 +103,7 @@ namespace hs
         // The whole hit as a file would have it, silence at the end cut off. Any thread; empty when aborted.
         static juce::AudioBuffer<float> renderWhole (const Patch&, const HitKey&, double gateMs, double sampleRate, const std::atomic<bool>& abort);
         int previewCount() const { return previewSerial.load(); }
+        int previewPasses() const { return passes.load(); }                          // benchmarks: pictures drawn to the end
         Stats stats() const;
         void setBackgroundRendering (bool shouldRun) { backgroundOn = shouldRun; }   // tests and benchmarks
         void setRepeatsNeeded (int n) { repeatsNeeded = n; }                         // tests
@@ -205,9 +194,8 @@ namespace hs
             }
         };
 
-        struct PreviewJob { PatchPtr patch; int layer; HitKey hit; double visibleMs, gateMs; };
         bool renderSomething() override;
-        void renderPreview (const PreviewJob&, double sampleRate);
+        bool drawPreview (std::unique_lock<std::mutex>&);
         bool relieve (std::unique_lock<std::mutex>&);
         std::unique_ptr<Stored> renderHit (const Patch&, const HitKey&, double sampleRate, bool abortWhenStale);
         void store (std::unique_ptr<Stored>);
@@ -285,7 +273,11 @@ namespace hs
         struct Urgent { HitKey key; juce::uint32 since = 0; };
         std::deque<Urgent> urgent;
         int relieving = 0;
-        std::unique_ptr<PreviewJob> previewJob;
+        std::unique_ptr<PreviewJob> previewJob;        // asked for, not begun
+        PreviewJob shownJob;                           // begun last
+        PreviewMaker maker;                            // whoever has set previewRunning
+        bool refine = false;                           // the last picture was a draft
+        double previewAsked = 0.0;
         static constexpr juce::uint32 restMs = 200;
         juce::uint32 lastEdit = 0, lastPatch = 0;
         double renderMs = 20.0;                        // what one hit takes, smoothed
@@ -293,18 +285,8 @@ namespace hs
         // Pictures may take a part of one core only, a smaller one while something plays.
         double nextPreview = 0.0;
         std::atomic<bool> sounding { false };
-        struct PreviewCache
-        {
-            Layer layer;                               // with the blocks that are on
-            HitInput input;
-            double rate = 0.0;
-            int ahead = 0;
-            Prefix prefix;
-        };
-        PreviewCache previewCache;                     // the running preview's
-        Layer lastPreviewed;
         PreviewPtr preview;
-        std::atomic<int> previewSerial { 0 };
+        std::atomic<int> previewSerial { 0 }, passes { 0 };
         std::atomic<int> liveCount { 0 }, playingCount { 0 };
     };
 }

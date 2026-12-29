@@ -142,6 +142,16 @@ namespace hs::dsp
         }
     };
 
+    // Stands in for the oversampler while a knob is turned and only the picture counts: same delay, no filtering.
+    struct Undersampler
+    {
+        FixedDelay before, after;
+        void prepare (int latency) { before.prepare (latency / 2); after.prepare (latency - latency / 2); }
+        void reset() { before.reset(); after.reset(); }
+        template <typename Shape>
+        float process (float x, Shape&& shape) { return after.process (shape (before.process (x))); }
+    };
+
     // 4x linear-phase oversampling: 193-tap Kaiser FIR up and down, 48 samples of latency in total (which the
     // renderer runs through before the hit starts, so it is never heard).
     class Oversampler
@@ -235,9 +245,34 @@ namespace hs::dsp
             return t[(size_t) i] + (t[(size_t) i + 1] - t[(size_t) i]) * (p - (float) i);
         }
 
-        static void touch() { table(); }
+        static void touch() { table(); rows(); }
+
+        // The value between samples: `x` points at the first of 2 * halfWidth neighbours in a row, the place looked for lies
+        // `fraction` after the middle one (number halfWidth - 1). Same kernel as at(), arranged so that it vectorises.
+        static float read (const float* x, float fraction)
+        {
+            const float p = fraction * (float) resolution;
+            const int i = std::min ((int) p, resolution - 1);
+            const float* r = rows().data() + (size_t) i * taps;
+            const float a = dot (x, r, taps), b = dot (x, r + taps, taps);
+            return a + (b - a) * (p - (float) i);
+        }
 
     private:
+        static constexpr int taps = 2 * halfWidth;
+        static const std::vector<float>& rows()   // one row of weights per fraction
+        {
+            static const std::vector<float> t = []
+            {
+                std::vector<float> v;
+                for (int i = 0; i <= resolution; ++i)
+                    for (int k = 1 - halfWidth; k <= halfWidth; ++k)
+                        v.push_back (at ((float) k - (float) i / (float) resolution));
+                return v;
+            }();
+            return t;
+        }
+
         static const std::vector<float>& table()
         {
             static const std::vector<float> t = []

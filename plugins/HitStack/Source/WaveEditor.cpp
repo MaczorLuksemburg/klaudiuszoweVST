@@ -215,7 +215,7 @@ namespace hs::ui
     }
 
     //==============================================================================
-    void WaveEditor::drawWave (juce::Graphics& g, const float* left, const float* right, int length, double samplesPerMs,
+    void WaveEditor::drawWave (juce::Graphics& g, const float* left, const float* right, const Peaks& peaks, int length, double samplesPerMs,
                                double startMs, juce::Colour colour, bool reversed)
     {
         const auto r = plot();
@@ -252,7 +252,18 @@ namespace hs::ui
             if (to <= 0 || from >= length)
                 continue;
             float low = 0.0f, high = 0.0f;   // filled from the centre line, so slow waves read as well
-            for (auto i = std::max ((juce::int64) 0, from); i < std::min ((juce::int64) length, to); ++i)
+            if (to - from >= 2 * Peaks::size && ! peaks.low.empty())
+            {
+                auto a = std::max ((juce::int64) 0, from), b = std::min ((juce::int64) length, to) - 1;
+                if (reversed)
+                    std::swap (a = length - 1 - a, b = length - 1 - b);
+                for (auto bin = (size_t) a / Peaks::size; bin <= std::min ((size_t) b / Peaks::size, peaks.low.size() - 1); ++bin)
+                {
+                    low = std::min (low, peaks.low[bin]);
+                    high = std::max (high, peaks.high[bin]);
+                }
+            }
+            else for (auto i = std::max ((juce::int64) 0, from); i < std::min ((juce::int64) length, to); ++i)
             {
                 low = std::min (low, std::min (left[index (i)], right[index (i)]));
                 high = std::max (high, std::max (left[index (i)], right[index (i)]));
@@ -290,11 +301,11 @@ namespace hs::ui
             if (l != nullptr && l->sample != nullptr && view != 2)
             {
                 const auto& s = *l->sample;
-                drawWave (g, s.audio.getReadPointer (0), s.audio.getReadPointer (1), s.length(), s.sampleRate * 0.001, delayMs - trimmedBefore(),
+                drawWave (g, s.audio.getReadPointer (0), s.audio.getReadPointer (1), s.peaks, s.length(), s.sampleRate * 0.001, delayMs - trimmedBefore(),
                           view == 1 ? colours::wave.withAlpha (0.8f) : juce::Colours::white.withAlpha (0.16f), l->source.choices[sampleP::reverse] == 1);
             }
             if (const auto& p = ui.preview; p != nullptr && p->layer == ui.layer && view != 1 && ! p->left.empty())
-                drawWave (g, p->left.data(), p->right.data(), (int) p->left.size(), p->sampleRate * 0.001, delayMs, colours::wave.withAlpha (0.62f), false);
+                drawWave (g, p->left.data(), p->right.data(), p->peaks, (int) p->left.size(), p->sampleRate * 0.001, delayMs, colours::wave.withAlpha (0.62f), false);
 
             if (l != nullptr && l->sample != nullptr)
             {
