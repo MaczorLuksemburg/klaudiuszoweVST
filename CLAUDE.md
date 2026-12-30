@@ -285,7 +285,7 @@ AI-made VST plugins for testing and fun.
   shared by all instances (`RenderPool`) render the same hit in the background, and from then on it only plays that
   render. Not in README / INSTALL / the installers' lists until the user decides it joins the pack.
 - Files: `Patch.*` (the sound as plain values, saved as the state child `PATCH`), `Renderer.*` (patch -> audio for one
-  hit), `Stretch.*` (time stretching, no JUCE), `Engine.*` (voices, stored renders, threads), `Preview.*` (the picture), `Dsp.h`, `Chaos.*` (variants and their sequence), `DragOut.*` (the WAV); UI in `Components` / `WaveEditor` / `Blocks` / `EffectMenu` /
+  hit), `Stretch.*` (time stretching, no JUCE), `Engine.*` (voices, stored renders, threads), `Preview.*` (the picture), `Dsp.h`, `Chaos.*` (variants and their sequence), `DragOut.*` (the WAV); UI in `Components` / `WaveEditor` / `LoopPanel` / `Blocks` / `EffectMenu` /
   `PluginEditor`.
 - Core promise: live and stored are bit-identical, so a sounding hit can switch from one to the other. Both run
   `HitRenderer`, which always works in the same 64-sample steps from the hit's start. Never make anything depend on the
@@ -319,6 +319,20 @@ AI-made VST plugins for testing and fun.
   Values are part of the sound (`edit`), the sequence isn't (`editSequence`, `Patch::sound` stays): changing it keeps every
   render. `viewVariant` is what the waveform, Play and Drag WAV use (Ctrl-drag exports all eight). Clicking a Chaos tile opens
   the panel between waveform and edit bar.
+- Loops (`LoopMode`, `LayerRenderer::read`, `TimeMap`; `LoopPanel.*`): two modes per layer, the user's split. Sustain = only the sample
+  goes round, envelopes and effects run on once. Loop = every round takes the envelopes of the whole layer back to the loop's start
+  (`TimeMap` keeps the turns, because blocks behind a latency still ask for moments before the last one); tails and filters go on, the ADSR
+  never starts over, envelopes on the Sum don't loop. Let go: Fades play the rest of the sample, an ADSR keeps going round through its
+  release. Rounds 0 = "Key". Loop start, length and rounds can be modulated, start and length take envelopes, read at each turn.
+  - Two read heads: after a turn the old one runs on and fades out (at most half a round; `seam` lifts the middle by how alike both sides
+    are). Free lengths are measured in the file, and stay fractional under 2000 samples so a short loop is in tune; with Sync a round is
+    counted in output samples with the fraction carried over, so it never drifts, and is silent when the sample is over early.
+    Clean / Smooth start a second `Stretcher` at each turn, rounds under 30 ms are read straight from the file. Waves just run on.
+  - A held loop has no end, so its stored render is only the beginning (`Stored::partial`, as long as the key was held lately, `neededOf`),
+    and a voice that gets near the end goes on live through a `Handover` (its patch comes from `Stored::patch`). 120 s at most.
+  - UI: the Loop button next to Reverse switches it on (whole sample, Loop) and opens the panel; again = off. Its lane above the waveform is
+    there only while the layer loops. Later rounds are drawn from the turns the picture really had (`Traces::turns`).
+  - Tests: `--looping` (with CPU of short loops), `--loop-gui`.
 - Modulation amounts on pitch and dB controls are shown in st / dB; the bar for pitch is cubic, so small detunes can be set.
 - Drag WAV (`DragOut`): renders on mouse down, writes on drag: 32-bit float, host rate, what Play plays (root, velocity 100,
   Output, macros now), into Documents/Maki Plugins/HitStack/Renders, never overwriting. Unchanged sound = same file.

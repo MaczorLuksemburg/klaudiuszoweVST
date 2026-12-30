@@ -69,12 +69,39 @@ namespace hs
         for (int done = 0; hasEnvelope && done < count;)
         {
             // One segment at a time.
-            const double t = (double) (time + done);
+            const int64 now = time + done;
+            float* d = dest + done;
+            int most = count - done;
+            int64 back = 0;
+            if (map != nullptr && ! map->turns.empty())
+            {
+                const int turn = map->before (now);
+                const auto& turns = map->turns;
+                if (turn + 1 < (int) turns.size())
+                    most = (int) std::min ((int64) most, turns[(size_t) turn + 1].at - now);
+                if (turn >= 0)
+                {
+                    const auto& u = turns[(size_t) turn];
+                    back = u.back;
+                    if (const auto passed = now - u.at; passed < u.fade)
+                    {
+                        // From where the last round had got to over to where this one begins, so nothing clicks.
+                        const int64 before = turn > 0 ? turns[(size_t) turn - 1].back : 0;
+                        const float x = (float) (passed + 1) / (float) (u.fade + 1);
+                        const float from = offsetAt ((double) (now - before)), to = offsetAt ((double) (now - back));
+                        *d = from + (to - from) * x;
+                        ++done;
+                        continue;
+                    }
+                }
+            }
+            const double t = (double) (now - back);
+            if (t < segments[cursor].start)
+                cursor = 0;
             while (cursor + 1 < segments.size() && t >= segments[cursor + 1].start)
                 ++cursor;
             const auto& s = segments[cursor];
-            float* d = dest + done;
-            const auto until = [&] (double place) { return (int) juce::jlimit (1.0, (double) (count - done), std::ceil (place - t)); };
+            const auto until = [&] (double place) { return (int) juce::jlimit (1.0, (double) most, std::ceil (place - t)); };
             if (t < s.start)
             {
                 const int n = until (s.start);
@@ -82,7 +109,7 @@ namespace hs
                 done += n;
                 continue;
             }
-            const int n = cursor + 1 < segments.size() ? until (segments[cursor + 1].start) : count - done;
+            const int n = cursor + 1 < segments.size() ? until (segments[cursor + 1].start) : most;
             const float x = (float) ((t - s.start) * s.inverseLength), step = (float) s.inverseLength, span = s.to - s.from;
             if (s.curve != 0.0f)
                 for (int i = 0; i < n; ++i)
@@ -100,6 +127,29 @@ namespace hs
         }
         def->fromNorm (dest, count);
         if (! hasEnvelope)
+            constant = def->fromNorm (base);
+    }
+
+    float ParamPlayer::offsetIn (const Segment& s, double time)
+    {
+        const float x = (float) ((time - s.start) * s.inverseLength), span = s.to - s.from;
+        return s.from + span * (s.curve != 0.0f ? (dsp::quickExp2 (1.44269504f * s.curve * x) - 1.0f) * s.scale : x);
+    }
+
+    float ParamPlayer::offsetAt (double time) const
+    {
+        const auto next = std::upper_bound (segments.begin(), segments.end(), time, [] (double t, const Segment& s) { return t < s.start; });
+        return next == segments.begin() ? firstOffset : offsetIn (*(next - 1), time);
+    }
+
+    void ParamPlayer::backTo (const Ramp& r, int samplesOn)
+    {
+        base = r.base;
+        constant = r.constant;
+        rampLeft = r.left;
+        for (; samplesOn > 0 && rampLeft > 0; --samplesOn)
+            base = --rampLeft == 0 ? rampTarget : base + rampStep;
+        if (! hasEnvelope && r.left > 0)
             constant = def->fromNorm (base);
     }
 
@@ -1610,18 +1660,34 @@ namespace hs
         pitch.prepare (d.params[sampleP::pitch], l.source.params[sampleP::pitch], rate);
         gain.prepare (d.params[sampleP::gain], l.source.params[sampleP::gain], rate);
         length.prepare (d.params[sampleP::length], l.source.params[sampleP::length], rate);
+        loop = (LoopMode) l.source.choices[sampleP::loop];
+        if (loop != loopOff)
+        {
+            map.prepare();
+            loopStart.prepare (d.params[sampleP::loopStart], l.source.params[sampleP::loopStart], rate);
+            loopLength.prepare (d.params[sampleP::loopLength], l.source.params[sampleP::loopLength], rate);
+            for (auto* p : { &pitch, &gain, &length, &loopStart, &loopLength })
+                p->setMap (&map);
+        }
         wave = l.sample->wave;
         if (isNoise (wave))
             noise = &Noise::get (wave);
         else if (wave != Wave::none)
             tone = Tone (wave);
         if (const int mode = l.source.choices[sampleP::stretch]; mode > 0 && wave == Wave::none)
+        {
             stretcher = std::make_unique<Stretcher> ((Stretcher::Kind) (mode - 1), l.sample->sampleRate);
+            blocky = mode < 3;
+            if (loop != loopOff)
+                stretcher2 = std::make_unique<Stretcher> ((Stretcher::Kind) (mode - 1), l.sample->sampleRate);
+        }
         for (auto& m : l.effects)
             if (m.on)
             {
                 effects.push_back (Effect::create (m, rate, around));
                 effects.back()->draft = draft;
+                if (loop != loopOff)
+                    effects.back()->setMap (&map);
                 latency += effects.back()->latency();
                 silenceNeeded += effects.back()->tailSamples();
             }
@@ -1644,6 +1710,23 @@ namespace hs
         pitch.start (hit.sources);
         gain.start (hit.sources);
         length.start (hit.sources);
+        if (loop != loopOff)
+        {
+            loopStart.start (hit.sources);
+            loopLength.start (hit.sources);
+            repeats = juce::roundToInt (fixed (sampleP::loopRepeats));
+            crossfade = fixed (sampleP::loopFade) * 0.001f * (float) sampleRate;
+            syncSamples = noteValueMs (layer.source.choices[sampleP::loopSync], hit.bpm) * 0.001 * sampleRate;
+        }
+        map.turns.clear();
+        if (prefix != nullptr)
+            map.turns = prefix->traces.turns;
+        inside = false;
+        keyDown = true;
+        rounds = crossLeft = crossTotal = 0;
+        syncCarry = 0.0;
+        exitLevel = -1.0f;
+        roundBegan = envelopeBegan = 0;
 
         const auto fileLength = (double) layer.sample->length();
         first = std::round (fixed (sampleP::start) * 0.01 * fileLength);
@@ -1683,7 +1766,10 @@ namespace hs
         stretching = stretcher != nullptr
                   && ! (fixedForGood (pitch, sampleP::pitch) && fixedForGood (length, sampleP::length)
                         && std::abs (std::exp2 ((pitch.value() + track) / 12.0) * length.value() * 0.01 - 1.0) < 1.0e-4);
-        stretched = 0.0;
+        head = {};
+        head.stretcher = stretcher.get();
+        older = {};
+        older.stretcher = stretcher2.get();
         if (stretching)
             stretcher->start (layer.sample->audio.getReadPointer (0) + (int) first, layer.sample->audio.getReadPointer (1) + (int) first,
                               (int) (last - first), reverse, layer.sample->onsets, (int) first);
@@ -1694,7 +1780,6 @@ namespace hs
         for (auto& e : effects)
             e->start (hit, place);
 
-        position = 0.0;
         clock = 0;
         silent = 0;
         chainEnd.start();
@@ -1705,8 +1790,11 @@ namespace hs
         for (size_t i = 0; prefix != nullptr && i < prefix->index; ++i)
             waitFor -= effects[i]->tailSamples();   // the wait for these is over already
         if (prefix != nullptr && traces != nullptr)
+        {
             for (auto& [id, values] : prefix->traces.values)
                 traces->values[id] = values;
+            traces->turns = prefix->traces.turns;
+        }
 
         // Run through the chain's latency now: its first output sample then lands exactly on the start.
         for (int left = latency; left > 0 && ! done;)
@@ -1722,6 +1810,11 @@ namespace hs
         pitch.moveTo (sources);
         gain.moveTo (sources);
         length.moveTo (sources);
+        if (loop != loopOff)
+        {
+            loopStart.moveTo (sources);
+            loopLength.moveTo (sources);
+        }
         for (auto& e : effects)
             e->moveTo (sources);
     }
@@ -1747,6 +1840,7 @@ namespace hs
     {
         for (auto& e : effects)
             e->letGo();
+        keyDown = false;
         if (! usesKey || releasedAt >= 0)
             return;
         if (time < startTime)
@@ -1808,6 +1902,58 @@ namespace hs
         }
     }
 
+    // Makes the stretcher of this place ready for the samples from..count of the block.
+    void LayerRenderer::prepareHead (Head& h, int from, int count)
+    {
+        if (h.direct)
+            return;
+        // Time first, then pitch by resampling the result: envelopes on the pitch stay exact to the sample.
+        const auto ratioAt = [this] (float semitones) { return baseRatio * std::exp2 (semitones / 12.0f); };
+        double ahead = h.stretched, highest = 1.0, ratio = baseRatio;
+        for (int i = from; i < count; ++i)
+        {
+            if (i == from || pitchBuffer[(size_t) i] != pitchBuffer[(size_t) i - 1])
+                ratio = ratioAt (pitchBuffer[(size_t) i]);
+            ahead += ratio;
+            highest = std::max (highest, ratio);
+        }
+        h.stretcher->produce (ahead + std::min (1024.0, dsp::PitchKernel::halfWidth * highest) + 2.0, h.stretched, h.position - h.origin,
+                              layer.sample->sampleRate / sampleRate / (lengthBuffer[(size_t) from] * 0.01) / ratioAt (pitchBuffer[(size_t) from]));
+    }
+
+    // The loop's start from the start point on, in the direction of playback.
+    double LayerRenderer::loopFrom (float percent) const
+    {
+        const double place = std::round ((double) percent * 0.01 * layer.sample->length());
+        return juce::jlimit (0.0, std::max (0.0, last - first - 16.0), reverse ? last - place : place - first);
+    }
+
+    // How alike the two sides of a crossfade are (-1..1): the more, the less their sum has to be lifted in the middle.
+    float LayerRenderer::seam (const Head& a, const Head& b, int count) const
+    {
+        const float* data[] { layer.sample->audio.getReadPointer (0), layer.sample->audio.getReadPointer (1) };
+        const double span = last - first;
+        const auto place = [&] (const Head& h, int i)
+        {
+            const double p = std::floor (h.position) + i;
+            return p > span - 1.0 ? (int64) -1 : (int64) (reverse ? last - 1.0 - p : first + p);
+        };
+        double ab = 0.0, aa = 1.0e-9, bb = 1.0e-9;
+        for (int i = 0; i < std::min (count, 1024); ++i)
+        {
+            const auto p = place (a, i), q = place (b, i);
+            if (p < 0 || q < 0)
+                break;
+            for (auto* d : data)
+            {
+                ab += d[p] * d[q];
+                aa += d[p] * d[p];
+                bb += d[q] * d[q];
+            }
+        }
+        return (float) juce::jlimit (-0.3, 1.0, ab / std::sqrt (aa * bb));
+    }
+
     // The sample itself, at the pitch and speed of each moment.
     void LayerRenderer::read (float* left, float* right, int count)
     {
@@ -1816,44 +1962,159 @@ namespace hs
         if (sourceEnded)
             return;
 
-        pitch.fill (pitchBuffer.data(), clock, count);
-        gain.fill (gainBuffer.data(), clock, count);
+        const bool looping = loop != loopOff, needsLength = stretching || wave != Wave::none;
+        const std::array<std::pair<ParamPlayer*, float*>, 5> players { {
+            { &pitch, pitchBuffer.data() }, { &gain, gainBuffer.data() }, { needsLength ? &length : nullptr, lengthBuffer.data() },
+            { looping ? &loopStart : nullptr, loopStartBuffer.data() }, { looping ? &loopLength : nullptr, loopLengthBuffer.data() } } };
+        std::array<ParamPlayer::Ramp, 5> ramps {};
+        for (size_t p = 0; p < players.size(); ++p)
+            if (players[p].first != nullptr)
+            {
+                ramps[p] = players[p].first->ramp();
+                players[p].first->fill (players[p].second, clock, count);
+            }
+
         const float* data[] { layer.sample->audio.getReadPointer (0), layer.sample->audio.getReadPointer (1) };
         const double span = last - first, fileRatio = layer.sample->sampleRate / sampleRate;
         GainCache level;
         float lastPitch = 0.0f;
         double ratio = baseRatio;
         const auto ratioAt = [this] (float semitones) { return baseRatio * std::exp2 (semitones / 12.0f); };
-
-        const float* stretchedData[2] {};
         if (stretching)
         {
-            // Time first, then pitch by resampling the result: envelopes on the pitch stay exact to the sample.
-            length.fill (lengthBuffer.data(), clock, count);
-            double ahead = stretched, highest = 1.0;
-            for (int i = 0; i < count; ++i)
-            {
-                const double r = i > 0 && pitchBuffer[(size_t) i] == pitchBuffer[(size_t) i - 1] ? ratio : (ratio = ratioAt (pitchBuffer[(size_t) i]));
-                ahead += r;
-                highest = std::max (highest, r);
-            }
-            stretcher->produce (ahead + std::min (1024.0, dsp::PitchKernel::halfWidth * highest) + 2.0, stretched, position,
-                                fileRatio / (lengthBuffer[0] * 0.01) / ratioAt (pitchBuffer[0]));
-            stretchedData[0] = stretcher->output (0);
-            stretchedData[1] = stretcher->output (1);
-            ratio = baseRatio;
+            prepareHead (head, 0, count);
+            if (crossLeft > 0)
+                prepareHead (older, 0, count);
         }
-        if (wave != Wave::none)
-            length.fill (lengthBuffer.data(), clock, count);
         const float* noiseData[2] { noise != nullptr ? noise->left.data() : nullptr, noise != nullptr ? noise->right.data() : nullptr };
         const auto brightnessAt = [this] (double r) { return Tone::levelFor ((float) (0.5 / (std::abs (turnStep) * r))); };
         if (wave != Wave::none && noise == nullptr)
             brightness = brightnessAt (ratio);
         const bool plain = pitch.isConstant() && ratioAt (pitch.value()) == 1.0;
 
+        // One value of the file from one of the two places.
+        const auto sample = [&] (const Head& h, float& l, float& r)
+        {
+            const bool windows = stretching && ! h.direct;
+            const double place = h.direct ? h.origin + h.stretched : h.position;
+            const double at = windows ? h.stretched : reverse ? last - 1.0 - place : first + place;
+            const float* const stretchedData[] { windows ? h.stretcher->output (0) : nullptr, windows ? h.stretcher->output (1) : nullptr };
+            const auto* const* from = windows ? stretchedData : data;
+            const int64 mask = windows ? h.stretcher->mask() : -1;
+            if (looping && h.position >= span)
+                l = r = 0.0f;
+            else if (plain && at == std::floor (at))
+            {
+                const auto i = (int64) at & mask;
+                l = from[0][i];
+                r = from[1][i];
+            }
+            else if (draft)
+                readRoughly (from, at, windows ? 0 : (int64) first, windows ? std::numeric_limits<int64>::max() : (int64) last - 1, mask, l, r);
+            else if (windows)
+                readBetween (from, at, ratio, 0, std::numeric_limits<int64>::max(), mask, l, r);
+            else
+                readBetween (from, at, ratio, (int64) first, (int64) last - 1, mask, l, r);
+        };
+        const auto fadeOutAt = [&] (double position) { return fadeOut > 0.0f ? bend (juce::jlimit (0.0f, 1.0f, (float) (span - 1.0 - position) / fadeOut), fadeOutCurve) : 1.0f; };
+        // A layer that loops as a whole takes its fades along, otherwise they belong to the way in and the way out.
+        const auto fades = [&] (const Head& h, int64 now)
+        {
+            float g = 1.0f;
+            if (fadeIn > 0.0f)
+                g *= bend (juce::jlimit (0.0f, 1.0f, (float) (now - h.back) / fadeIn), fadeInCurve);
+            if (loop != loopSustain)
+                g *= fadeOutAt (h.position);
+            else if (exitLevel >= 0.0f)
+                g *= std::min (1.0f, fadeOutAt (h.position) / std::max (1.0e-4f, exitLevel));
+            return g;
+        };
+
         for (int i = 0; i < count; ++i)
         {
-            if (position > span - 1.0 + 1.0e-9)
+            const int64 now = clock + i;
+            bool waiting = false;   // for the next beat, with nothing left to play
+            if (looping)
+            {
+                const bool goesRound = armed();
+                if (! goesRound && exitLevel < 0.0f)
+                    exitLevel = fadeOutAt (head.position);
+                if (! inside)
+                {
+                    loopStarts = loopFrom (loopStartBuffer[(size_t) i]);
+                    if (head.position >= loopStarts)
+                    {
+                        inside = true;
+                        roundBegan = now;
+                        envelopeBegan = now;
+                    }
+                }
+                if (inside && goesRound)
+                {
+                    const double wantedMs = loopLengthBuffer[(size_t) i];
+                    double wait = 0.0, end = 0.0;
+                    if (syncSamples > 0.0)
+                        wait = std::max (16.0, syncSamples * wantedMs / layer.source.params[sampleP::loopLength].value) + syncCarry;
+                    else
+                    {
+                        // Whole samples unless it is short enough to be a tone, which has to be in tune.
+                        const double size = wantedMs * 0.001 * layer.sample->sampleRate;
+                        end = std::min (span, loopStarts + std::max (8.0, size > 2000.0 ? std::round (size) : size));
+                    }
+                    waiting = syncSamples > 0.0 && head.position > span - 1.0 + 1.0e-9;
+                    if (crossLeft == 0 && (syncSamples > 0.0 ? (double) (now - roundBegan) >= wait : head.position >= end))
+                    {
+                        waiting = false;
+                        const double over = syncSamples > 0.0 ? 0.0 : head.position - end;
+                        const auto took = now - roundBegan;
+                        syncCarry = syncSamples > 0.0 ? wait - (double) took : 0.0;
+                        ++rounds;
+                        const auto leaving = head;
+                        head = older;
+                        older = leaving;
+                        loopStarts = loopFrom (loopStartBuffer[(size_t) i]);
+                        head.position = loopStarts + std::min (over, 64.0 * std::max (1.0, ratio));
+                        head.stretched = 0.0;
+                        head.origin = loopStarts;
+                        head.back = loop == loopFull ? now - envelopeBegan : 0;
+                        roundBegan = now;
+
+                        const int fade = (int) std::min ((double) crossfade, 0.5 * (double) took);
+                        const TimeMap::Turn turn { now, head.back, loop == loopFull ? (int) std::min (0.003 * sampleRate, 0.25 * (double) took) : 0 };
+                        map.add (turn);
+                        if (traces != nullptr)
+                            traces->turns.push_back (turn);
+                        if (wave == Wave::none)
+                        {
+                            crossLeft = crossTotal = fade;   // a generated wave just goes on
+                            likeness = fade > 0 ? seam (older, head, fade) : 0.0f;
+                        }
+                        if (loop == loopFull)
+                            for (size_t p = 0; p < players.size(); ++p)
+                                if (players[p].first != nullptr)
+                                {
+                                    players[p].first->backTo (ramps[p], i);
+                                    players[p].first->fill (players[p].second + i, now, count - i);
+                                }
+                        if (stretching)
+                        {
+                            const int from = (int) (reverse ? first : first + loopStarts);
+                            head.position = loopStarts;
+                            // What a stretcher makes of the first moments is the file as it is.
+                            const double heard = syncSamples > 0.0 ? wait : (end - loopStarts) / (fileRatio / (lengthBuffer[(size_t) i] * 0.01));
+                            head.direct = blocky && (heard + std::min ((double) crossfade, 0.5 * heard)) * ratio < 0.03 * layer.sample->sampleRate;
+                            if (! head.direct)
+                                head.stretcher->start (data[0] + from, data[1] + from, (int) (span - loopStarts), reverse, layer.sample->onsets, from);
+                            prepareHead (head, i, count);
+                            if (crossLeft > 0)
+                                prepareHead (older, i, count);
+                        }
+                    }
+                }
+                else
+                    waiting = false;
+            }
+            if (head.position > span - 1.0 + 1.0e-9 && ! waiting && ! (looping && inside && armed()))
             {
                 sourceEnded = true;
                 break;
@@ -1866,9 +2127,6 @@ namespace hs
             }
 
             float l = 0.0f, r = 0.0f;
-            const double at = stretching ? stretched : reverse ? last - 1.0 - position : first + position;
-            const auto* const* from = stretching ? stretchedData : data;
-            const int64 mask = stretching ? stretcher->mask() : -1;
             if (noise != nullptr)
             {
                 constexpr int64 ring = Noise::size - 1, far = (int64) 1 << 40;
@@ -1884,45 +2142,40 @@ namespace hs
             }
             else if (wave != Wave::none)
                 l = r = tone.at (turns, brightness);
-            else if (plain && at == std::floor (at))
-            {
-                l = from[0][(int64) at & mask];
-                r = from[1][(int64) at & mask];
-            }
-            else if (draft)
-                readRoughly (from, at, stretching ? 0 : (int64) first, stretching ? std::numeric_limits<int64>::max() : (int64) last - 1, mask, l, r);
-            else if (stretching)
-                readBetween (from, at, ratio, 0, std::numeric_limits<int64>::max(), mask, l, r);
             else
-                readBetween (from, at, ratio, (int64) first, (int64) last - 1, mask, l, r);
+                sample (head, l, r);
 
             float g = level (gainBuffer[(size_t) i]);
+            float own = 1.0f;
             if (usesKey)
-            {
-                const int64 now = clock + i;
                 g *= releasedAt < 0 ? adsr.held ((float) now) : adsr.releasing (releasedFrom, (float) (now - releasedAt));
+            else
+                own = fades (head, now);
+            if (crossLeft > 0)
+            {
+                float oldL = 0.0f, oldR = 0.0f;
+                sample (older, oldL, oldR);
+                const float x = 1.0f - (float) crossLeft / (float) (crossTotal + 1), y = 1.0f - x;
+                const float lift = 1.0f / std::sqrt (x * x + y * y + 2.0f * likeness * x * y);
+                const float a = x * lift * own, b = y * lift * (usesKey ? 1.0f : fades (older, now));
+                l = l * a + oldL * b;
+                r = r * a + oldR * b;
+                --crossLeft;
             }
             else
-            {
-                if (fadeIn > 0.0f)
-                    g *= bend (std::min (1.0f, (float) (clock + i) / fadeIn), fadeInCurve);
-                if (fadeOut > 0.0f)
-                    g *= bend (juce::jlimit (0.0f, 1.0f, (float) (span - 1.0 - position) / fadeOut), fadeOutCurve);
-            }
+                g *= own;
             left[i] = l * g;
             right[i] = r * g;
+
+            const double step = needsLength ? fileRatio / (lengthBuffer[(size_t) i] * 0.01) : ratio;
             if (wave != Wave::none)
-            {
                 turns += turnStep * ratio;
-                position += fileRatio / (lengthBuffer[(size_t) i] * 0.01);
-            }
-            else if (stretching)
+            for (auto* h : { &head, &older })
             {
-                stretched += ratio;
-                position += fileRatio / (lengthBuffer[(size_t) i] * 0.01);
+                h->position += step;
+                if (stretching)
+                    h->stretched += ratio;
             }
-            else
-                position += ratio;
         }
         if (usesKey && (releasedAt >= 0 ? (float) (clock + count - releasedAt) >= adsr.release
                                         : adsr.sustain <= 0.0f && (float) (clock + count) >= adsr.attack + adsr.decay))
@@ -1944,6 +2197,7 @@ namespace hs
         if (recording == nullptr || recording->complete)
             return;
         recording->complete = true;
+        recording->traces.turns = traces != nullptr ? traces->turns : map.turns;
         if (traces != nullptr)
             for (size_t i = 0; i < recording->index; ++i)
                 if (const auto found = traces->values.find (effects[i]->id()); found != traces->values.end())
@@ -2028,7 +2282,7 @@ namespace hs
 
     //==============================================================================
     HitRenderer::HitRenderer (const Patch& patch, double rate, int soloLayer, bool draft)
-        : sampleRate (rate), solo (soloLayer >= 0), maxLength ((int64) (maxSeconds * rate))
+        : sampleRate (rate), solo (soloLayer >= 0)
     {
         int listeners = 24;
         const Around around { &patch, {}, &listeners, draft };
@@ -2065,6 +2319,8 @@ namespace hs
         released = false;
         for (auto& l : layers)
             l->start (hit, ! solo);
+        const bool waits = std::any_of (layers.begin(), layers.end(), [] (auto& l) { return l->waitsForKey(); });
+        maxLength = (int64) ((waits ? maxHeldSeconds : maxSeconds) * sampleRate);
         for (auto& e : sumEffects)
             e->start (hit, 0);
 

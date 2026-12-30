@@ -138,7 +138,7 @@ void HitStackProcessor::publish (hs::PatchPtr p)
     }
     engine.chaos.set (p->chaos);
     rootNote = p->rootNote;
-    usesKey = std::any_of (p->layers.begin(), p->layers.end(), [] (auto& l) { return l.source.choices[hs::sampleP::amp] == 1; });
+    usesKey = std::any_of (p->layers.begin(), p->layers.end(), [] (auto& l) { return l.usesKey(); });
     if (std::exchange (published, p->sound) != p->sound)
         engine.setPatch (std::move (p));
     ++serial;
@@ -246,6 +246,7 @@ juce::ValueTree EditorView::toTree() const
     t.setProperty ("module", (juce::int64) module, nullptr);
     t.setProperty ("drawing", (juce::int64) drawing, nullptr);
     t.setProperty ("chaos", chaosOpen, nullptr);
+    t.setProperty ("loop", loopOpen, nullptr);
     t.setProperty ("page", chaosPage, nullptr);
     t.setProperty ("shown", shown, nullptr);
     t.setProperty ("scroll", scroll, nullptr);
@@ -272,6 +273,7 @@ EditorView EditorView::fromTree (const juce::ValueTree& t)
     v.module = (juce::uint32) (juce::int64) t["module"];
     v.drawing = (juce::uint32) (juce::int64) t["drawing"];
     v.chaosOpen = t["chaos"];
+    v.loopOpen = t["loop"];
     v.chaosPage = juce::jlimit (0, hs::Chaos::maxPages - 1, (int) t["page"]);
     v.shown = juce::jlimit (0, 2, (int) t["shown"]);
     v.scroll = number (t["scroll"]);

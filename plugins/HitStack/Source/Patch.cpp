@@ -72,6 +72,7 @@ namespace hs
             case Unit::pan:       return std::abs (v) < 0.5f ? juce::String ("C")
                                                              : number (std::abs (v), 0) + (v < 0.0f ? " L" : " R");
             case Unit::count:     return juce::String (juce::roundToInt (v));
+            case Unit::repeats:   return juce::roundToInt (v) == 0 ? juce::String ("Key") : juce::String (juce::roundToInt (v));
             case Unit::degrees:   return juce::String (juce::roundToInt (v)) + juce::String (juce::CharPointer_UTF8 ("\xc2\xb0"));
             case Unit::plain:     break;
         }
@@ -161,12 +162,18 @@ namespace hs
                 { "attackcurve",  "Attack shape",  -1.0f, 1.0f, 0.0f,  S::linear, U::plain, false, "Shape of the attack" },
                 { "decaycurve",   "Decay shape",   -1.0f, 1.0f, 0.35f, S::linear, U::plain, false, "Shape of the decay" },
                 { "releasecurve", "Release shape", -1.0f, 1.0f, 0.35f, S::linear, U::plain, false, "Shape of the release" },
-                { "phase",   "Phase",      0.0f, 360.0f,  0.0f,   S::linear, U::degrees,   false, "Where in its cycle the wave starts, on every hit. With noise: which part of it. Move it with Chaos and no two hits are the same" } },
+                { "phase",   "Phase",      0.0f, 360.0f,  0.0f,   S::linear, U::degrees,   false, "Where in its cycle the wave starts, on every hit. With noise: which part of it. Move it with Chaos and no two hits are the same" },
+                { "loopstart",   "Loop start",  0.0f, 100.0f,   0.0f,     S::linear, U::percent, true, "Where in the file the loop begins. An envelope or Chaos moves it on from one round to the next" },
+                { "looplength",  "Loop length", 1.0f, 20000.0f, 20000.0f, S::log,    U::ms,      true, "How long one round is, never past the end of the sample. Under 30 ms it turns into a tone. With Sync, envelopes and modulation still bend it from there" },
+                { "loopfade",    "Crossfade",   0.0f, 500.0f,   5.0f,     S::cubic,  U::ms,      false, "How long the end of one round and the start of the next overlap. 0 is a hard cut" },
+                { "looprepeats", "Rounds",      0.0f, 64.0f,    0.0f,     S::linear, U::repeats, false, "How often it goes round before the rest of the sample plays. Key: for as long as the key is held" } },
               { { "reverse",  "Direction", { "Forward", "Reverse" }, 0 },
                 { "keytrack", "Notes", { "Fixed", "Follow" }, 1 },
                 { "sync",     "Sync", { "Off", "1/64", "1/32", "1/16T", "1/16", "1/8T", "1/8", "1/4" }, 0 },
                 { "amp",      "Level", { "Fades", "ADSR" }, 0 },
-                { "stretch",  "Length", { "Tape", "Clean", "Smooth", "Grains short", "Grains long" }, 0 } },
+                { "stretch",  "Length", { "Tape", "Clean", "Smooth", "Grains short", "Grains long" }, 0 },
+                { "loop",     "Loop", { "Off", "Sustain", "Loop" }, 0 },
+                { "loopsync", "Loop sync", { "Free", "1/64", "1/32", "1/16T", "1/16", "1/8T", "1/8", "1/4", "1/2", "1/1" }, 0 } },
               sampleP::stretch, { sampleP::pitch, sampleP::length, sampleP::gain },
               { { false, sampleP::delay }, { true, sampleP::sync }, { true, sampleP::keytrack }, { true, sampleP::amp } } },
             { "control", "Control", "Level, position and width, wherever you need them in the chain",
@@ -610,6 +617,90 @@ namespace hs
         return const_cast<Module*> (std::as_const (*this).find (moduleId));
     }
 
+    bool Layer::loopsByKey() const
+    {
+        const auto& p = source.params[sampleP::loopRepeats];
+        return loops() && (juce::roundToInt (p.value) == 0 || std::any_of (p.mod.begin(), p.mod.end(), [] (float m) { return m != 0.0f; }));
+    }
+
+    double Layer::playedMs() const
+    {
+        const auto& p = source.params;
+        return sample == nullptr ? 0.0 : sample->lengthMs() * 0.01 * std::max (0.0f, p[sampleP::end].value - p[sampleP::start].value);
+    }
+
+    double Layer::loopLengthMs (double bpm) const
+    {
+        const auto& p = source.params;
+        if (source.choices[sampleP::loopSync] == 0)
+            return p[sampleP::loopLength].value;
+        const bool tape = source.choices[sampleP::stretch] == 0 && sample != nullptr && sample->wave == Wave::none;
+        return noteValueMs (source.choices[sampleP::loopSync], bpm) * (tape ? std::exp2 (p[sampleP::pitch].value / 12.0) : 100.0 / p[sampleP::length].value);
+    }
+
+    void Layer::setLoop (LoopMode mode, double bpm)
+    {
+        auto& p = source.params;
+        const bool reversed = source.choices[sampleP::reverse] == 1;
+        const float whole = (float) playedMs(), from = reversed ? p[sampleP::end].value : p[sampleP::start].value;
+        const bool untouched = p[sampleP::loopLength].value >= whole - 0.5f || p[sampleP::loopLength].value >= defOf (ModuleType::sample).params[sampleP::loopLength].def;
+        source.choices[sampleP::loop] = mode;
+        if (! untouched || mode == loopOff || sample == nullptr)
+            return;
+        const float span = p[sampleP::end].value - p[sampleP::start].value;
+        p[sampleP::loopStart].value = mode == loopFull ? from : from + (reversed ? -0.4f : 0.4f) * span;
+        p[sampleP::loopLength].value = std::max (1.0f, mode == loopFull ? whole : whole * 0.5f);
+        if (mode == loopSustain)
+            findSeam (bpm);
+    }
+
+    void Layer::findSeam (double bpm)
+    {
+        if (sample == nullptr || sample->wave != Wave::none)
+            return;
+        auto& p = source.params;
+        const bool reversed = source.choices[sampleP::reverse] == 1, synced = source.choices[sampleP::loopSync] != 0;
+        const double rate = sample->sampleRate * 0.001;
+        const int length = sample->length();
+        std::vector<float> mono ((size_t) length);
+        for (int i = 0; i < length; ++i)
+            mono[(size_t) i] = 0.5f * (sample->audio.getSample (0, reversed ? length - 1 - i : i) + sample->audio.getSample (1, reversed ? length - 1 - i : i));
+        // In the direction of playback from here on.
+        const auto percent = [&] (float v) { return (reversed ? 100.0 - v : (double) v) * 0.01 * length; };
+        const int first = (int) percent (reversed ? p[sampleP::end].value : p[sampleP::start].value), last = (int) percent (reversed ? p[sampleP::start].value : p[sampleP::end].value);
+        const int size = (int) std::min (loopLengthMs (bpm) * rate, (double) (last - first)), from = juce::jlimit (first, std::max (first, last - 16), (int) percent (p[sampleP::loopStart].value));
+        const int window = (int) juce::jlimit (32.0, 40.0 * rate, std::max (12.0 * rate, (double) p[sampleP::loopFade].value * rate)), half = window / 2;
+        const int reach = std::min (size / 4, (int) (40.0 * rate));   // enough for a cycle of 25 Hz
+
+        const auto alike = [&] (int a, int b)
+        {
+            double ab = 0.0, aa = 1.0e-9, bb = 1.0e-9;
+            for (int i = -half; i < half; ++i)
+            {
+                const float x = juce::isPositiveAndBelow (a + i, length) ? mono[(size_t) (a + i)] : 0.0f, y = juce::isPositiveAndBelow (b + i, length) ? mono[(size_t) (b + i)] : 0.0f;
+                ab += x * y; aa += x * x; bb += y * y;
+            }
+            return 2.0 * ab / (aa + bb);   // the level counts as well
+        };
+        int best = 0;
+        double most = -10.0;
+        for (int move = -reach; move <= reach; ++move)
+        {
+            const int a = synced ? from + move : from, b = from + size + move;
+            if (a < first || b > last || b - a < 8)
+                continue;
+            if (const double score = alike (a, b) - 0.05 * std::abs (move) / std::max (1, reach); score > most)
+            {
+                most = score;
+                best = move;
+            }
+        }
+        if (synced)
+            p[sampleP::loopStart].value = (float) (reversed ? 100.0 - (from + best) * 100.0 / length : (from + best) * 100.0 / length);
+        else
+            p[sampleP::loopLength].value = (float) ((size + best) / rate);
+    }
+
     const Layer* Patch::layerOf (juce::uint32 sourceId) const
     {
         for (auto& l : layers)
@@ -629,8 +720,8 @@ namespace hs
 
     double noteValueMs (int choice, double bpm)
     {
-        static constexpr double beats[] { 0.0, 1.0 / 16.0, 1.0 / 8.0, 1.0 / 6.0, 1.0 / 4.0, 1.0 / 3.0, 1.0 / 2.0, 1.0 };
-        return beats[juce::jlimit (0, 7, choice)] * 60000.0 / juce::jmax (20.0, bpm);
+        static constexpr double beats[] { 0.0, 1.0 / 16.0, 1.0 / 8.0, 1.0 / 6.0, 1.0 / 4.0, 1.0 / 3.0, 1.0 / 2.0, 1.0, 2.0, 4.0 };
+        return beats[juce::jlimit (0, 9, choice)] * 60000.0 / juce::jmax (20.0, bpm);
     }
 
     //==============================================================================

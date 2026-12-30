@@ -50,7 +50,7 @@ namespace hs::ui
         void refreshSounds();
         std::unique_ptr<juce::TextButton> draw;   // EQ: opens its curve in the big display
         juce::TextButton remove { "x" };
-        std::unique_ptr<juce::TextButton> backwards;   // Sample only
+        std::unique_ptr<juce::TextButton> backwards, loop;   // Sample only
     };
 
     // The chain of the current layer in one row, eight blocks wide. Longer chains scroll: the bar below (its room is

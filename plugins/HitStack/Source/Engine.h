@@ -33,7 +33,8 @@ namespace hs
     struct PatchUsage
     {
         bool note = false, velocity = false, tempo = false, gate = false, chaos = false;
-        float releaseMs = 0.0f;   // the longest release
+        bool loops = false;       // some layer goes round until the key is let go: held, the sound has no end
+        float releaseMs = 0.0f;   // the longest release, 0 = nothing fades when the key is let go
         std::array<bool, numMacros> macros {};
         bool everyHitDiffers() const { return note || velocity; }
         static PatchUsage of (const Patch&);
@@ -139,6 +140,9 @@ namespace hs
             std::vector<float> left, right;   // right is empty when both sides are the same
             const std::vector<float>& rightSide() const { return right.empty() ? left : right; }
             int ahead = 0;           // HitRenderer::ahead
+            PatchPtr patch;          // what it was made from, for a voice that has to go on live
+            bool partial = false;    // only the beginning of a held loop: whoever gets to the end goes on live
+            size_t margin() const { return partial ? left.size() / 3 : 0; }
             std::atomic<bool> once { false };   // made for one sounding hit only, dropped after it
             juce::uint32 made = 0;
             std::atomic<int> users { 0 };
@@ -169,6 +173,7 @@ namespace hs
             std::atomic<bool> abandoned { false };
             std::atomic<size_t> voicePosition { 0 };
             HitKey key;
+            Stored* from = nullptr;  // counted as a user until its patch has been read
             std::unique_ptr<HitRenderer> renderer;
             size_t position = 0;
         };
@@ -190,6 +195,7 @@ namespace hs
             std::unique_ptr<HitRenderer> own;   // offline only
             HitKey played;
             size_t position = 0;
+            bool fades = false;          // some layer has a release
             bool gated = false;          // the patch listens to when the key is let go
             float releaseMs = 0.0f;
             // Let go while playing from a render, and there is none yet for this note length: it fades until the live
@@ -215,14 +221,15 @@ namespace hs
         std::unique_ptr<Stored> remove (int index);    // with storeLock held
         bool drawPreview (std::unique_lock<std::mutex>&);
         bool relieve (std::unique_lock<std::mutex>&);
-        std::unique_ptr<Stored> renderHit (const Patch&, const HitKey&, double sampleRate, bool abortWhenStale);
+        std::unique_ptr<Stored> renderHit (const PatchPtr&, const HitKey&, double sampleRate, bool abortWhenStale, size_t most = 0);   // most: samples, 0 = to the end
+        size_t neededOf (const HitKey&) const;         // of a held loop: as long as such keys were held lately and a bit; 0 = all of it
         void store (std::unique_ptr<Stored>);
         void collectGarbage();
         Stored* findStored (const HitKey&);            // call with storeLock held
 
         void handle (const juce::MidiMessage&, int offset, const Settings&, double bpm, bool offline);
         void noteOn (int note, int velocity, int variant, const Settings&, double bpm, bool offline);
-        void renderVoices (float* left, float* right, int count);
+        void renderVoices (float* left, float* right, int count, bool offline);
         void renderVoice (Voice&, float* left, float* right, int count);
         void followMacros (const Settings&, int numSamples, bool offline);
         void goLive (Voice&, bool offline);
@@ -302,6 +309,7 @@ namespace hs
         bool previewRunning = false;
         // Pictures may take a part of one core only, a smaller one while something plays.
         double nextPreview = 0.0;
+        double handOverMs = 0.0;                       // what copying the last picture took
         std::atomic<bool> sounding { false };
         PreviewPtr preview;
         std::atomic<int> previewSerial { 0 }, passes { 0 };

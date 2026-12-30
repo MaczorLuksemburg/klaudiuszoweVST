@@ -24,7 +24,7 @@ namespace hs
 {
     constexpr int maxLayers  = 8;
     constexpr int maxModules = 24;   // effects per layer
-    constexpr int maxParams  = 18;
+    constexpr int maxParams  = 22;
     constexpr int numMacros  = 4;
 
     // Modulation sources, read once per hit. Macros and velocity run 0..1, key (two octaves around the root) and chaos -1..1.
@@ -33,7 +33,7 @@ namespace hs
     using SourceValues = std::array<float, numSources>;
 
     enum class Scale { linear, log, cubic };
-    enum class Unit { plain, count, semitones, dB, percent, ms, seconds, hz, ratio, pan, degrees };
+    enum class Unit { plain, count, repeats, semitones, dB, percent, ms, seconds, hz, ratio, pan, degrees };
 
     struct ParamDef
     {
@@ -89,8 +89,8 @@ namespace hs
 
     // Parameter and choice positions inside each module.
     namespace sampleP { enum { pitch, gain, delay, start, end, fadeIn, fadeOut, fadeInCurve, fadeOutCurve,
-                                     length, attack, decay, sustain, release, attackCurve, decayCurve, releaseCurve, phase };
-                              enum { reverse, keytrack, sync, amp, stretch }; }
+                                     length, attack, decay, sustain, release, attackCurve, decayCurve, releaseCurve, phase, loopStart, loopLength, loopFade, loopRepeats };
+                              enum { reverse, keytrack, sync, amp, stretch, loop, loopSync }; }
     namespace ctrlP   { enum { volume, pan, width };                              enum { polarity }; }
     namespace distP   { enum { drive, bias, lowKeep, tone, out, mix };            enum { mode }; }
     namespace compP   { enum { threshold, ratio, attack, release, makeup, mix };  enum { lookahead }; }
@@ -105,6 +105,8 @@ namespace hs
     namespace fmP     { enum { depth, tone, mix, spread }; }
     namespace amP     { enum { level, carrier, tone, mix }; }
     namespace modP    { enum { taken, uses }; }   // the choices of both
+
+    enum LoopMode { loopOff, loopSustain, loopFull };   // sustain: only the sample goes round. full: the layer's envelopes start over with it
 
     // Straight at 0, bent either way towards -1 and 1.
     float bend (float x, float curve);
@@ -161,7 +163,7 @@ namespace hs
         juce::uint32 id = 0;      // unique in a patch, so the editor can follow a block when it moves
         bool on = true;
         std::array<Param, maxParams> params;
-        std::array<int, 5> choices {};
+        std::array<int, 7> choices {};
         juce::uint32 listensTo = 0;      // FM and AM: whose sound moves this one, as the id of that layer's Sample block; 0 = its own
         std::vector<ShapePoint> shape;   // distortion "Draw" curve, 0..1 both ways, mirrored for negative input
 
@@ -224,6 +226,15 @@ namespace hs
         Module source;
         std::vector<Module> effects;
         bool operator== (const Layer&) const = default;
+        bool loops() const { return source.choices[sampleP::loop] != loopOff; }
+        bool loopsByKey() const;   // it may go round until the key is let go
+        bool usesKey() const { return source.choices[sampleP::amp] == 1 || loopsByKey(); }
+        // From Off the first time: a region that suits the mode. Sustain takes a part of the middle, Loop all of it.
+        void setLoop (LoopMode, double bpm);
+        // Moves the end of the loop (with Loop sync: its start) a little, to where both sides of the turn look most alike.
+        void findSeam (double bpm);
+        double playedMs() const;               // of the file, between start and end
+        double loopLengthMs (double bpm) const;   // of the file, as the knobs are
     };
 
     struct Patch

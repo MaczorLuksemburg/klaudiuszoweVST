@@ -178,6 +178,8 @@ namespace hs::ui
             ms = std::max (ms, delayMs + fileMs() - trimmedBefore());
         if (usesKey())
             ms = std::max (ms, (delayMs + gateMs() + adsr().release) * 1.03);
+        else if (const auto* l = layer(); l != nullptr && l->usesKey())
+            ms = std::max (ms, (delayMs + gateMs()) * 1.03);
         return ms;
     }
 
@@ -357,6 +359,21 @@ namespace hs::ui
                     && ui.audibleMs < whenTravelled (playedMs()) + 5.0)
                     g.fillRect (r.withLeft (to));
                 usesKey() ? drawAdsr (g) : drawFades (g);
+                if (l->usesKey())
+                    drawGate (g);
+                // Where it turns: fainter the closer together, the lane shows the rest.
+                if (const auto* list = turns())
+                {
+                    float before = xOf (delayMs + loopStartMs());
+                    for (auto& t : *list)
+                    {
+                        const float x = xOf (delayMs + turnMs (t)), alpha = juce::jlimit (0.0f, 0.4f, (x - std::exchange (before, x) - 8.0f) / 100.0f);
+                        if (alpha <= 0.0f || x < r.getX() || x > r.getRight())
+                            continue;
+                        g.setColour (colours::wave.withAlpha (alpha));
+                        g.fillRect (x, r.getY(), 1.0f, r.getHeight());
+                    }
+                }
             }
 
             if (patch->layers.empty())
@@ -417,9 +434,84 @@ namespace hs::ui
                 const auto r = plot().reduced (0.0f, 12.0f);
                 return juce::Rectangle<float> (size, size).withCentre ({ xOf (delayMs + a.attack + a.decay), r.getBottom() - a.sustain * r.getHeight() });
             }
+            case Handle::loopStart:
+            case Handle::loopEnd:
+            case Handle::loopBar:
+            {
+                if (! loops())
+                    return {};
+                const float from = xOf (delayMs + loopStartMs()), to = std::max (from + 2.0f, xOf (delayMs + loopEndMs())), grip = 8.0f;
+                const bool narrow = to - from < 3.0f * grip;   // then they stand outside
+                const juce::Rectangle<float> bar (from, trimHeight + 1.0f, to - from, laneHeight - 4.0f);
+                return h == Handle::loopBar ? bar : h == Handle::loopStart ? bar.withX (narrow ? from - grip : from).withWidth (grip) : bar.withX (narrow ? to : to - grip).withWidth (grip);
+            }
             case Handle::none:    break;
         }
         return {};
+    }
+
+    //==============================================================================
+    double WaveEditor::loopFrom() const
+    {
+        const auto& l = *layer();
+        const double at = sampleValue (sampleP::loopStart) * 0.01 * fileMs(), before = trimmedBefore();
+        return juce::jlimit (0.0, playedMs(), (l.source.choices[sampleP::reverse] == 1 ? fileMs() - at : at) - before);
+    }
+
+    double WaveEditor::loopFileMs() const { return layer()->loopLengthMs (ui.processor.viewHit().input (*patch).bpm); }
+    double WaveEditor::loopStartMs() const { return whenTravelled (loopFrom()); }
+
+    double WaveEditor::loopEndMs() const
+    {
+        if (synced())
+            return loopStartMs() + noteValueMs (layer()->source.choices[sampleP::loopSync], ui.processor.viewHit().input (*patch).bpm);
+        return whenTravelled (std::min (playedMs(), loopFrom() + loopFileMs()));
+    }
+
+    void WaveEditor::setLoop (double from, double length, const char* gesture)
+    {
+        const double at = trimmedBefore() + from;
+        const float percent = (float) ((layer()->source.choices[sampleP::reverse] == 1 ? fileMs() - at : at) / fileMs() * 100.0);
+        if (! synced())
+            setSample (sampleP::loopLength, (float) length, gesture);
+        setSample (sampleP::loopStart, percent, gesture);
+    }
+
+    const std::vector<TimeMap::Turn>* WaveEditor::turns() const
+    {
+        const auto& p = ui.preview;
+        return loops() && p != nullptr && p->layer == ui.layer && ! p->traces.turns.empty() ? &p->traces.turns : nullptr;
+    }
+
+    double WaveEditor::turnMs (const TimeMap::Turn& t) const { return (double) t.at * 1000.0 / ui.preview->sampleRate; }
+
+    void WaveEditor::drawLane (juce::Graphics& g)
+    {
+        const auto bar = handleArea (Handle::loopBar);
+        const bool ends = ! synced();
+        const auto lit = [this] (Handle h) { return h == hoverHandle || (h == handle && drag == Drag::handle); };
+
+        // The rounds as they are played.
+        if (const auto* list = turns())
+        {
+            g.setColour (colours::wave.withAlpha (0.16f));
+            const float gap = list->size() < 2 || xOf (turnMs ((*list)[1])) - xOf (turnMs ((*list)[0])) > 6.0f ? 1.0f : 0.0f;
+            const double size = loopEndMs() - loopStartMs();
+            for (size_t i = 0; i < list->size(); ++i)
+            {
+                const float from = xOf (delayMs + turnMs ((*list)[i]));
+                const float to = xOf (delayMs + (i + 1 < list->size() ? turnMs ((*list)[i + 1]) : std::min (turnMs ((*list)[i]) + size, ui.audibleMs)));
+                g.fillRect (juce::Rectangle<float>::leftTopRightBottom (from + gap, bar.getY(), std::max (from + gap, to), bar.getBottom()));
+            }
+        }
+        g.setColour (colours::wave.withAlpha (lit (Handle::loopBar) ? 0.6f : 0.4f));
+        g.fillRect (bar);
+        for (auto h : { Handle::loopStart, Handle::loopEnd })
+            if (ends || h == Handle::loopStart)
+            {
+                g.setColour (lit (h) ? palette().text : colours::wave);
+                g.fillRect (h == Handle::loopStart ? handleArea (h).withLeft (handleArea (h).getX()).withWidth (4.0f) : handleArea (h).withTrimmedLeft (4.0f));
+            }
     }
 
     Adsr WaveEditor::adsr() const
@@ -428,11 +520,23 @@ namespace hs::ui
                  sampleValue (sampleP::attackCurve), sampleValue (sampleP::decayCurve), sampleValue (sampleP::releaseCurve) };
     }
 
-    const std::vector<WaveEditor::Handle>& WaveEditor::handles() const
+    std::vector<WaveEditor::Handle> WaveEditor::handles() const
     {
-        static const std::vector<Handle> fades { Handle::fadeIn, Handle::fadeOut, Handle::start, Handle::end },
-                                         key { Handle::decay, Handle::attack, Handle::release, Handle::gate, Handle::start, Handle::end };
-        return usesKey() ? key : fades;
+        std::vector<Handle> h;
+        if (usesKey())
+            h = { Handle::decay, Handle::attack, Handle::release, Handle::gate, Handle::start, Handle::end };
+        else
+            h = { Handle::fadeIn, Handle::fadeOut, Handle::start, Handle::end };
+        if (const auto* l = layer(); l != nullptr && l->usesKey() && ! usesKey())
+            h.insert (h.begin() + 2, Handle::gate);
+        if (loops())
+        {
+            h.push_back (Handle::loopStart);
+            if (! synced())
+                h.push_back (Handle::loopEnd);
+            h.push_back (Handle::loopBar);
+        }
+        return h;
     }
 
     int WaveEditor::curveOf (Handle h)
@@ -444,14 +548,15 @@ namespace hs::ui
             case Handle::attack:  return sampleP::attackCurve;
             case Handle::decay:   return sampleP::decayCurve;
             case Handle::release: return sampleP::releaseCurve;
-            case Handle::none: case Handle::start: case Handle::end: case Handle::gate: break;
+            case Handle::none: case Handle::start: case Handle::end: case Handle::gate:
+            case Handle::loopStart: case Handle::loopEnd: case Handle::loopBar: break;
         }
         return -1;
     }
 
     void WaveEditor::drawStrip (juce::Graphics& g)
     {
-        const auto strip = getLocalBounds().toFloat().withHeight (stripHeight);
+        const auto strip = getLocalBounds().toFloat().withHeight (stripHeight());
         const auto* l = layer();
         if (l == nullptr || l->sample == nullptr)
             return;
@@ -462,10 +567,12 @@ namespace hs::ui
         g.setColour (palette().panel);
         g.fillRoundedRectangle (juce::Rectangle<float>::leftTopRightBottom (start, 6.0f, end, 12.0f), 3.0f);
 
-        for (auto h : juce::Array<Handle> (handles().data(), (int) handles().size()))
+        if (loops())
+            drawLane (g);
+        for (auto h : handles())
         {
-            if (h == Handle::decay)
-                continue;   // it is in the plot
+            if (h == Handle::decay || h >= Handle::loopStart)
+                continue;   // it is in the plot, or in the lane
             const auto a = handleArea (h);
             const bool lit = h == hoverHandle || (h == handle && (drag == Drag::handle || drag == Drag::handleBend));
             g.setColour (lit ? palette().text : h == Handle::start || h == Handle::end ? palette().textDim : colours::wave);
@@ -548,9 +655,6 @@ namespace hs::ui
         g.setColour (colours::plot.withAlpha (0.35f));
         g.fillPath (shade);
 
-        const float x = xOf (delayMs + gate), dashes[] { 4.0f, 4.0f };
-        g.setColour (palette().textDim);
-        g.drawDashedLine ({ x, plot().getY(), x, plot().getBottom() }, dashes, 2, 1.0f);
         g.setColour (colours::wave.withAlpha (0.9f));
         g.strokePath (line, juce::PathStrokeType (1.5f));
 
@@ -561,11 +665,21 @@ namespace hs::ui
         g.fillRect (handleArea (Handle::decay));
     }
 
+    // Where the key of the example note is let go.
+    void WaveEditor::drawGate (juce::Graphics& g)
+    {
+        const float x = xOf (delayMs + gateMs()), dashes[] { 4.0f, 4.0f };
+        g.setColour (palette().textDim);
+        g.drawDashedLine ({ x, plot().getY(), x, plot().getBottom() }, dashes, 2, 1.0f);
+    }
+
     void WaveEditor::drawHandleValue (juce::Graphics& g)
     {
         const auto h = drag == Drag::handle || drag == Drag::handleBend ? handle : drag == Drag::none ? hoverHandle : Handle::none;
         const auto* l = layer();
-        if (h == Handle::none || l == nullptr || l->sample == nullptr || (usesKey() ? h == Handle::fadeIn || h == Handle::fadeOut : h > Handle::fadeOut))
+        if (h == Handle::none || l == nullptr || l->sample == nullptr)
+            return;
+        if (const auto used = handles(); std::find (used.begin(), used.end(), h) == used.end())
             return;
         const auto value = [this] (int p)
         {
@@ -583,6 +697,9 @@ namespace hs::ui
             case Handle::decay:   text = value (sampleP::decay) + "   " + value (sampleP::sustain); break;
             case Handle::release: text = value (sampleP::release); break;
             case Handle::gate:    text = "Key held " + juce::String (juce::roundToInt (ui.processor.gateMs.load())) + " ms, for Play, WAV and this picture"; break;
+            case Handle::loopStart: text = value (sampleP::loopStart); break;
+            case Handle::loopEnd:   text = value (sampleP::loopLength); break;
+            case Handle::loopBar:   text = value (sampleP::loopStart) + (synced() ? juce::String() : "   " + value (sampleP::loopLength)); break;
             case Handle::none:    break;
         }
         const auto font = klaud::font (13.0f);
@@ -601,7 +718,8 @@ namespace hs::ui
         if (drawn() != nullptr)
             return Handle::none;
         for (auto h : handles())
-            if (h == Handle::decay ? handleArea (h).expanded (2.0f).contains (p) : p.y <= stripHeight && handleArea (h).expanded (2.0f, 4.0f).contains (p))
+            if (h == Handle::decay ? handleArea (h).expanded (2.0f).contains (p) : h >= Handle::loopStart ? handleArea (h).expanded (1.0f, 2.0f).contains (p)
+                                   : p.y < trimHeight && handleArea (h).expanded (2.0f, 4.0f).contains (p))
                 return h;
         return Handle::none;
     }
@@ -673,8 +791,47 @@ namespace hs::ui
             }
             visit (msAt (x));
         }
-        g.setColour (colours::edit.withAlpha (alpha));
-        g.strokePath (line, juce::PathStrokeType (2.2f, juce::PathStrokeType::curved));
+        // With a loop that takes the envelopes along: what comes after the loop only plays once it is over, and every
+        // round repeats what is in it.
+        if (loops() && layer()->source.choices[sampleP::loop] == loopFull)
+        {
+            const float to = xOf (delayMs + loopEndMs());
+            {
+                juce::Graphics::ScopedSaveState inside (g);
+                g.reduceClipRegion (r.withRight (to).toNearestInt());
+                g.setColour (colours::edit.withAlpha (alpha));
+                g.strokePath (line, juce::PathStrokeType (2.2f, juce::PathStrokeType::curved));
+            }
+            {
+                juce::Graphics::ScopedSaveState beyond (g);
+                g.reduceClipRegion (r.withLeft (to).toNearestInt());
+                g.setColour (colours::edit.withAlpha (alpha * 0.28f));
+                g.strokePath (line, juce::PathStrokeType (1.5f, juce::PathStrokeType::curved));
+            }
+            if (const auto* list = turns(); list != nullptr && (loopEndMs() - loopStartMs()) / (viewEnd - viewStart) * r.getWidth() > 4.0)
+            {
+                juce::Path rounds;
+                bool drawing = false;
+                const double rate = ui.preview->sampleRate * 0.001;
+                size_t turn = 0;
+                for (float x = std::max (r.getX(), xOf (delayMs + turnMs (list->front()))); x <= std::min (r.getRight(), xOf (delayMs + ui.audibleMs)); x += 1.0f)
+                {
+                    const double t = msAt (x) - delayMs;
+                    const auto before = turn;
+                    while (turn + 1 < list->size() && turnMs ((*list)[turn + 1]) <= t)
+                        ++turn;
+                    const juce::Point<float> at { x, yOf (env.offsetAt ((float) (t - (double) (*list)[turn].back / rate))) };
+                    ! std::exchange (drawing, true) || turn != before ? rounds.startNewSubPath (at) : rounds.lineTo (at);
+                }
+                g.setColour (colours::edit.withAlpha (alpha * 0.6f));
+                g.strokePath (rounds, juce::PathStrokeType (1.6f));
+            }
+        }
+        else
+        {
+            g.setColour (colours::edit.withAlpha (alpha));
+            g.strokePath (line, juce::PathStrokeType (2.2f, juce::PathStrokeType::curved));
+        }
 
         // The scale: how far from the knob the edges are.
         g.setFont (klaud::font (12.0f));
@@ -1075,7 +1232,7 @@ namespace hs::ui
             hoverHandle = h;
             repaint();
         }
-        setMouseCursor (h == Handle::decay ? juce::MouseCursor::DraggingHandCursor
+        setMouseCursor (h == Handle::decay || h == Handle::loopBar ? juce::MouseCursor::DraggingHandCursor
                       : h != Handle::none ? juce::MouseCursor::LeftRightResizeCursor
                       : ! (drawn() != nullptr ? curvePlot() : plot()).contains (e.position) ? juce::MouseCursor::NormalCursor
                       : now >= 0 ? juce::MouseCursor::DraggingHandCursor
@@ -1191,6 +1348,11 @@ namespace hs::ui
             dragStartValue = drag == Drag::handleBend ? sampleValue (curveOf (handle))
                                                       : (float) trimmedBefore();
             dragViewStart = viewStart;
+            if (loops())
+            {
+                dragLoopFrom = loopFrom();
+                dragLoopLength = std::min (loopFileMs(), playedMs() - dragLoopFrom);
+            }
             return;
         }
         if (! plot().contains (e.position))
@@ -1359,6 +1521,23 @@ namespace hs::ui
                     setSample (sampleP::decay, (float) ms - sampleValue (sampleP::attack), "decay");
                     setSample (sampleP::sustain, 100.0f * (r.getBottom() - e.position.y) / r.getHeight(), "decay");
                 }
+                else if (handle >= Handle::loopStart)
+                {
+                    if (! moved)
+                        return;
+                    // The file runs under the mouse at the speed it is played.
+                    const double all = playedMs(), least = std::min (1.0, all), grabbed = ms - e.getDistanceFromDragStartX() * perPixel;
+                    const double by = travelledAt (std::max (0.0, ms)) - travelledAt (std::max (0.0, grabbed));
+                    if (handle == Handle::loopEnd)
+                        setSample (sampleP::loopLength, (float) juce::jlimit (least, std::max (least, all - dragLoopFrom), dragLoopLength + by), "loop");
+                    else if (handle == Handle::loopStart && ! synced())
+                    {
+                        const double from = juce::jlimit (0.0, std::max (0.0, dragLoopFrom + dragLoopLength - least), dragLoopFrom + by);
+                        setLoop (from, dragLoopFrom + dragLoopLength - from, "loop");
+                    }
+                    else
+                        setLoop (juce::jlimit (0.0, std::max (0.0, all - (synced() ? least : dragLoopLength)), dragLoopFrom + by), dragLoopLength, "loop");
+                }
                 else if (handle == Handle::end)
                 {
                     const double stop = juce::jlimit (before + shortest, file, before + travelledAt (std::max (0.0, ms)));
@@ -1459,6 +1638,10 @@ namespace hs::ui
             case Handle::decay:   setSample (sampleP::sustain, 100.0f, ""); break;
             case Handle::release: setSample (sampleP::release, defOf (ModuleType::sample).params[sampleP::release].def, ""); break;
             case Handle::gate:    ui.processor.gateMs = 250.0f; repaint(); break;
+            case Handle::loopStart: case Handle::loopEnd: case Handle::loopBar:   // all of it
+                setLoop (0.0, playedMs(), "whole loop");
+                ui.processor.endGesture();
+                break;
             case Handle::none:    break;
         }
     }
@@ -1473,7 +1656,7 @@ namespace hs::ui
             refresh();
             return;
         }
-        if (! plot().expanded (0.0f, stripHeight).contains (e.position))
+        if (! plot().expanded (0.0f, stripHeight()).contains (e.position))
             return;
         const double span = viewEnd - viewStart;
         if (e.mods.isShiftDown() || std::abs (wheel.deltaX) > std::abs (wheel.deltaY))

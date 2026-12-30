@@ -3,6 +3,7 @@
 #include "Blocks.h"
 #include "ChaosPanel.h"
 #include "DragOut.h"
+#include "LoopPanel.h"
 #include "WaveEditor.h"
 
 // Everything is laid out at a fixed base size and scaled as a whole when the window resizes.
@@ -24,6 +25,7 @@ public:
     hs::ui::ChainView& chainView() { return chain; }
     hs::ui::DragOut& wavButton() { return dragOut; }
     hs::ui::ChaosPanel& chaosPanel() { return chaos; }
+    hs::ui::LoopPanel& loopPanel() { return loop; }
 
 private:
     void dragOperationEnded (const juce::DragAndDropTarget::SourceDetails&) override
@@ -50,11 +52,12 @@ private:
     hs::ui::EditBar bar;
     hs::ui::WaveEditor wave;
     hs::ui::ChaosPanel chaos;
+    hs::ui::LoopPanel loop;
     hs::ui::ChainView chain;
     std::vector<std::unique_ptr<hs::ui::LayerStrip>> strips;
     std::vector<std::unique_ptr<hs::ui::SourceTile>> sources;
 
-    int seenPatch = -1, seenSelection = -1, seenLayer = -2, seenPreview = -1, seenLayers = 0, laidOutLayers = 0, seenLoads = 0;
+    int seenPatch = -1, seenSelection = -1, seenLayer = -2, seenPreview = -1, seenLayers = 0, laidOutLayers = 0, seenLoads = 0, seenLength = 0;
     int shown = 0;                 // both, original, wet
     EditorView kept;
     bool restored = false;         // not before that: the empty start would be taken for the user's view

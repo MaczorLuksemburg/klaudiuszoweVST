@@ -20,6 +20,28 @@ namespace hs
         int gate = -1;            // the key is let go after this many blocks of 64 samples; -1 = it is held
     };
 
+    // The envelopes' own time in a layer that loops: with every round it goes back to where the loop began. Blocks further down
+    // the chain still ask for moments before the last turn, so the turns are kept.
+    struct TimeMap
+    {
+        struct Turn { juce::int64 at = 0, back = 0; int fade = 0; };   // from `at` on, envelopes are `back` samples behind the clock
+        static constexpr size_t most = 4096;
+        std::vector<Turn> turns;
+
+        void prepare() { turns.reserve (most); }
+        void add (Turn t)
+        {
+            if (turns.size() == turns.capacity())
+                turns.erase (turns.begin(), turns.begin() + (std::ptrdiff_t) (turns.size() / 2));   // never allocates
+            turns.push_back (t);
+        }
+        int before (juce::int64 time) const   // the turn that rules at a time, -1 = none yet
+        {
+            const auto next = std::upper_bound (turns.begin(), turns.end(), time, [] (juce::int64 t, const Turn& u) { return t < u.at; });
+            return (int) (next - turns.begin()) - 1;
+        }
+    };
+
     // One parameter during a hit: a constant, or a value per sample when an envelope is drawn or a macro is moving.
     class ParamPlayer
     {
@@ -30,11 +52,21 @@ namespace hs
         bool isConstant() const { return ! hasEnvelope && rampLeft == 0; }
         float value() const     { return constant; }                    // constant parameters only
         void fill (float* dest, juce::int64 time, int count);           // time in samples since the layer started
+        void setMap (const TimeMap* m) { map = m; }
+
+        // To fill the rest of a block again after a turn in the middle of it.
+        struct Ramp { float base, constant; int left; };
+        Ramp ramp() const { return { base, constant, rampLeft }; }
+        void backTo (const Ramp&, int samplesOn);
 
     private:
         struct Segment { double start; float from, to, curve, scale; double inverseLength; };
 
+        float offsetAt (double time) const;
+        static float offsetIn (const Segment&, double time);
+
         const ParamDef* def = nullptr;
+        const TimeMap* map = nullptr;
         Param param;
         std::vector<Segment> segments;
         float firstOffset = 0.0f, constant = 0.0f, base = 0.0f;
@@ -69,6 +101,7 @@ namespace hs
         virtual void moveTo (const SourceValues&);
         virtual void letGo() {}
         virtual void takeRelease (const Patch&) {}
+        void setMap (const TimeMap* m) { for (auto& p : players) p.setMap (m); }   // of its layer, when that loops
         bool draft = false;   // for a picture in motion: the same course of events, without what only the ear notices
         virtual int latency() const { return 0; }
         virtual int tailSamples() const { return 0; }                    // longest silent gap inside its tail
@@ -119,6 +152,7 @@ namespace hs
     struct Traces
     {
         std::map<juce::uint32, std::vector<float>> values;
+        std::vector<TimeMap::Turn> turns;   // of the layer's loop
     };
 
     // What comes into one block of a layer's chain, kept while a knob of that block (or one after it) is turned: all that lies
@@ -145,6 +179,7 @@ namespace hs
         void record (Prefix* p) { recording = p; }              // before start
         void playFrom (const Prefix* p) { prefix = p; }         // before start; made by a chain with the same latency
         int ahead() const { return latency; }
+        bool waitsForKey() const { return loop != loopOff && repeats == 0; }   // after start
         void finishRecording();                                 // also called when a picture ends before the sound does
 
     private:
@@ -157,7 +192,7 @@ namespace hs
         double sampleRate;
         bool draft;
         ParamPlayer pitch, gain, length;
-        std::unique_ptr<Stretcher> stretcher;     // null with Tape
+        std::unique_ptr<Stretcher> stretcher, stretcher2;   // null with Tape; the second one only with a loop
         std::vector<std::unique_ptr<Effect>> effects;
         ChainEnd chainEnd;
         Traces* traces = nullptr;
@@ -169,7 +204,33 @@ namespace hs
         int latency = 0, silenceNeeded = 0;
 
         juce::int64 startTime = 0, clock = 0;
-        double position = 0.0, first = 0.0, last = 0.0, baseRatio = 1.0;
+        // Where the sample is read. After a turn the old place fades out while the new one comes in.
+        struct Head
+        {
+            double position = 0.0;                // in the file, from the start point on
+            double stretched = 0.0, origin = 0.0; // in the stretcher's output, and where that began
+            Stretcher* stretcher = nullptr;
+            bool direct = false;                  // too short a round for the stretcher to do anything: straight from the file
+            juce::int64 back = 0;                 // see TimeMap
+        };
+        void prepareHead (Head&, int from, int count);
+        double loopFrom (float percent) const;
+        bool armed() const { return repeats > 0 ? rounds < repeats - 1 : usesKey || keyDown; }
+        float seam (const Head& older, const Head& newer, int length) const;
+
+        LoopMode loop = loopOff;
+        TimeMap map;
+        ParamPlayer loopStart, loopLength;
+        Head head, older;
+        bool blocky = false;                      // Clean and Smooth, which work in long windows
+        bool inside = false, keyDown = true;
+        int repeats = 0, rounds = 0;              // 0 = as long as the key is held
+        double loopStarts = 0.0, syncSamples = 0.0, syncCarry = 0.0;
+        juce::int64 roundBegan = 0, envelopeBegan = 0;
+        float crossfade = 0.0f, exitLevel = -1.0f, likeness = 0.0f;
+        int crossLeft = 0, crossTotal = 0;
+
+        double first = 0.0, last = 0.0, baseRatio = 1.0;
         float fadeIn = 0.0f, fadeOut = 0.0f, fadeInCurve = 0.0f, fadeOutCurve = 0.0f;
         // Level: the fades, or an ADSR that follows the key.
         bool usesKey = false;
@@ -186,17 +247,16 @@ namespace hs
         Tone::Level brightness;
 
         bool stretching = false;
-        double stretched = 0.0;                   // position in the stretcher's output
         bool reverse = false, sourceEnded = false, done = false;
         int silent = 0;
-        std::array<float, Effect::maxBlock> pitchBuffer {}, gainBuffer {}, lengthBuffer {}, tempL {}, tempR {};
+        std::array<float, Effect::maxBlock> pitchBuffer {}, gainBuffer {}, lengthBuffer {}, loopStartBuffer {}, loopLengthBuffer {}, tempL {}, tempR {};
     };
 
     class HitRenderer
     {
     public:
         static constexpr int block = Effect::maxBlock;
-        static constexpr double maxSeconds = 20.0;
+        static constexpr double maxSeconds = 20.0, maxHeldSeconds = 120.0;   // the second one: loops that wait for the key
 
         // soloLayer >= 0 renders only that layer, without its start delay and without the sum effects (the editor's view).
         HitRenderer (const Patch&, double sampleRate, int soloLayer = -1, bool draft = false);
@@ -223,7 +283,7 @@ namespace hs
         ChainEnd chainEnd;
         Traces* traces = nullptr;
         int latency = 0, silenceNeeded = 0, silent = 0;
-        juce::int64 clock = 0, maxLength;
+        juce::int64 clock = 0, maxLength = 0;
         int gate = -1, blocks = 0;
         bool released = false;
         bool ended = true;

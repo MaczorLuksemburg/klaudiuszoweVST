@@ -14,7 +14,7 @@ struct EditorView
     bool known = false;                   // an editor has been open
     int layer = 0, param = 0;             // -1 = the sum; the selected control
     juce::uint32 module = 0, drawing = 0;
-    bool chaosOpen = false;
+    bool chaosOpen = false, loopOpen = false;
     int chaosPage = 0, shown = 0;         // both, original, wet
     double scroll = 0.0;                  // of the chain
     struct Zoom { double start = 0.0, end = 0.0; bool operator== (const Zoom&) const = default; };

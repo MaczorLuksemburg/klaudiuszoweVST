@@ -94,6 +94,30 @@ namespace hs::ui
         ++serial;
     }
 
+    void UiState::setLoop (LoopMode mode)
+    {
+        const double bpm = processor.viewHit().input (*processor.getPatch()).bpm;
+        const bool wasOff = layer >= 0 && ! processor.getPatch()->layers[(size_t) layer].loops();
+        processor.edit ([=, l = layer] (Patch& p)
+        {
+            if (l >= 0 && l < (int) p.layers.size())
+                p.layers[(size_t) l].setLoop (mode, bpm);
+        });
+        if (wasOff != (mode == loopOff))
+            ++lengthSerial;
+        if (! wasOff || mode == loopOff || layer < 0)
+            return;
+        // The example note gets long enough to see and hear it go round.
+        const auto patch = processor.getPatch();
+        const auto& l = patch->layers[(size_t) layer];
+        const auto& p = l.source.params;
+        const bool reversed = l.source.choices[sampleP::reverse] == 1;
+        const double before = std::abs (p[sampleP::loopStart].value - (reversed ? p[sampleP::end].value : p[sampleP::start].value)) * 0.01 * l.sample->lengthMs();
+        const double wanted = layerDelayMs() + before + 2.6 * std::min (l.playedMs() - before, l.loopLengthMs (bpm));
+        if (l.loopsByKey() && wanted > processor.gateMs.load())
+            processor.gateMs = (float) std::min (8000.0, wanted);
+    }
+
     void UiState::keepSelectionValid()
     {
         const auto patch = processor.getPatch();

@@ -1517,6 +1517,320 @@ namespace
         expect (std::abs (d.parse ("x3") - 19.0196f) < 0.001f && std::abs (d.parse ("3:2") - 7.01955f) < 0.001f && std::abs (d.parse ("0.5x") + 12.0f) < 0.001f && d.parse ("-7 st") == -7.0f, "pitch can be typed as a ratio");
     }
 
+    void testLooping()
+    {
+        std::cout << "Looping" << std::endl;
+        using P = Patch&;
+        const auto on = [] (Note n) { return std::vector<Note> { n }; };
+        const std::vector<Note> held { { 0, 60, 127 } };
+        const auto loop = [] (Patch& patch, SamplePtr s, LoopMode mode, float startPercent, float ms, float fade = 0.0f, float rounds = 0.0f) -> Layer&
+        {
+            auto& l = patch.addLayer (s);
+            l.source.choices[sampleP::loop] = mode;
+            l.source.params[sampleP::loopStart].value = startPercent;
+            l.source.params[sampleP::loopLength].value = ms;
+            l.source.params[sampleP::loopFade].value = fade;
+            l.source.params[sampleP::loopRepeats].value = rounds;
+            return l;
+        };
+        const auto run = [] (std::function<void (Patch&)> set, int length, const std::vector<Note>& notes)
+        {
+            auto p = make();
+            p->edit (set);
+            return play (*p, length, notes);
+        };
+        const auto roughest = [] (const Buffer& b, int from, int count)
+        {
+            float most = 0.0f;
+            for (int i = from + 2; i < from + count; ++i)
+                most = std::max (most, std::abs (b.getSample (0, i) - 2.0f * b.getSample (0, i - 1) + b.getSample (0, i - 2)));
+            return most;
+        };
+
+        // Ten cycles go round without a seam, and the way out is the rest of the sample.
+        {
+            const auto s = sine (100.0, 24000);
+            const auto out = run ([&] (P patch) { loop (patch, s, loopSustain, 25.0f, 100.0f); }, 192000, { { 0, 60, 127 }, { 100000, 60, 0, false } });
+            const float step = roughest (sine (100.0, 24000)->audio, 0, 24000);
+            expect (std::abs (frequency (out, 40000, 48000) - 100.0) < 0.01 && roughest (out, 0, 99000) < step * 1.1f, "a loop of whole cycles goes on as one tone (roughest "
+                    + juce::String (roughest (out, 0, 99000), 5) + ", the sine itself " + juce::String (step, 5) + ")");
+            int last = 0;
+            for (int i = 0; i < out.getNumSamples(); ++i)
+                if (std::abs (out.getSample (0, i)) > 1.0e-4f)
+                    last = i;
+            // Let go 100000 in: 6000 + 19 x 4800 + 2800, so 24000 - 8800 are left.
+            expect (std::abs (last - (100000 + 15200)) < 40, "letting go plays the rest of the sample to its end (ends at " + juce::String (last) + ")");
+        }
+        // Under 30 ms it is a tone, in tune to the fraction of a sample.
+        {
+            float low = 0.0f;   // little above 3 kHz, so that reading between samples is easy
+            const auto n = makeSample (24000, [&, random = std::make_shared<juce::Random> (3)] (int, int) { return low += 0.2f * (random->nextFloat() * 2.0f - 1.0f - low); });
+            for (float ms : { 5.0f, 2.2727f })
+                for (int note : { 60, 67 })
+                {
+                    const auto out = run ([&] (P patch) { loop (patch, n, loopSustain, 30.0f, ms, 1.0f); }, 96000, on ({ 0, note, 127 }));
+                    const double period = ms * 48.0 / std::exp2 ((note - 60) / 12.0);
+                    double ab = 0.0, aa = 0.0, bb = 0.0;
+                    for (int i = 30000; i < 60000; ++i)
+                    {
+                        const double at = i + period * 60.0;
+                        const auto k = (int) at;
+                        const double f = at - k, b = out.getSample (0, k) * (1.0 - f) + out.getSample (0, k + 1) * f, a = out.getSample (0, i);
+                        ab += a * b; aa += a * a; bb += b * b;
+                    }
+                    expect (ab / std::sqrt (aa * bb) > 0.98, juce::String (ms, 2) + " ms of noise on note " + juce::String (note) + " repeat every " + juce::String (period, 2) + " samples ("
+                            + juce::String (ab / std::sqrt (aa * bb), 3) + ")");
+                }
+        }
+        // The crossfade: no click where the sides don't meet, and noise keeps its level through it.
+        {
+            const auto s = sine (103.7, 48000);
+            const auto hard = run ([&] (P patch) { loop (patch, s, loopSustain, 25.0f, 100.0f, 0.0f); }, 96000, held);
+            const auto soft = run ([&] (P patch) { loop (patch, s, loopSustain, 25.0f, 100.0f, 10.0f); }, 96000, held);
+            expect (roughest (soft, 20000, 60000) < 0.02f * roughest (hard, 20000, 60000), "the crossfade takes the click out (" + juce::String (roughest (hard, 20000, 60000), 4) + " to "
+                    + juce::String (roughest (soft, 20000, 60000), 5) + ")");
+            const auto n = noise (48000);
+            const auto wide = run ([&] (P patch) { loop (patch, n, loopSustain, 25.0f, 100.0f, 50.0f); }, 144000, held);
+            float least = 100.0f, most = -100.0f;
+            for (int k = 0; k < 40; ++k)
+            {
+                double sum = 0.0;
+                for (int round = 0; round < 20; ++round)   // the same place of twenty rounds
+                    sum += std::pow (10.0, rmsDb (wide, 24000 + round * 4800 + k * 120, 480) / 10.0);
+                const float level = (float) (10.0 * std::log10 (sum / 20.0));
+                least = std::min (least, level);
+                most = std::max (most, level);
+            }
+            const auto plainLevel = run ([&] (P patch) { patch.addLayer (n); }, 48000, held);
+            float a = 100.0f, b = -100.0f;
+            for (int k = 0; k < 40; ++k)
+            {
+                a = std::min (a, rmsDb (plainLevel, 12000 + k * 120, 480));
+                b = std::max (b, rmsDb (plainLevel, 12000 + k * 120, 480));
+            }
+            expect (most - least < b - a + 1.5f, "noise keeps its level through it (" + juce::String (most - least, 2) + " dB up and down, the noise itself " + juce::String (b - a, 2) + ")");
+        }
+        // Rounds: 6000 + 4 x 4800 and the rest, with or without the key.
+        {
+            const auto s = makeSample (24000, [] (int, int i) { return i == 6000 ? 1.0f : i == 23999 ? 0.5f : 0.0f; });
+            const auto clicks = [] (const Buffer& b)
+            {
+                std::vector<int> at;
+                for (int i = 0; i < b.getNumSamples(); ++i)
+                    if (std::abs (b.getSample (0, i)) > 0.2f)
+                        at.push_back (i);
+                return at;
+            };
+            const auto four = clicks (run ([&] (P patch) { loop (patch, s, loopSustain, 25.0f, 100.0f, 0.0f, 4.0f); }, 96000, { { 0, 60, 127 }, { 2000, 60, 0, false } }));
+            expect (four == std::vector<int> ({ 6000, 10800, 15600, 20400, 20400 + 17999 }), "four rounds, then the rest, whatever the key does");
+
+            // In time with the song, to the sample, however long the loop goes on.
+            for (double bpm : { 120.0, 133.0, 174.3 })
+            {
+                Patch patch;
+                auto& l = loop (patch, s, loopSustain, 25.0f, 20000.0f);
+                l.source.choices[sampleP::loopSync] = 4;   // 1/16
+                HitRenderer r (patch, sr);
+                HitInput hit;
+                hit.bpm = bpm;
+                r.start (hit);
+                Buffer b (2, 192000);
+                r.render (b.getWritePointer (0), b.getWritePointer (1), b.getNumSamples());
+                const auto at = clicks (b);
+                double worst = 0.0;
+                for (size_t i = 0; i < at.size(); ++i)
+                    worst = std::max (worst, std::abs (at[i] - (6000.0 + (double) i * 60.0 / bpm / 4.0 * sr)));
+                expect (at.size() >= 30 && worst <= 1.0, "1/16 at " + juce::String (bpm) + " bpm: " + juce::String (at.size()) + " rounds, at most " + juce::String (worst, 2) + " samples off");
+            }
+            // Longer than what is left of the sample: silence until the beat.
+            const auto quarter = clicks (run ([&] (P patch) { loop (patch, s, loopSustain, 25.0f, 20000.0f).source.choices[sampleP::loopSync] = 8; }, 120000, held));
+            expect (quarter == std::vector<int> ({ 6000, 23999, 54000, 71999, 102000, 119999 }), "half a bar is longer than the sample: it waits for the beat");
+        }
+        // The two modes: the envelope runs once, or starts over with every round.
+        {
+            const auto dc = makeSample (48000, [] (int, int) { return 0.5f; });
+            const auto envelope = [&] (LoopMode mode)
+            {
+                return run ([&] (P patch) { loop (patch, dc, mode, 25.0f, 100.0f).source.params[sampleP::gain].env = { { { 250.0f, 0.0f, 0.0f }, { 350.0f, -0.3f, 0.0f } }, 1.0f, true }; }, 96000, held);
+            };
+            const auto once = envelope (loopSustain), every = envelope (loopFull);
+            const float low = once.getSample (0, 40000);
+            expect (low < 0.2f && once.getMagnitude (0, 20000, 60000) <= low + 1.0e-4f, "Sustain: the envelope runs once");
+            bool same = true;
+            for (int i = 200; i < 4700; i += 100)
+                for (int round = 1; round < 12; ++round)
+                    same = same && std::abs (every.getSample (0, 12000 + i) - every.getSample (0, 12000 + round * 4800 + i)) < 1.0e-5f;
+            float step = 0.0f;
+            for (int i = 12000; i < 90000; ++i)
+                step = std::max (step, std::abs (every.getSample (0, i) - every.getSample (0, i - 1)));
+            expect (same && every.getSample (0, 12200) > 0.44f && every.getSample (0, 16700) < 0.2f, "Loop: it starts over with every round, the same each time (" + juce::String (every.getSample (0, 12200), 3) + " to " + juce::String (every.getSample (0, 16700), 3) + ")");
+            expect (step < 0.02f, "and its way back doesn't click (" + juce::String (step, 4) + ")");
+
+            // Behind a block with latency it turns at the same moment.
+            const auto behind = run ([&] (P patch)
+            {
+                auto& l = loop (patch, dc, loopFull, 25.0f, 100.0f);
+                l.effects.push_back (Module::create (ModuleType::compressor, 50));
+                l.effects[0].choices[compP::lookahead] = 3;
+                l.effects[0].params[compP::mix].value = 0.0f;
+                l.effects.push_back (Module::create (ModuleType::control, 51));
+                l.effects[1].params[ctrlP::volume].env = { { { 250.0f, 0.0f, 0.0f }, { 350.0f, -0.3f, 0.0f } }, 1.0f, true };
+            }, 96000, held);
+            int up = 0, upThere = 0;
+            for (int i = 16700; i < 17100; ++i)
+            {
+                if (up == 0 && every.getSample (0, i) > 0.4f) up = i;
+                if (upThere == 0 && behind.getSample (0, i) > 0.4f) upThere = i;
+            }
+            expect (up > 0 && std::abs (up - upThere) <= 48, "an effect behind a lookahead turns back at the same moment (" + juce::String (up) + ", " + juce::String (upThere) + ")");
+
+            // ADSR: it goes round to the end of the release, and the ADSR never starts over.
+            const auto keyed = run ([&] (P patch)
+            {
+                auto& l = loop (patch, dc, loopFull, 25.0f, 100.0f, 5.0f);
+                l.source.choices[sampleP::amp] = 1;
+                l.source.params[sampleP::attack].value = 100.0f;
+                l.source.params[sampleP::sustain].value = 100.0f;
+                l.source.params[sampleP::release].value = 500.0f;
+            }, 192000, { { 0, 60, 127 }, { 120000, 60, 0, false } });
+            expect (std::abs (keyed.getSample (0, 100000) - 0.5f) < 0.005f && keyed.getSample (0, 120000 + 12000) > 0.05f && keyed.getMagnitude (0, 120000 + 24100, 40000) == 0.0f,
+                    "with ADSR it goes round until the release is over");
+
+            // An envelope on the length: ever faster in Sustain.
+            const auto s = makeSample (48000, [] (int, int i) { return i == 12010 ? 1.0f : 0.0f; });
+            const auto rush = run ([&] (P patch) { loop (patch, s, loopSustain, 25.0f, 200.0f).source.params[sampleP::loopLength].env = { { { 250.0f, 0.0f, 0.0f }, { 2000.0f, -0.3f, 0.0f } }, 1.0f, true }; }, 96000, held);
+            std::vector<int> at;
+            for (int i = 0; i < 96000; ++i)
+                if (rush.getSample (0, i) > 0.2f && (at.empty() || i - at.back() > 20))
+                    at.push_back (i);
+            bool faster = at.size() > 12;
+            for (size_t i = 2; i < at.size(); ++i)
+                faster = faster && at[i] - at[i - 1] <= at[i - 1] - at[i - 2] + 1;
+            expect (faster, "an envelope on the length makes it faster and faster (" + juce::String (at.size()) + " rounds)");
+        }
+        // Everything a layer can be: backwards, stretched, a wave.
+        {
+            const auto s = sine (100.0, 48000);
+            const auto back = run ([&] (P patch) { loop (patch, s, loopSustain, 75.0f, 100.0f).source.choices[sampleP::reverse] = 1; }, 96000, held);
+            expect (std::abs (frequency (back, 20000, 48000) - 100.0) < 0.02 && roughest (back, 100, 90000) < 1.0e-3f, "backwards");
+            for (int mode = 1; mode < 5; ++mode)
+            {
+                const auto stretched = [&] (LoopMode m) { return run ([&] (P patch)
+                {
+                    auto& l = loop (patch, s, m, 25.0f, 200.0f, 30.0f);
+                    l.source.choices[sampleP::stretch] = mode;
+                    l.source.params[sampleP::length].value = 150.0f;
+                    l.source.params[sampleP::pitch].value = 5.0f;
+                }, 144000, held); };
+                const auto out = stretched (loopSustain), plain = stretched (loopOff);
+                const double wanted = frequency (plain, 10000, 50000);   // Grains are off by themselves on a pure tone
+                float least = 0.0f;
+                for (int i = 24000; i < 130000; i += 2400)
+                    least = std::min (least, rmsDb (out, i, 2400) + 9.0f);
+                expect (std::abs (frequency (out, 40000, 90000) / wanted - 1.0) < (mode < 3 ? 0.005 : 0.1) && sane (out, 0.8f) && out.getMagnitude (0, 140000, 4000) > 0.2f && least > -9.0f,
+                        "stretched (" + juce::String (mode) + "): " + juce::String (frequency (out, 40000, 90000), 2) + " Hz for " + juce::String (wanted, 2) + ", never under " + juce::String (least, 1) + " dB");
+            }
+            const auto tone = run ([&] (P patch)
+            {
+                patch.addWave (Wave::sine);
+                auto& l = patch.layers[0];
+                l.source.choices[sampleP::loop] = loopSustain;
+                l.source.params[sampleP::loopLength].value = 137.0f;
+            }, 192000, held);
+            expect (roughest (tone, 1000, 180000) < 0.004f && tone.getMagnitude (0, 150000, 30000) > 0.2f, "a wave goes on through every turn (" + juce::String (roughest (tone, 1000, 180000), 5) + ")");
+        }
+        // Stored = live, held, let go, and held for longer than what is stored.
+        {
+            const auto rich = [&] (Patch& patch)
+            {
+                fillRichPatch (patch);
+                int i = 0;
+                for (auto& l : patch.layers)
+                {
+                    l.source.choices[sampleP::loop] = 1 + i % 2;
+                    l.source.params[sampleP::loopStart].value = 20.0f;
+                    l.source.params[sampleP::loopLength].value = 40.0f + 13.0f * (float) i++;
+                    l.source.params[sampleP::loopLength].env.points = { { 0.0f, 0.0f }, { 300.0f, -0.1f } };
+                }
+                patch.layers[1].source.choices[sampleP::loopSync] = 4;
+                patch.layers[1].source.choices[sampleP::amp] = 1;
+                patch.layers[2].source.choices[sampleP::stretch] = 1;
+                patch.layers[2].source.params[sampleP::length].value = 130.0f;
+            };
+            for (const int up : { 30000, 150000 })
+            {
+                const std::vector<Note> notes { { 100, 60, 100 }, { up, 60, 0, false } };
+                auto live = make(), stored = make (true);
+                live->edit (rich);
+                stored->edit (rich);
+                for (int k = 0; k < 2; ++k)
+                {
+                    play (*stored, up + 60000, notes);
+                    play (*stored, 192000, {});
+                    stored->engine.waitUntilIdle (20000);
+                }
+                const auto x = play (*live, up + 60000, notes);
+                // In real time, so the render threads get to take over where the stored beginning ends.
+                Buffer y (2, up + 60000);
+                for (int start = 0; start < y.getNumSamples(); start += 512)
+                {
+                    const int n = std::min (512, y.getNumSamples() - start);
+                    std::vector<Note> now;
+                    for (auto e : notes)
+                        if (e.time >= start && e.time < start + n)
+                            now.push_back ({ e.time - start, e.note, e.velocity, e.on });
+                    const auto part = play (*stored, n, now);
+                    for (int ch = 0; ch < 2; ++ch)
+                        y.copyFrom (ch, start, part, ch, 0, n);
+                    if (start % 4096 == 0)
+                        stored->engine.waitUntilIdle (20000);
+                }
+                expect (stored->engine.stats().stored >= 1 && difference (x, y) == 0.0f && x.getMagnitude (0, up - 2000, 2000) > 0.001f,
+                        "stored = live, let go after " + juce::String (up / 48000.0, 2) + " s (" + juce::String (difference (x, y)) + ")");
+            }
+        }
+        // The picture shows what is heard, and so does a render of a whole hit.
+        {
+            Patch patch;
+            loop (patch, kick(), loopFull, 10.0f, 80.0f, 5.0f);
+            patch.addEffect (0, 0, ModuleType::reverb).params[revP::mix].value = 30.0f;
+            HitInput hit;
+            hit.gate = HitRenderer::gateFor (72000, 0);
+            HitRenderer a (patch, sr), b (patch, sr);
+            a.start (hit);
+            b.start (hit);
+            Buffer x (2, 144000), y (2, 144000);
+            a.render (x.getWritePointer (0), x.getWritePointer (1), 144000);
+            for (int i = 0; i < 144000; i += 77)
+                b.render (y.getWritePointer (0) + i, y.getWritePointer (1) + i, std::min (77, 144000 - i));
+            expect (difference (x, y) == 0.0f, "the same in any block size");
+        }
+    }
+
+    void benchLooping()
+    {
+        const auto s = noise (48000);
+        for (int stretch = 0; stretch < 5; ++stretch)
+            for (float ms : { 1.0f, 5.0f, 30.0f, 250.0f })
+                for (int mode : { 1, 2 })
+                {
+                    Patch patch;
+                    auto& l = patch.addLayer (s);
+                    l.source.choices[sampleP::loop] = mode;
+                    l.source.choices[sampleP::stretch] = stretch;
+                    l.source.params[sampleP::length].value = stretch > 0 ? 130.0f : 100.0f;
+                    l.source.params[sampleP::pitch].value = 3.0f;
+                    l.source.params[sampleP::pitch].env.points = { { 0.0f, 0.0f }, { 500.0f, 0.1f } };
+                    l.source.params[sampleP::loopLength].value = ms;
+                    HitRenderer r (patch, sr);
+                    r.start ({});
+                    Buffer b (2, 480000);
+                    const auto t0 = juce::Time::getMillisecondCounterHiRes();
+                    r.render (b.getWritePointer (0), b.getWritePointer (1), 480000);
+                    std::cout << "  stretch " << stretch << ", " << ms << " ms, mode " << mode << ": " << juce::String ((juce::Time::getMillisecondCounterHiRes() - t0) / 100.0, 2) << " % of a core" << std::endl;
+                }
+    }
+
     void testCreative()
     {
         std::cout << "Ring Mod, Allpass, Erode" << std::endl;
@@ -2031,7 +2345,11 @@ namespace
         std::cout << "Stress" << std::endl;
         auto p = make (true);
         p->edit (fillRichPatch);
-        p->edit ([] (Patch& patch) { patch.layers[0].source.choices[sampleP::amp] = 1; });
+        p->edit ([] (Patch& patch)
+        {
+            patch.layers[0].source.choices[sampleP::amp] = 1;
+            patch.layers[1].source.choices[sampleP::loop] = loopFull;   // held keys that go round, until they are let go
+        });
         std::atomic<bool> stop { false }, ok { true };
         std::atomic<float> loudest { 0.0f };
         std::thread audio ([&]
@@ -2065,13 +2383,15 @@ namespace
             if (r.nextInt (4) == 0)
                 p->editSequence ([&] (Chaos& c) { c.newSteps (r); c.rate = r.nextInt (5); });
             if (r.nextInt (4) == 0)
-                p->engine.requestPreview (p->getPatch(), r.nextInt (3) - 1, p->viewHit());
+                p->engine.requestPreview (p->getPatch(), r.nextInt (3) - 1, p->viewHit(), 1.0e9, p->viewGate());
             juce::Thread::sleep (r.nextInt (12));
         }
         stop = true;
         audio.join();
         expect (ok, "random edits while playing: always finite (loudest " + juce::String (juce::Decibels::gainToDecibels (loudest.load()), 0) + " dB)");
-        expect (p->engine.waitUntilIdle (30000), "and the render threads catch up");
+        const auto began = juce::Time::getMillisecondCounter();
+        const bool idle = p->engine.waitUntilIdle (200000);   // a sanitizer takes its time
+        expect (idle, "and the render threads catch up (" + juce::String ((juce::Time::getMillisecondCounter() - began) / 1000.0, 1) + " s)");
     }
 
     //==============================================================================
@@ -2705,6 +3025,136 @@ namespace
     }
 
     // Hosts close the editor with its window: opened again, it shows what it showed.
+    // The Loop button, its panel, the lane above the waveform and what is drawn for later rounds.
+    void testLoopPanel (const juce::File& folder)
+    {
+        std::cout << "Loop panel" << std::endl;
+        using Handle = WaveEditor::Handle;
+        auto p = make (true);
+        p->edit ([] (Patch& patch)
+        {
+            patch.addLayer (kick());
+            patch.addLayer (sine (103.7, 38400));
+            patch.layers[0].source.params[sampleP::pitch].env = { { { 0.0f, 0.5f, -0.4f }, { 120.0f, 0.0f }, { 400.0f, -0.2f } }, 0.25f, true };
+            patch.addEffect (0, 0, ModuleType::reverb).params[revP::mix].value = 20.0f;
+        });
+        std::unique_ptr<juce::AudioProcessorEditor> editor (p->createEditor());
+        auto& view = static_cast<HitStackEditor*> (editor.get())->mainView();
+        auto& wave = view.waveEditor();
+        auto& panel = view.loopPanel();
+        const auto settle = [&] { view.update(); p->engine.waitUntilIdle (20000); view.update(); };
+        const auto layer = [&] (int i = 0) { return p->getPatch()->layers[(size_t) i]; };
+        const auto value = [&] (int i, int q) { return layer (i).source.params[(size_t) q].value; };
+        const auto button = [&] () -> juce::Button&
+        {
+            for (auto* c : view.chainView().block (layer (view.state().layer).source.id)->getChildren())
+                if (auto* b = dynamic_cast<juce::TextButton*> (c); b != nullptr && b->getButtonText() == "Loop")
+                    return *b;
+            jassertfalse;
+            return panel.close;
+        };
+        const auto drag = [&] (juce::Point<float> from, juce::Point<float> to)
+        {
+            wave.mouseMove (mouse (wave, from, from));
+            wave.mouseDown (mouse (wave, from, from));
+            wave.mouseDrag (mouse (wave, (from + to) * 0.5f, from));
+            wave.mouseDrag (mouse (wave, to, from));
+            wave.mouseUp (mouse (wave, to, from));
+        };
+        view.state().selectLayer (0);
+        settle();
+        const int high = wave.getHeight();
+        button().onClick();
+        settle();
+        expect (layer().source.choices[sampleP::loop] == loopFull && panel.isVisible() && wave.getHeight() < high && panel.getY() >= wave.getBottom(), "the button switches the loop on and opens the panel");
+        expect (value (0, sampleP::loopStart) == 0.0f && std::abs (value (0, sampleP::loopLength) - 400.0f) < 0.1f && p->viewGate() > 1000.0, "all of the sample goes round, and the example note is long enough to see it ("
+                + juce::String (p->viewGate(), 0) + " ms)");
+        expect (wave.pointPosition (1000.0, 0.0f).x < (float) wave.getWidth(), "which is all in view");
+        saveSnapshot (*editor, folder.getChildFile ("hitstack-loop.png"));
+        const auto rounds = view.state().preview->traces.turns.size();
+        expect (rounds >= 1, "the picture knows its rounds (" + juce::String (rounds) + ")");
+
+        // Sustain keeps what was set by hand; from untouched values it takes the middle.
+        drag (wave.handlePosition (Handle::loopEnd), wave.handlePosition (Handle::loopEnd) - juce::Point<float> (60.0f, 0.0f));
+        settle();
+        const float shorter = value (0, sampleP::loopLength);
+        expect (shorter < 390.0f && shorter > 100.0f && value (0, sampleP::loopStart) == 0.0f, "its end can be dragged (" + juce::String (shorter, 1) + " ms)");
+        drag (wave.handlePosition (Handle::loopStart), wave.handlePosition (Handle::loopStart) + juce::Point<float> (60.0f, 0.0f));
+        settle();
+        const float from = value (0, sampleP::loopStart), length = value (0, sampleP::loopLength);
+        expect (from > 3.0f && std::abs (from * 4.0f + length - shorter) < 0.5f, "its start as well, the end stays (" + juce::String (from, 1) + " %, " + juce::String (length, 1) + " ms)");
+        drag (wave.handlePosition (Handle::loopBar), wave.handlePosition (Handle::loopBar) - juce::Point<float> (300.0f, 0.0f));
+        settle();
+        expect (value (0, sampleP::loopStart) == 0.0f && std::abs (value (0, sampleP::loopLength) - length) < 0.1f, "and the bar moves it as a whole");
+        p->undo();
+        settle();
+        expect (value (0, sampleP::loopStart) == from, "in one undo step");
+        panel.mode.onChange (loopSustain);
+        settle();
+        expect (layer().source.choices[sampleP::loop] == loopSustain && value (0, sampleP::loopLength) == length, "Sustain keeps the region");
+        saveSnapshot (*editor, folder.getChildFile ("hitstack-loop-sustain.png"));
+
+        // The other layer: straight to Sustain with a seam found on the way.
+        view.state().selectLayer (1);
+        settle();
+        expect (panel.mode.getSelected() == loopOff && panel.isVisible(), "the panel follows the layer");
+        panel.mode.onChange (loopSustain);
+        settle();
+        const double cycles = value (1, sampleP::loopLength) * 0.1037;
+        expect (std::abs (cycles - std::round (cycles)) < 0.02 && std::abs (value (1, sampleP::loopStart) - 40.0f) < 0.1f, "Sustain takes the middle and whole cycles (" + juce::String (cycles, 3) + ")");
+        view.state().change ({ layer (1).source.id, sampleP::loopLength }, [] (Param& q) { q.value = 253.0f; });
+        settle();
+        panel.seam.onClick();
+        settle();
+        const double again = value (1, sampleP::loopLength) * 0.1037;
+        expect (std::abs (again - std::round (again)) < 0.02 && std::abs (value (1, sampleP::loopLength) - 253.0f) < 10.0f, "Find seam does that again (" + juce::String (again, 3) + ")");
+        view.state().setChoice (layer (1).source.id, sampleP::loopSync, 4);
+        view.state().change ({ layer (1).source.id, sampleP::loopLength }, [] (Param& q) { q.env = { { { 0.0f, 0.0f }, { 1200.0f, -0.3f } }, 1.0f, true }; });
+        view.state().select ({ layer (1).source.id, sampleP::loopLength });
+        settle();
+        wave.fit();
+        settle();
+        saveSnapshot (*editor, folder.getChildFile ("hitstack-loop-sync.png"));
+
+        // A tone, and the panel's own ways out.
+        view.state().setChoice (layer (1).source.id, sampleP::loopSync, 0);
+        view.state().change ({ layer (1).source.id, sampleP::loopLength }, [] (Param& q) { q.value = 4.0f; q.env = {}; });
+        settle();
+        saveSnapshot (*editor, folder.getChildFile ("hitstack-loop-tone.png"));
+        panel.close.onClick();
+        settle();
+        expect (! panel.isVisible() && layer (1).loops(), "x closes the panel, the loop stays");
+        button().onClick();
+        settle();
+        expect (panel.isVisible() && layer (1).loops(), "the button opens it again");
+        button().onClick();
+        settle();
+        expect (! panel.isVisible() && ! layer (1).loops() && value (1, sampleP::loopLength) == 4.0f, "and switches the loop off, the values stay for next time");
+        view.state().openLoop (true);
+        view.state().openChaos (true);
+        settle();
+        expect (! panel.isVisible() && view.chaosPanel().isVisible(), "one panel at a time");
+
+        // Backwards the same part goes round.
+        view.state().selectLayer (0);
+        settle();
+        const float before = value (0, sampleP::loopStart), part = value (0, sampleP::loopLength) / 4.0f;
+        for (auto* c : view.chainView().block (layer().source.id)->getChildren())
+            if (auto* b = dynamic_cast<juce::TextButton*> (c); b != nullptr && b->getButtonText() == "Reverse")
+                b->onClick();
+        settle();
+        expect (std::abs (value (0, sampleP::loopStart) - before - part) < 0.01f, "Reverse keeps the loop on its part of the file");
+        view.state().selectLayer (-1);
+        view.state().openLoop (true);
+        settle();
+        expect (! panel.isVisible(), "the sum has none");
+        juce::MemoryBlock state;
+        p->getStateInformation (state);
+        auto q = make();
+        q->setStateInformation (state.getData(), (int) state.getSize());
+        expect (q->getPatch()->layers[0].source.choices[sampleP::loop] == loopSustain && q->getPatch()->layers[0].source.params[sampleP::loopLength].value == value (0, sampleP::loopLength), "projects keep it");
+    }
+
     void testKeptView()
     {
         std::cout << "Kept view" << std::endl;
@@ -3340,6 +3790,12 @@ int main (int argc, char* argv[])
         return failures == 0 ? 0 : 1;
     }
 
+    if (args.contains ("--looping"))
+    {
+        testLooping();
+        benchLooping();
+        return failures;
+    }
     if (args.contains ("--bench-memory"))
     {
         benchmarkMemory();
@@ -3379,9 +3835,15 @@ int main (int argc, char* argv[])
         return failures == 0 ? 0 : 1;
     }
 
+    if (args.contains ("--loop-gui"))
+    {
+        testLoopPanel (juce::File::getCurrentWorkingDirectory());
+        return failures;
+    }
     if (args.contains ("--gui-only"))
     {
         testGui (juce::File::getCurrentWorkingDirectory());
+        testLoopPanel (juce::File::getCurrentWorkingDirectory());
         testKeptView();
         return failures == 0 ? 0 : 1;
     }
@@ -3398,6 +3860,7 @@ int main (int argc, char* argv[])
     testCreative();
     testListening();
     testWaves();
+    testLooping();
     testMovingMacros();
     testMidi();
     testState();
@@ -3410,6 +3873,7 @@ int main (int argc, char* argv[])
         const int snapshotIndex = args.indexOf ("--snapshot");
         testGui (snapshotIndex >= 0 && snapshotIndex + 1 < args.size() ? juce::File (args[snapshotIndex + 1])
                                                                        : juce::File::getCurrentWorkingDirectory());
+        testLoopPanel (juce::File::getCurrentWorkingDirectory());
         testKeptView();
     }
 

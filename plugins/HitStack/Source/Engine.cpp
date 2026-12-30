@@ -59,11 +59,13 @@ namespace hs
             seen.push_back (&l);
             look (l.source);
             u.note = u.note || l.source.choices[sampleP::keytrack] == 1;
-            u.tempo = u.tempo || l.source.choices[sampleP::sync] != 0;
+            u.tempo = u.tempo || l.source.choices[sampleP::sync] != 0 || (l.loops() && l.source.choices[sampleP::loopSync] != 0);
+            u.loops = u.loops || l.loopsByKey();
+            u.gate = u.gate || l.loopsByKey();
             if (l.source.choices[sampleP::amp] == 1)
             {
                 u.gate = true;
-                u.releaseMs = std::max (u.releaseMs, l.source.params[sampleP::release].value);
+                u.releaseMs = std::max ({ 1.0f, u.releaseMs, l.source.params[sampleP::release].value });
             }
             if (! alone)
                 listen (l.effects, self);
@@ -318,8 +320,25 @@ namespace hs
         return times;
     }
 
+    size_t Engine::neededOf (const HitKey& key) const
+    {
+        if (! latestUsage.loops || key.gate >= 0)
+            return 0;
+        int longest = 0;
+        for (auto& h : recent)
+        {
+            auto held = latestUsage.reduce (h.played, key.revision, latest->rootNote);
+            const int gate = std::exchange (held.gate, -1);
+            held.variant = key.variant;
+            if (held == key)
+                longest = std::max (longest, gate);
+        }
+        return (size_t) (sampleRate * juce::jlimit (1.5, HitRenderer::maxSeconds, 0.5 + 1.5 * longest * HitRenderer::block / sampleRate));
+    }
+
     void Engine::want (const HitKey& first)
     {
+        std::vector<std::unique_ptr<Stored>> tooShort;   // freed after the lock
         for (int v = latestUsage.chaos ? Chaos::variants : 1; --v >= 0;)
         {
             auto key = first;
@@ -331,7 +350,9 @@ namespace hs
                 if (auto* there = findStored (key))
                 {
                     there->once = false;
-                    continue;
+                    if (! there->partial || there->users.load() > 0 || there->left.size() + there->margin() > neededOf (key))
+                        continue;
+                    tooShort.push_back (remove ((int) (std::find (stored.begin(), stored.begin() + numStored, there) - stored.begin())));
                 }
             }
             wanted.push_front (key);
@@ -426,12 +447,13 @@ namespace hs
     }
 
     //==============================================================================
-    std::unique_ptr<Engine::Stored> Engine::renderHit (const Patch& patch, const HitKey& key, double rate, bool abortWhenStale)
+    std::unique_ptr<Engine::Stored> Engine::renderHit (const PatchPtr& patch, const HitKey& key, double rate, bool abortWhenStale, size_t most)
     {
-        HitRenderer renderer (patch, rate);
-        renderer.start (key.input (patch));
+        HitRenderer renderer (*patch, rate);
+        renderer.start (key.input (*patch));
         auto result = std::make_unique<Stored>();
         result->key = key;
+        result->patch = patch;
         result->ahead = renderer.ahead();
         constexpr size_t chunk = 4096;
         size_t size = 0;
@@ -449,10 +471,15 @@ namespace hs
             result->right.resize (size + chunk);
             renderer.render (result->left.data() + size, result->right.data() + size, (int) chunk);
             size += chunk;
+            if (most > 0 && size >= most && ! renderer.finished())
+            {
+                result->partial = true;
+                break;
+            }
         }
         // The renderer goes on until it is sure that nothing comes any more; that wait isn't kept. What is the same on both
         // sides is kept once.
-        while (trimming && size > 0 && std::abs (result->left[size - 1]) < 1.0e-5f && std::abs (result->right[size - 1]) < 1.0e-5f)
+        while (trimming && ! result->partial && size > 0 && std::abs (result->left[size - 1]) < 1.0e-5f && std::abs (result->right[size - 1]) < 1.0e-5f)
             --size;
         result->left.resize (size);
         result->right.resize (size);
@@ -549,9 +576,12 @@ namespace hs
         const auto& job = shownJob;
         lock.unlock();
         const bool quick = maker.expectedMs (job, rate, draft) < 12.0;   // in one go, without a visible seam
-        const bool over = maker.step (quick ? 25.0 : sounding.load() ? 4.0 : 11.0);
+        // Long sounds are megabytes to hand over, so they come in bigger slices.
+        const bool over = maker.step (std::max (quick ? 25.0 : sounding.load() ? 4.0 : 11.0, 4.0 * handOverMs));
+        const auto drawn = juce::Time::getMillisecondCounterHiRes();
         auto picture = maker.picture();
         lock.lock();
+        handOverMs = juce::Time::getMillisecondCounterHiRes() - drawn;
         if (! closed)
             preview = std::move (picture);
         ++previewSerial;
@@ -590,7 +620,7 @@ namespace hs
         running.push_back (key);
         lock.unlock();
         const auto began = juce::Time::getMillisecondCounterHiRes();
-        auto hit = renderHit (*patch, key, rate, false);
+        auto hit = renderHit (patch, key, rate, false);
         lock.lock();
         --relieving;
         std::erase (running, key);
@@ -676,11 +706,12 @@ namespace hs
                 return true;
         }
         running.push_back (key);
+        const auto most = neededOf (key);
         const auto patch = latest;
         const double rate = sampleRate;
         lock.unlock();
         const auto began = juce::Time::getMillisecondCounterHiRes();
-        auto hit = renderHit (*patch, key, rate, true);
+        auto hit = renderHit (patch, key, rate, true, most);
         lock.lock();
         if (hit != nullptr)
             renderMs += 0.3 * (std::max (1.0, juce::Time::getMillisecondCounterHiRes() - began) - renderMs);
@@ -803,7 +834,7 @@ namespace hs
         if (! ready && offline && ! onTheMove)
         {
             // Exporting: time doesn't matter, the result does.
-            store (renderHit (*active->patch, key, sampleRate, false));
+            store (renderHit (active->patch, key, sampleRate, false, active->usage.loops && key.gate < 0 ? (size_t) (4.0 * sampleRate) : 0));
             ready = take (true);
         }
         if (! ready && offline)
@@ -862,6 +893,7 @@ namespace hs
         voice->sources = input.sources;
         voice->uses = from->usage.macros;
         voice->gated = from->usage.gate;
+        voice->fades = from->usage.releaseMs > 0.0f;
         voice->releaseMs = std::max (5.0f, from->usage.releaseMs);
         voice->gain = 1.0f - settings.velocityToLevel * (1.0f - (float) velocity / 127.0f);
         voice->age = ++ageCounter;
@@ -926,12 +958,13 @@ namespace hs
 
     void Engine::goLive (Voice& v, bool offline)
     {
-        if (active == nullptr || v.key.revision != active->revision)
-            return;   // an older patch: let it finish as it is
+        if (v.stored == nullptr || v.stored->patch == nullptr)
+            return;
         if (offline)
         {
-            auto renderer = std::make_unique<HitRenderer> (*active->patch, sampleRate);
-            renderer->start (v.key.input (*active->patch));
+            const auto& patch = *v.stored->patch;
+            auto renderer = std::make_unique<HitRenderer> (patch, sampleRate);
+            renderer->start (v.key.input (patch));
             for (size_t left = v.position; left > 0;)
             {
                 const auto n = std::min (left, tempL.size());
@@ -949,6 +982,8 @@ namespace hs
             if (h.state.load() == Handover::idle)
             {
                 h.key = v.key;
+                h.from = v.stored;
+                ++h.from->users;
                 h.voicePosition = v.position;
                 h.abandoned = false;
                 h.state = Handover::wanted;
@@ -973,15 +1008,14 @@ namespace hs
             if (! h.state.compare_exchange_strong (expected, Handover::working))
                 continue;
 
-            PatchPtr patch;
+            const PatchPtr patch = h.from->patch;
+            --std::exchange (h.from, nullptr)->users;
             double rate = 0.0;
             {
                 const std::lock_guard lock (jobs);
-                if (latest != nullptr && h.key.revision == latestRevision.load())
-                    patch = latest;
                 rate = sampleRate;
             }
-            bool ok = patch != nullptr;
+            bool ok = ! h.abandoned.load();
             if (ok)
             {
                 h.renderer = std::make_unique<HitRenderer> (*patch, rate);
@@ -1053,11 +1087,12 @@ namespace hs
             storeLock.exit();
         }
         ask (v);
-        goLive (v, offline);
+        if (! edited || ! v.fades)
+            goLive (v, offline);
         if (v.live() != nullptr)
             return;
         if (v.handover != nullptr)
-            v.interimStep = 1.0f / (v.releaseMs * 0.001f * (float) sampleRate);
+            v.interimStep = v.fades ? 1.0f / (v.releaseMs * 0.001f * (float) sampleRate) : 0.0f;
         else
             fadeOut (v, v.releaseMs);
     }
@@ -1090,7 +1125,7 @@ namespace hs
                 }
     }
 
-    void Engine::renderVoices (float* left, float* right, int count)
+    void Engine::renderVoices (float* left, float* right, int count, bool offline)
     {
         for (int i = 0; i < std::min (count, tailLeft); ++i)
         {
@@ -1105,6 +1140,15 @@ namespace hs
             for (int done = 0; v.active && done < count;)
             {
                 int n = count - done;
+                if (v.stored != nullptr && v.stored->partial)
+                {
+                    // Held for longer than was rendered: a live renderer takes over in time. If none can, it ends softly.
+                    const auto rest = v.stored->left.size() - std::min (v.position, v.stored->left.size());
+                    if (rest <= v.stored->margin() && v.handover == nullptr)
+                        goLive (v, offline);
+                    if (v.stored != nullptr && rest < (size_t) (0.03 * sampleRate) && v.fadeStep == 0.0f)
+                        fadeOut (v, 25.0f);
+                }
                 if (auto* h = v.handover; h != nullptr && ! v.handedOver)
                 {
                     h->voicePosition = v.position;
@@ -1133,7 +1177,8 @@ namespace hs
                             v.handedOver = v.moved = true;
                             if (v.key.gate >= 0 && h->key.gate < 0)
                                 h->renderer->letGo();
-                            if (v.interimStep > 0.0f && v.stored != nullptr)
+                            // A key let go meanwhile: the held sound went on, the renderer knows better.
+                            if (v.stored != nullptr && (v.interimStep > 0.0f || (h->key.gate >= 0 && v.stored->key.gate < 0)))
                             {
                                 v.leaving = v.stored;
                                 v.crossLeft = crossLength;
@@ -1161,7 +1206,7 @@ namespace hs
         // Live until the background render of the same hit arrives: the samples are the same, so it just carries on.
         if (v.stored == nullptr && ! v.moved && v.compiled != nullptr && storeLock.tryEnter())
         {
-            if (auto* found = findStored (v.key))
+            if (auto* found = findStored (v.key); found != nullptr && (! found->partial || v.position + found->margin() < found->left.size()))
             {
                 ++found->users;
                 found->lastUse = ++pool->uses;
@@ -1303,7 +1348,7 @@ namespace hs
             while (done < end)
             {
                 const int n = std::min (end - done, (int) tempL.size());
-                renderVoices (left + done, right + done, n);
+                renderVoices (left + done, right + done, n, offline);
                 done += n;
             }
         };

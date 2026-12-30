@@ -51,7 +51,9 @@ namespace hs
 
     static size_t samplesOf (const PreviewJob& job, double rate, bool draft)
     {
-        return draft ? (size_t) std::min (1.0e9, std::max (1.0, job.visibleMs * 0.001 * rate)) : (size_t) 1.0e9;
+        // Without a note length a loop that waits for the key has no end; anything else is over by then.
+        const double all = job.gateMs < 0.0 ? HitRenderer::maxSeconds * rate : 1.0e9;
+        return (size_t) (draft ? std::min (all, std::max (1.0, job.visibleMs * 0.001 * rate)) : all);
     }
 
     // Every column on screen still stands for 16 values or more, and it is only done where a draft wouldn't be smooth otherwise.
@@ -202,6 +204,14 @@ namespace hs
                 all[i] = fresh[i / (size_t) every];
             std::fill (all.begin() + (std::ptrdiff_t) have, all.begin() + (std::ptrdiff_t) values, 0.0f);
         }
+        // The loop's rounds, at the full rate. Until this pass is over the ones beyond it are the last picture's.
+        auto& turns = canvas.traces.turns;
+        std::erase_if (turns, [&] (auto& t) { return over || t.at < (juce::int64) reached; });
+        std::vector<TimeMap::Turn> fresh;
+        for (const auto& t : r.traces.turns)
+            if (t.at * every < (juce::int64) reached)
+                fresh.push_back ({ t.at * every, t.back * every, t.fade * every });
+        turns.insert (turns.begin(), fresh.begin(), fresh.end());
         r.spent += juce::Time::getMillisecondCounterHiRes() - began;
         if (! over)
             return false;

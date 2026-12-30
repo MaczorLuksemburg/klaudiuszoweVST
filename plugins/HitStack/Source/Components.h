@@ -60,9 +60,13 @@ namespace hs::ui
         void selectLayer (int newLayer);
         void select (ParamRef);
         void draw (juce::uint32 module);
-        void openChaos (bool shouldBeOpen) { chaosOpen = shouldBeOpen; ++serial; }
+        void openChaos (bool shouldBeOpen) { chaosOpen = shouldBeOpen; loopOpen = loopOpen && ! chaosOpen; ++serial; }   // one panel at a time
+        void openLoop (bool shouldBeOpen)  { loopOpen = shouldBeOpen; chaosOpen = chaosOpen && ! loopOpen; ++serial; }
+        void setLoop (LoopMode);         // of the current layer
         void showVariant (int v) { processor.viewVariant = v; ++serial; }
         bool chaosOpen = false;          // the eight variants and their sequence, below the waveform
+        int lengthSerial = 0;            // a loop went on or off: the sound has another length, so show all of it again
+        bool loopOpen = false;           // the loop of the current layer, in the same place
         void keepSelectionValid();       // after undo, removed blocks...
         void setPreview (PreviewPtr);
         int selectionSerial() const { return serial; }

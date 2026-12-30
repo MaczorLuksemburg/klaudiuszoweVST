@@ -9,7 +9,7 @@ namespace
 }
 
 HitStackMainView::HitStackMainView (HitStackProcessor& p, klaud::LookAndFeel& look)
-    : lookAndFeelSetter (*this, look), processor (p), ui (p), dragOut (ui), bar (ui), wave (ui), chaos (ui), chain (ui)
+    : lookAndFeelSetter (*this, look), processor (p), ui (p), dragOut (ui), bar (ui), wave (ui), chaos (ui), loop (ui), chain (ui)
 {
     play.setTooltip ("Plays the root note at velocity 100. With an ADSR it is held up to the marker over the waveform");
     play.onClick = [this] { processor.audition(); };
@@ -47,6 +47,7 @@ HitStackMainView::HitStackMainView (HitStackProcessor& p, klaud::LookAndFeel& lo
         addAndMakeVisible (*sources.back());
     }
     addChildComponent (chaos);
+    addChildComponent (loop);
 
     setWantsKeyboardFocus (true);
     ui.selectLayer (processor.getPatch()->layers.empty() ? -1 : 0);
@@ -82,6 +83,8 @@ void HitStackMainView::restoreView()
         ui.draw (v.drawing);
     ui.keepSelectionValid();
     ui.openChaos (v.chaosOpen);
+    if (v.loopOpen)
+        ui.openLoop (true);
     seenLayer = ui.layer;
     wave.setZooms (v.zooms);
     bar.view.setSelected (v.shown);
@@ -103,6 +106,7 @@ void HitStackMainView::keepView()
     v.param = ui.selected.param;
     v.drawing = ui.drawing;
     v.chaosOpen = ui.chaosOpen;
+    v.loopOpen = ui.loopOpen;
     v.chaosPage = chaos.shownPage();
     v.shown = shown;
     v.scroll = chain.scrolled();
@@ -149,10 +153,18 @@ void HitStackMainView::update()
             wave.showLayer();
             seenHit.revision = ~(juce::uint64) 0;
         }
-        if (chaos.isVisible() != ui.chaosOpen)
+        const bool loopShown = ui.loopOpen && ui.layer >= 0;
+        if (chaos.isVisible() != ui.chaosOpen || loop.isVisible() != loopShown)
         {
             chaos.setVisible (ui.chaosOpen);
+            loop.setVisible (loopShown);
             resized();
+        }
+        loop.refresh();
+        if (std::exchange (seenLength, ui.lengthSerial) != ui.lengthSerial)
+        {
+            wave.refit();
+            seenHit.revision = ~(juce::uint64) 0;   // up to its end
         }
         chaos.repaint();
         wave.refresh();
@@ -217,6 +229,8 @@ bool HitStackMainView::keyPressed (const juce::KeyPress& key)
         ui.draw (0);
     else if (key == juce::KeyPress (juce::KeyPress::escapeKey) && ui.chaosOpen)
         ui.openChaos (false);
+    else if (key == juce::KeyPress (juce::KeyPress::escapeKey) && ui.loopOpen)
+        ui.openLoop (false);
     else if ((key == juce::KeyPress (juce::KeyPress::deleteKey) || key == juce::KeyPress (juce::KeyPress::backspaceKey)) && wave.deleteSelected())
         return true;
     else if (key == juce::KeyPress ('z', command, 0))
@@ -263,6 +277,11 @@ void HitStackMainView::resized()
     if (chaos.isVisible())
     {
         chaos.setBounds (r.removeFromBottom (ChaosPanel::height));
+        r.removeFromBottom (6);
+    }
+    if (loop.isVisible())
+    {
+        loop.setBounds (r.removeFromBottom (LoopPanel::height));
         r.removeFromBottom (6);
     }
     wave.setBounds (r);

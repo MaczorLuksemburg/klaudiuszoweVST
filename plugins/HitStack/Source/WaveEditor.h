@@ -7,7 +7,8 @@ namespace hs::ui
     // The big display. Usually the waveform with the selected control's envelope on top: the original stays put, the
     // rendered sound follows every change, and the envelope stays exactly where it was drawn, whatever the knob does
     // (its middle line is the knob). The strip above holds the trim handles and those of the level: the two fades, or the
-    // ADSR and the end of the example note (dashed line). While a block's curve is being
+    // ADSR and the end of the example note (dashed line). A layer that loops has a lane of its own below them: the bar is the
+    // loop, its later rounds follow fainter. While a block's curve is being
     // drawn (UiState::drawing), the curve takes the left part and the sound it makes stays in view next to it. An EQ
     // opens there as its response with a point for each band.
     class WaveEditor : public juce::Component, public juce::FileDragAndDropTarget, public juce::SettableTooltipClient
@@ -20,6 +21,7 @@ namespace hs::ui
         void setView (int v) { view = v; repaint(); }
         void fitSoon();                    // the whole sound, as soon as its length is known
         void fit();
+        void refit() { fitPending = fitPending || ! zooms.contains (zoomKey()); }   // unless it was zoomed by hand
         // Each layer keeps the part of it that was zoomed into, until the whole sound is asked for again.
         void showLayer();                  // the layer has changed: what was last seen of it
         const std::map<juce::uint32, EditorView::Zoom>& keptZooms() const { return zooms; }
@@ -41,7 +43,7 @@ namespace hs::ui
         void fileDragExit (const juce::StringArray&) override            { dropping = false; repaint(); }
         void filesDropped (const juce::StringArray&, int, int) override;
 
-        enum class Handle { none, start, end, fadeIn, fadeOut, attack, decay, release, gate };
+        enum class Handle { none, start, end, fadeIn, fadeOut, attack, decay, release, gate, loopStart, loopEnd, loopBar };
 
         // For tests: where things are on screen.
         juce::Point<float> pointPosition (double ms, float offset) const { return { xOf (ms + delayMs), yOf (offset) }; }
@@ -51,9 +53,12 @@ namespace hs::ui
 
     private:
         enum class Drag { none, point, bend, delay, handle, handleBend, curvePoint, eqPoint, pan, marquee, group };
-        static constexpr float inset = 10.0f, stripHeight = 18.0f, axisHeight = 17.0f;
+        static constexpr float inset = 10.0f, trimHeight = 18.0f, laneHeight = 14.0f, axisHeight = 17.0f;
 
-        juce::Rectangle<float> whole() const { return getLocalBounds().toFloat().withTrimmedTop (stripHeight).withTrimmedBottom (axisHeight); }
+        bool loops() const { const auto* l = layer(); return l != nullptr && l->sample != nullptr && l->loops(); }
+        bool synced() const { return layer()->source.choices[sampleP::loopSync] != 0; }
+        float stripHeight() const { return trimHeight + (loops() && drawn() == nullptr ? laneHeight : 0.0f); }
+        juce::Rectangle<float> whole() const { return getLocalBounds().toFloat().withTrimmedTop (stripHeight()).withTrimmedBottom (axisHeight); }
         juce::Rectangle<float> curvePlot() const { return whole().withWidth (whole().getHeight() * (isEq() ? 1.9f : 1.5f)); }   // while drawing
         juce::Rectangle<float> plot() const { return drawn() != nullptr ? whole().withLeft (curvePlot().getRight() + 8.0f) : whole(); }
         float xOf (double ms) const;
@@ -104,12 +109,19 @@ namespace hs::ui
         void drawWave (juce::Graphics&, const float* left, const float* right, const Peaks&, int length, double samplesPerMs, double startMs, juce::Colour, bool reversed);
         void drawStrip (juce::Graphics&);
         void drawFades (juce::Graphics&);
+        void drawGate (juce::Graphics&);
+        void drawLane (juce::Graphics&);
+        // The loop: where it begins, in ms of the file from the start point on, and on the time axis (from the layer's start).
+        double loopFrom() const, loopFileMs() const, loopStartMs() const, loopEndMs() const;
+        void setLoop (double from, double length, const char* gesture);
+        const std::vector<TimeMap::Turn>* turns() const;          // of the picture, null = it has none
+        double turnMs (const TimeMap::Turn&) const;
         void drawAdsr (juce::Graphics&);
         void drawHandleValue (juce::Graphics&);                   // next to the handle under the mouse
         bool usesKey() const { const auto* l = layer(); return l != nullptr && l->source.choices[sampleP::amp] == 1; }
         Adsr adsr() const;                                        // in ms
         double gateMs() const { return std::max (0.0, ui.processor.viewGate() - delayMs); }   // from the layer's start
-        const std::vector<Handle>& handles() const;               // the ones in use, topmost first
+        std::vector<Handle> handles() const;                      // the ones in use, topmost first
         static int curveOf (Handle);                              // the shape a right-drag bends, -1 = none
         void drawEnvelope (juce::Graphics&);
         void drawCurve (juce::Graphics&);
@@ -139,6 +151,7 @@ namespace hs::ui
         Handle handle = Handle::none, hoverHandle = Handle::none;
         int dragIndex = -1, hover = -1;
         float dragStartValue = 0.0f, dragStartGain = 0.0f;
+        double dragLoopFrom = 0.0, dragLoopLength = 0.0;
         double dragViewStart = 0.0;
         bool moved = false;
 

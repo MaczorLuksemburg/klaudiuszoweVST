@@ -127,8 +127,34 @@ namespace hs::ui
             backwards = std::make_unique<juce::TextButton> ("Reverse");
             backwards->setTooltip ("Plays it backwards");
             backwards->setColour (juce::TextButton::buttonOnColourId, colours::wave);
-            backwards->onClick = [this] { ui.setChoice (module.id, sampleP::reverse, 1 - module.choices[sampleP::reverse]); };
+            backwards->onClick = [this]
+            {
+                ui.processor.edit ([id = module.id] (Patch& p)
+                {
+                    auto& q = *p.find (id);
+                    q.choices[sampleP::reverse] = 1 - q.choices[sampleP::reverse];
+                    // A loop stays on the same part of the file, so it begins at that part's other end.
+                    if (const auto* l = p.layerOf (id); l != nullptr && l->loops() && l->sample != nullptr)
+                    {
+                        const float part = (float) std::min (l->loopLengthMs (120.0) / l->sample->lengthMs() * 100.0, 100.0);
+                        auto& start = q.params[sampleP::loopStart].value;
+                        start = juce::jlimit (0.0f, 100.0f, start + (q.choices[sampleP::reverse] == 1 ? part : -part));
+                    }
+                });
+            };
             addAndMakeVisible (*backwards);
+            loop = std::make_unique<juce::TextButton> ("Loop");
+            loop->setTooltip ("Goes round while the key is held, or a number of times. Opens its settings below the waveform");
+            loop->setColour (juce::TextButton::buttonOnColourId, colours::wave);
+            loop->onClick = [this]
+            {
+                const bool on = module.choices[sampleP::loop] != loopOff;
+                const bool close = on && ui.loopOpen;
+                if (on == close)
+                    ui.setLoop (close ? loopOff : loopFull);
+                ui.openLoop (! close);
+            };
+            addAndMakeVisible (*loop);
         }
         else
         {
@@ -156,7 +182,10 @@ namespace hs::ui
         else if (menu != nullptr)
             menu->setSelectedItemIndex (m.choices[(size_t) m.def().menu], juce::dontSendNotification);
         if (backwards != nullptr)
+        {
             backwards->setToggleState (m.choices[sampleP::reverse] == 1, juce::dontSendNotification);
+            loop->setToggleState (m.choices[sampleP::loop] != loopOff, juce::dontSendNotification);
+        }
         if (draw != nullptr)
             draw->setToggleState (ui.drawing == module.id, juce::dontSendNotification);
         repaint();
@@ -415,7 +444,10 @@ namespace hs::ui
         auto r = getLocalBounds();
         remove.setBounds (r.getRight() - 24, 4, 19, 19);
         if (backwards != nullptr)
-            backwards->setBounds (r.getRight() - 65, 4, 58, 19);
+        {
+            backwards->setBounds (r.getRight() - 63, 4, 56, 19);
+            loop->setBounds (r.getRight() - 105, 4, 39, 19);
+        }
         r = r.withTrimmedTop (headerHeight + 1).reduced (7, 0).withTrimmedBottom (7);
         auto menuRow = r.removeFromTop (24);
         if (menu != nullptr)
